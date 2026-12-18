@@ -105,6 +105,18 @@ void NrRetire(ID3D12Resource* const* resources, unsigned count)
 
 // The evaluator signals just before it takes the menu lock, so the test can commit while it waits there.
 HANDLE g_menuEvaluateLockEvent = nullptr;
+HANDLE g_writerPaused = nullptr;
+HANDLE g_resumeWriter = nullptr;
+
+void MenuTestBeforeWrite()
+{
+    if (g_writerPaused != nullptr)
+    {
+        SetEvent(g_writerPaused);
+        WaitForSingleObject(g_resumeWriter, 5000);
+    }
+}
+
 void MenuTestBeforeEvaluateLock()
 {
     if (g_menuEvaluateLockEvent != nullptr)
@@ -624,6 +636,45 @@ void TestEvaluateCommit()
     Check(FileHas("WhiteEV = 1", 5.0), "evaluate: closing still saves the present's change");
     const Settings saved = SettingsLoad(g_ini);
     Check(saved.enabled && saved.whiteEV == 1.0f, "evaluate: reloading restores the change with NR enabled");
+}
+
+// Stop the writer after it has taken a snapshot but before it touches the file.
+void TestShutdownSave()
+{
+    MenuBeforeCoreShutdown(); // drain any save from the preceding test
+    for (const bool editAgain : { false, true })
+    {
+        WriteAll(g_ini, "WhiteEV = 0\r\nMenuKey = None\r\nToggleKey = None\r\nFreezeKey = None\r\n");
+        SettingsLoad(g_ini);
+        MenuOnEvaluate(nullptr);
+        g_writerPaused = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        g_resumeWriter = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        const HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        const auto edit = [](float value) {
+            MenuSetOpen(true);
+            MenuLock();
+            MenuModelLocked().draft.whiteEV = value;
+            MenuCommitLocked("shutdown test");
+            MenuUnlock();
+        };
+        edit(0.5f);
+        MenuSetOpen(false);
+        Check(WaitForSingleObject(g_writerPaused, 5000) == WAIT_OBJECT_0, "shutdown: writer holds the first edit");
+        if (editAgain)
+            edit(1.25f);
+        std::thread shutdown([done] {
+            MenuBeforeCoreShutdown();
+            SetEvent(done);
+        });
+        Check(WaitForSingleObject(done, 100) == WAIT_TIMEOUT, "shutdown: waits even for an already queued save");
+        SetEvent(g_resumeWriter);
+        shutdown.join();
+        Check(SettingsLoad(g_ini).whiteEV == (editAgain ? 1.25f : 0.5f), "shutdown: last edit is on disk at return");
+        CloseHandle(done);
+        CloseHandle(g_writerPaused);
+        CloseHandle(g_resumeWriter);
+        g_writerPaused = g_resumeWriter = nullptr;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1983,6 +2034,7 @@ int main(int argc, char** argv)
     TestNrSchedule(Check);
     TestModel();
     TestEvaluateCommit();
+    TestShutdownSave();
     TestPanel();
     TestModelPageFirstRun();
     if (!noInput)

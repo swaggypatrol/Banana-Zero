@@ -1,4 +1,4 @@
-# DLSSNR 310.9 compatibility (local, unreleased)
+# DLSSNR 310.9 compatibility
 
 This adaptation keeps support for model 310.8.0.0 and adds a known-version profile for 310.9.16.0. It does not ship
 NVIDIA's model DLL, modify it, replace DLSS Super Resolution, or enable other GPU architectures.
@@ -17,11 +17,12 @@ that HT produces identical pictures across DLL versions, since its execution cod
 Open the dedicated **Model** tab for the weights dropdown, automatic-mask choice, skin/strength sliders,
 and a Reset model controls button. No pre-supplied or hand-edited INI is needed: menu choices apply immediately and
 are saved automatically. The new controls are no longer hidden under Advanced. DLLs without the matching content
-(310.8, or an unknown build lacking the weight resources/key) show those choices disabled with explanations. The raw INI `Preset` key is still available for users who prefer files. Changing it now requests a feature
-rebuild, not a per-evaluation weight change. Same-size pending switches keep the old model running until the existing
-30-evaluation cooldown expires; geometry changes wait instead. Old handles/textures use the existing delayed retirement
-path. Rapid switching can temporarily increase VRAM, and the existing 64-creation safety limit still applies. Reaching
-that limit disables NR for the process rather than exhausting more driver slots. Other model sliders do not rebuild.
+(310.8, or an unknown build lacking the weight resources/key) show those choices disabled with explanations.
+The INI `Preset` key selects the same weights. On 310.9.16.0 the first switch creates a second feature sharing the
+same input and output textures. Both features occupy VRAM until the output size changes or NGX shuts down. A cache
+hit switches immediately and resets temporal history. A resize retires both features once their GPU work has landed.
+Unverified DLLs continue to rebuild on preset changes. Only actual creations use the 30-evaluation cooldown and
+the 64-creation safety budget. While waiting, the old feature keeps running if its size still fits.
 
 Removing `Preset` or right-clicking Model weights explicitly sends 0 at the next creation: it no longer leaves a
 previous preset retained in a reused parameter block. Log/status resolution is based on the known version profile,

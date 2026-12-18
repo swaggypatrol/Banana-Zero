@@ -131,12 +131,22 @@ int wmain(int argc, wchar_t** argv)
     m.preset = { true, 1 };
     const auto presetHt = ModelCreateKey(fresh, 1920, 1080, m);
     Check(initial != presetHt, "preset changes the creation key");
-    Check(ModelPlanRebuild(initial, presetHt, 29, 30) == ModelRebuild::Keep, "pending preset keeps the old model running");
-    Check(ModelPlanRebuild(initial, presetHt, 30, 30) == ModelRebuild::Recreate, "preset rebuilds at the throttle boundary");
-    Check(ModelPlanRebuild(presetHt, presetHt, 100, 30) == ModelRebuild::Keep, "stable model never rebuilds");
+    Check(ModelPlanRebuild(fresh, initial, presetHt, 29, 30, false) == ModelRebuild::Keep,
+          "cold preset waits with the old model running");
+    Check(ModelPlanRebuild(fresh, initial, presetHt, 30, 30, false) == ModelRebuild::SwitchPreset,
+          "cold preset keeps the first feature and shares its textures at the throttle boundary");
+    Check(ModelPlanRebuild(fresh, presetHt, initial, 1, 30, true) == ModelRebuild::SwitchPreset &&
+          ModelPlanRebuild(fresh, initial, presetHt, 2, 30, true) == ModelRebuild::SwitchPreset,
+          "either warm preset can be selected before another creation is allowed");
+    Check(ModelPlanRebuild(fresh, presetHt, presetHt, 100, 30, true) == ModelRebuild::Keep,
+          "stable model never swaps with the cached model");
+    Check(ModelPlanRebuild(later, initial, presetHt, 30, 30, false) == ModelRebuild::Recreate,
+          "unverified models still rebuild even when both weight resources were detected");
     const auto resized = ModelCreateKey(fresh, 1280, 720, m);
-    Check(ModelPlanRebuild(presetHt, resized, 29, 30) == ModelRebuild::WaitForGeometry, "new geometry waits, never evaluates the wrong-sized model");
-    Check(ModelPlanRebuild(presetHt, resized, 30, 30) == ModelRebuild::Recreate, "geometry rebuilds when due");
+    Check(ModelPlanRebuild(fresh, initial, resized, 29, 30, true) == ModelRebuild::WaitForGeometry,
+          "a cached preset cannot bypass the wait for new geometry");
+    Check(ModelPlanRebuild(fresh, initial, resized, 30, 30, true) == ModelRebuild::Recreate,
+          "new geometry retires both presets");
     m.preset.set = false;
     Check(ModelCreateKey(fresh, 1920, 1080, m) == initial, "restoring default changes creation key back");
     m.autoMask = { true, 1 };

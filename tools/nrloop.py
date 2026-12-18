@@ -300,23 +300,30 @@ BASE = {"WhiteSource": "manual", "WhiteEV": 0, "DetailStrength": 1, "ColourStren
 
 def identity(args):
     """The rig before anything is measured with it: with Enabled 0 and with DetailStrength 0 the two features'
-    pictures are identical (so DLSS is the same in both, and NR leaves its frame alone), and with the defaults NR
-    ran and changed the picture."""
+    pictures are identical and the model stays idle. With a split divider or the defaults NR runs and draws."""
     light, _ = chart(CASTS["warm"])
     failures = 0
     for sdr in (False, True):
         picture = frame_values(light, sdr)
         for label, sets, same in (("Enabled 0", {"Enabled": 0}, True), ("DetailStrength 0", {"DetailStrength": 0}, True),
+                                  ("Divider at zero", {"DetailStrength": 0, "Compare": 1}, False),
                                   ("defaults", {}, False)):
             results, log = run("identity-%s-%s" % ("sdr" if sdr else "hdr", label.split()[0].lower()), [picture],
                                dict(BASE, **sets), sdr=sdr, frames=args.frames)
             after, before = results[max(results)]
             identical = np.array_equal(after, before)
-            ok = identical == same and (same or nr_frames(log) > 0)
+            delivered = nr_frames(log)
+            ok = identical == same and (delivered == 0) == same
+            if sets.get("Compare"):
+                split = (before.shape[1] // 2) | 1
+                changed = np.flatnonzero(np.any(after != before, axis=(0, 2)))
+                ok = ok and np.array_equal(changed, np.arange(split - 2, split + 2))
+            elif sets.get("DetailStrength") == 0:
+                ok = ok and "zero strength" in log and "CreateFeature(18," not in log
             failures += not ok
             print("%s %s %-17s pictures %s, NR delivered %d frames" % ("ok  " if ok else "FAIL", "SDR" if sdr else "HDR",
                   label, "identical" if identical else "differ (max %.4g)" % np.abs(after - before).max(),
-                  nr_frames(log)))
+                  delivered))
     return failures
 
 

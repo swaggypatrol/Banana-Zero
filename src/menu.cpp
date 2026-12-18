@@ -17,6 +17,7 @@
 
 #ifdef BZ_MENU_TEST
 void MenuTestBeforeEvaluateLock();
+void MenuTestBeforeWrite();
 #endif
 
 namespace
@@ -28,10 +29,9 @@ KeyEdge g_menuEdge;
 KeyEdge g_toggleEdge;
 KeyEdge g_freezeEdge;
 
-// The file writer: one thread, the latest snapshot wanted. A write never runs on the game's threads,
-// except at shutdown, when there is no time left for another thread.
+// One writer drains the latest snapshot, including the last change at shutdown.
 SRWLOCK g_writeLock = SRWLOCK_INIT;
-HANDLE g_writeEvent = nullptr;
+CONDITION_VARIABLE g_writeReady = CONDITION_VARIABLE_INIT;
 HANDLE g_writeThread = nullptr;
 Settings g_writePending;
 bool g_writeWanted = false;
@@ -73,36 +73,33 @@ DWORD WINAPI Writer(void*)
 {
     for (;;)
     {
-        WaitForSingleObject(g_writeEvent, INFINITE);
-        for (;;)
-        {
-            AcquireSRWLockExclusive(&g_writeLock);
-            const bool wanted = g_writeWanted;
-            const Settings s = g_writePending;
-            g_writeWanted = false;
-            ReleaseSRWLockExclusive(&g_writeLock);
-            if (!wanted)
-                break;
-            WriteNow(s);
-        }
+        AcquireSRWLockExclusive(&g_writeLock);
+        while (!g_writeWanted && g_writeThread != nullptr)
+            SleepConditionVariableSRW(&g_writeReady, &g_writeLock, INFINITE, 0);
+        const bool wanted = g_writeWanted;
+        const Settings s = g_writePending;
+        g_writeWanted = false;
+        ReleaseSRWLockExclusive(&g_writeLock);
+        if (!wanted)
+            return 0;
+#ifdef BZ_MENU_TEST
+        MenuTestBeforeWrite();
+#endif
+        WriteNow(s);
     }
 }
 
+// Called under the menu lock. The writer never takes it.
 void RequestWrite(const Settings& s)
 {
     AcquireSRWLockExclusive(&g_writeLock);
-    g_writePending = s;
-    g_writeWanted = true;
-    if (g_writeEvent == nullptr)
-        g_writeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (g_writeThread == nullptr && g_writeEvent != nullptr)
+    if (g_writeThread == nullptr)
         g_writeThread = CreateThread(nullptr, 0, &Writer, nullptr, 0, nullptr);
-    const bool haveThread = g_writeThread != nullptr;
-    if (!haveThread)
-        g_writeWanted = false;
+    g_writePending = s;
+    g_writeWanted = g_writeThread != nullptr;
     ReleaseSRWLockExclusive(&g_writeLock);
-    if (haveThread)
-        SetEvent(g_writeEvent);
+    if (g_writeThread != nullptr)
+        WakeConditionVariable(&g_writeReady);
     else
         WriteNow(s); // no thread to be had: here, then
 }
@@ -311,8 +308,22 @@ void MenuBeforeCoreShutdown()
         g_model.open = false;
         if (g_model.dirty)
         {
-            WriteNow(g_model.draft);
+            if (g_writeThread != nullptr)
+                RequestWrite(g_model.draft);
+            else
+                WriteNow(g_model.draft);
             MenuModelWritten(&g_model);
+        }
+        // A queued save already cleared dirty. Finish it even if the menu has no newer edit.
+        if (g_writeThread != nullptr)
+        {
+            AcquireSRWLockExclusive(&g_writeLock);
+            const HANDLE writer = g_writeThread;
+            g_writeThread = nullptr;
+            ReleaseSRWLockExclusive(&g_writeLock);
+            WakeConditionVariable(&g_writeReady);
+            WaitForSingleObject(writer, INFINITE);
+            CloseHandle(writer);
         }
     }
     ReleaseSRWLockExclusive(&g_lock);
