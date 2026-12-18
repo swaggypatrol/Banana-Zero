@@ -77,17 +77,21 @@ inline ModelCreationKey ModelCreateKey(const ModelCapabilities& caps, unsigned w
     return { width, height, ModelPresetKey(caps, ModelRequestedPreset(m)) };
 }
 
-enum class ModelRebuild { Keep, WaitForGeometry, Recreate };
+enum class ModelRebuild { Keep, WaitForGeometry, SwitchPreset, Recreate };
 
-inline ModelRebuild ModelPlanRebuild(const ModelCreationKey& active, const ModelCreationKey& requested,
-                                     uint64_t sinceCreate, uint64_t delay)
+inline ModelRebuild ModelPlanRebuild(const ModelCapabilities& caps, const ModelCreationKey& active,
+                                     const ModelCreationKey& requested, uint64_t sinceCreate, uint64_t delay,
+                                     bool cached)
 {
     if (active == requested)
         return ModelRebuild::Keep;
+    const bool sameSize = active.width == requested.width && active.height == requested.height;
+    // Exactly two distinct keys for this size on 310.9.16.0. Only a new creation needs the cooldown.
+    if (sameSize && caps.KnownMulti() && (cached || sinceCreate >= delay))
+        return ModelRebuild::SwitchPreset;
     if (sinceCreate >= delay)
         return ModelRebuild::Recreate;
-    return active.width != requested.width || active.height != requested.height
-               ? ModelRebuild::WaitForGeometry : ModelRebuild::Keep;
+    return sameSize ? ModelRebuild::Keep : ModelRebuild::WaitForGeometry;
 }
 
 // The sky mask as the model gets it: whether there is one this frame, and the factor its B channel puts on Local

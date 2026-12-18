@@ -816,7 +816,7 @@ void MenuDraw()
             ImGui::EndDisabled();
             if (st.model.MultiPreset())
                 ImGui::TextDisabled("%s", st.model.Known()
-                                              ? "Weight switches rebuild the model and may use more VRAM."
+                                              ? "Switching keeps both models in VRAM until the output size changes."
                                               : "Unverified DLL with both weight sets; numbering assumed as 310.9.16.");
             else
                 ImGui::TextDisabled("%s", st.model.Legacy() ? "This DLL has HT weights only."

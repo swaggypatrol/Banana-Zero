@@ -1,6 +1,6 @@
 #pragma once
 
-// The frozen frame (M3). While the menu holds a frame frozen, every SR/RR evaluation gets
+// The frozen frame (M3). While the menu holds a frame frozen, the selected SR/RR handle gets
 // the same input: the DLSS output the game made on the frame that was frozen, with its depth, motion vectors and
 // exposure, copied into textures of ours on that frame (the guides whole, as a depth-stencil texture must be copied).
 // Each frame since, the frozen picture is copied back into the game's Output before the pass runs (or instead of it,
@@ -22,12 +22,12 @@ bool FreezeWanted();
 // request with them).
 bool FreezeActive();
 
-// From the NR pass, once per SR/RR evaluation whose frame could be read, before anything else is recorded for it:
+// From the NR pass, once per readable frame on the selected handle, before anything else is recorded for it:
 // captures on the first frozen frame, then substitutes the frozen copies into *frame and copies the frozen picture
 // into the game's Output. Returns true when *frame refers to the frozen copies. Under the pass's own lock.
 bool FreezeApply(ID3D12GraphicsCommandList* list, Frame* frame);
 
-// Retires every copy now: the game is shutting the NGX core down. Under the pass's own lock.
+// Retires every copy on source handoff or NGX shutdown. Under the pass's own lock.
 void FreezeRelease();
 
 // The NR pass's (nr_dx12.cpp): takes over `count` resources a recorded command list may still read and releases them

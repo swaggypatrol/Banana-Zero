@@ -36,6 +36,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <utility>
 #include <vector>
 
 #include "build_hash.h"
@@ -56,6 +57,7 @@ namespace
 {
 constexpr int kFeatureNR = 18;
 constexpr unsigned kRing = 8;                 // frames whose descriptors and timestamps are kept apart
+constexpr uint64_t kNoSource = UINT64_MAX;    // outside the full range of 32-bit NGX handle IDs
 constexpr unsigned kMarkers = 64;             // the completion markers' ring (see the top), in recordings
 constexpr unsigned kSrvs = 7;                 // one descriptor table: t0-t6, then u0-u2 (nr_shared.h)
 constexpr unsigned kUav0 = kSrvs;
@@ -136,6 +138,7 @@ enum Skip
     kSkipNone,
     kSkipOff,         // NR is off for this process: a failure earlier, or the core went away
     kSkipDisabled,    // Enabled=0
+    kSkipZero,        // zero strength with no other work for the model
     kSkipNoParams,    // the evaluation carried no parameter block
     kSkipNoOutput,    // ... no Output texture
     kSkipNoDepth,
@@ -155,6 +158,7 @@ const char* const kSkipText[kSkipCount] = {
     "",
     "NR is off",
     "Enabled=0 in dlssnr.ini",
+    "DetailStrength=0 with no preview, overlays or diagnostics due",
     "no parameters",
     "no Output in the parameters",
     "no Depth in the parameters",
@@ -175,6 +179,7 @@ const char* const kSkipShort[kSkipCount] = {
     "",
     "off",
     "disabled",
+    "zero strength",
     "no parameters",
     "no Output",
     "no Depth",
@@ -608,7 +613,7 @@ struct Nr
     std::atomic<double> previewAskedAt { -1.0e9 };
     // The rest is under g_lock.
     bool settingsLoaded = false;
-    bool wasDisabled = false; // Enabled=0 or A/B left the model's history stale: reset when NR is back
+    bool wasDisabled = false; // skipping the pass left the model's history stale: reset when NR is back
     bool ready = false;
     wchar_t directory[MAX_PATH] = {}; // where dxgi.dll is, with the trailing backslash
     wchar_t dataPath[MAX_PATH] = {};  // what the model's Init_Ext accepted
@@ -630,12 +635,12 @@ struct Nr
     UINT descriptorSize = 0;
     const char* initAttempt = nullptr; // which Init_Ext attempt the model accepted
 
-    // Which DLSS handle NR follows. Atomics rather than under g_lock: NrSourceReleased runs on the game's thread
+    // Which DLSS handle NR follows. Atomic since NrSourceReleased runs on the game's thread
     // that releases the handle, which must never wait for the render thread.
-    std::atomic<bool> bound { false };
-    std::atomic<unsigned> sourceId { 0 };
+    std::atomic<uint64_t> sourceId { kNoSource };
 
     void* handle = nullptr; // the model's feature
+    void* otherPreset = nullptr; // 310.9.16.0 only, same creation size and shared textures
     unsigned createdWidth = 0;
     unsigned createdHeight = 0;
     unsigned creates = 0;
@@ -807,10 +812,10 @@ enum ResetWhy : unsigned
 
 const char* const kResetText[kResetCount] = {
     "a new DLSS handle to follow",
-    "a new feature of the model",
+    "a different model feature",
     "the model's input size changed (ModelScale)",
     "what the model is given changed: input type, white point, WhiteEV, Shoulder or the card",
-    "NR is back after Enabled=0 or A/B",
+    "NR is back after a bypass",
 };
 static_assert(kResetCount == 5, "Nr::resetsAsked holds one counter per ResetWhy");
 
@@ -1423,12 +1428,14 @@ void DropFit()
     g_nr.raw = {};
 }
 
-// The live feature and its textures, for a new frame size.
+// Both features and their shared textures, for a new frame size or an uncached rebuild.
 void ParkCurrent()
 {
     ID3D12Resource* const resources[2] = { g_nr.proxy.resource, g_nr.modelOutput.resource };
     Park(g_nr.handle, resources, 2);
     g_nr.handle = nullptr;
+    Park(g_nr.otherPreset, nullptr, 0);
+    g_nr.otherPreset = nullptr;
     g_nr.proxy = {};
     g_nr.modelOutput = {};
     g_nr.modelWidth = 0;
@@ -1542,10 +1549,11 @@ bool CreateFeature(ID3D12GraphicsCommandList* list, const Frame& f, const ModelS
         Off("the model's feature has been created 64 times; stopping to protect the driver's feature slots");
         return false;
     }
-    if (!MakeTexture(&g_nr.proxy, DXGI_FORMAT_R16G16B16A16_FLOAT, f.width, f.height,
-                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "proxy") ||
-        !MakeTexture(&g_nr.modelOutput, DXGI_FORMAT_R16G16B16A16_FLOAT, f.width, f.height,
-                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "model output"))
+    if (g_nr.proxy.resource == nullptr &&
+        (!MakeTexture(&g_nr.proxy, DXGI_FORMAT_R16G16B16A16_FLOAT, f.width, f.height,
+                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "proxy") ||
+         !MakeTexture(&g_nr.modelOutput, DXGI_FORMAT_R16G16B16A16_FLOAT, f.width, f.height,
+                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "model output")))
     {
         Off("a texture could not be created");
         return false;
@@ -2480,7 +2488,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         g_nr.meterFresh = true;
     NrConstants constants = FrameConstants(f, s, source, frameIndex, modelWidth, modelHeight);
     // The model's white balance, divided out in the composite (TakeCastOff): only when some of it is to go.
-    const bool cast = constants.castColour > 0.0f && EnsureCast();
+    const bool cast = constants.detail > 0.0f && constants.colour > 0.0f && constants.castColour > 0.0f && EnsureCast();
     if (cast)
         constants.flags |= NR_FLAG_CAST;
     ID3D12Resource* exposure = nullptr;
@@ -3349,6 +3357,19 @@ void PublishStatus()
     ReleaseSRWLockExclusive(&g_statusLock);
 }
 
+// A zero-strength composite still draws aids. Keep the model running for those frames, and until any
+// diagnostic readback has landed. Periodic stats do not need it between samples.
+bool IdleAtZero(const Settings& s, bool previewing)
+{
+    if (s.detailStrength != 0.0f || previewing || s.compare || s.showSky || s.card)
+        return false;
+    const bool badge = g_nr.frames.load(std::memory_order_relaxed) == 0 ? s.badgeSeconds > 0.0f
+                                                                       : LogClock() < g_nr.badgeUntil;
+    return !badge && !g_nr.statsPending && !g_nr.statsWanted.load(std::memory_order_relaxed) &&
+           g_nr.dumpState.load(std::memory_order_relaxed) != kDumpRecorded &&
+           !g_nr.dumpWanted.load(std::memory_order_relaxed);
+}
+
 // Under the lock: everything after the cheap checks.
 // `game` is filled with what the game has bound on `list` before anything is recorded into it, and `*captured` set;
 // the caller then ends the recording with a marker, and binds the game's state again if `*bound` (we or the model
@@ -3358,6 +3379,12 @@ Skip Evaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* params, cons
 {
     if (g_nr.off.load(std::memory_order_relaxed))
         return kSkipOff; // turned off between the caller's check and its lock (the game shutting the core down)
+    // Another handle must not touch the frozen picture, change the readouts or advance the rebuild cooldown.
+    const uint64_t owner = g_nr.sourceId.load(std::memory_order_relaxed);
+    if (owner != kNoSource && owner != source.id)
+        return kSkipOtherSource;
+    if (owner == kNoSource && FreezeActive())
+        FreezeRelease(); // the old source was released, even a same-sized replacement needs its own picture
     if (!g_nr.settingsLoaded)
     {
         g_nr.settingsLoaded = true;
@@ -3392,10 +3419,12 @@ Skip Evaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* params, cons
     NoteFrame(frame, source.feature);
     // NR off with nothing frozen and nothing retired waiting for a recording to land: nothing to record, so the
     // game's list is left alone (no capture, no restore, no marker).
-    if (!s.enabled && !FreezeWanted() && !FreezeActive() && g_nr.parked.empty())
+    const Skip bypass = !s.enabled ? kSkipDisabled : IdleAtZero(s, previewing) ? kSkipZero : kSkipNone;
+    if (bypass != kSkipNone)
     {
-        g_nr.wasDisabled = true; // the model's history is stale by the time NR is back
-        return kSkipDisabled;
+        g_nr.wasDisabled = true;
+        if (!FreezeWanted() && !FreezeActive() && g_nr.parked.empty())
+            return bypass;
     }
     // Everything below may record into the game's list and bind state of its own (ours, the model's).
     if (!ListStateCapture(list, game, detail))
@@ -3407,44 +3436,36 @@ Skip Evaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* params, cons
         return kSkipOff;
     }
     ReleaseParked();
-    // The frozen frame (M3, freeze.h) goes first, NR on or off: with NR off the frozen picture still replaces the
-    // game's Output, so that A/B and the split screen compare the same picture.
-    FreezeApply(list, &frame);
-    if (!s.enabled)
+    if (bypass == kSkipNone)
     {
-        g_nr.wasDisabled = true; // the model's history is stale by the time NR is back
-        return kSkipDisabled;
+        g_nr.attempted.store(true, std::memory_order_relaxed);
+        ++g_nr.evaluatesSeen;
+        if (!g_nr.ready)
+        {
+            *bound = true; // the calls below bind our own state, or the model's, on the list
+            if (!Initialise(list))
+            {
+                Off("initialisation failed, see above");
+                return kSkipOff;
+            }
+            g_nr.ready = true;
+        }
+        if (!TypedLoadSupported(outputView))
+            return kSkipTypedLoad;
     }
+    // A/B needs the frozen output even while bypassed. A successful capture also claims its source.
+    const bool frozen = FreezeApply(list, &frame);
+    if (owner == kNoSource && (frozen || bypass == kSkipNone))
+    {
+        g_nr.sourceId.store(source.id, std::memory_order_relaxed);
+        NoteReset(kResetHandle);
+    }
+    if (bypass != kSkipNone)
+        return bypass;
     if (g_nr.wasDisabled)
     {
         g_nr.wasDisabled = false;
         NoteReset(kResetBackOn);
-    }
-
-    g_nr.attempted.store(true, std::memory_order_relaxed);
-    ++g_nr.evaluatesSeen;
-    if (!g_nr.ready)
-    {
-        *bound = true; // the calls below bind our own state, or the model's, on the list
-        if (!Initialise(list))
-        {
-            Off("initialisation failed, see above");
-            return kSkipOff;
-        }
-        g_nr.ready = true;
-    }
-    if (!TypedLoadSupported(outputView))
-        return kSkipTypedLoad;
-    if (g_nr.bound.load(std::memory_order_relaxed))
-    {
-        if (g_nr.sourceId.load(std::memory_order_relaxed) != source.id)
-            return kSkipOtherSource;
-    }
-    else
-    {
-        g_nr.sourceId.store(source.id, std::memory_order_relaxed);
-        g_nr.bound.store(true, std::memory_order_relaxed);
-        NoteReset(kResetHandle);
     }
 
     CollectStats(previewing);
@@ -3454,11 +3475,22 @@ Skip Evaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* params, cons
     const ModelCreationKey requested = ModelCreateKey(g_nr.model, frame.width, frame.height, s.model);
     if (g_nr.handle != nullptr)
     {
-        const ModelRebuild plan = ModelPlanRebuild(active, requested, g_nr.evaluatesSeen - g_nr.createdAt,
-                                                   kEvaluatesBetweenCreates);
+        const ModelRebuild plan = ModelPlanRebuild(g_nr.model, active, requested, g_nr.evaluatesSeen - g_nr.createdAt,
+                                                   kEvaluatesBetweenCreates, g_nr.otherPreset != nullptr);
         if (plan == ModelRebuild::WaitForGeometry)
             return kSkipWaiting;
-        if (plan == ModelRebuild::Recreate)
+        if (plan == ModelRebuild::SwitchPreset)
+        {
+            // On the first switch the other slot is empty. Create just that feature below.
+            std::swap(g_nr.handle, g_nr.otherPreset);
+            if (g_nr.handle != nullptr)
+            {
+                g_nr.createdPreset = g_nr.requestedPreset;
+                NoteReset(kResetFeature);
+                Log("NR: reused cached %ux%u preset %u", frame.width, frame.height, requested.preset);
+            }
+        }
+        else if (plan == ModelRebuild::Recreate)
         {
             Log("NR: rebuilding %ux%u preset request %u -> %ux%u preset request %u", g_nr.createdWidth,
                 g_nr.createdHeight, g_nr.createdPreset, frame.width, frame.height, g_nr.requestedPreset);
@@ -3517,7 +3549,7 @@ void NrAfterEvaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* param
         if (g_nr.markers.resource != nullptr && !MarkRecording(list) && !g_nr.off.load(std::memory_order_relaxed))
             Off("the game's command list cannot write a completion marker (no ID3D12GraphicsCommandList2)");
     }
-    if (g_nr.attempted.load(std::memory_order_relaxed))
+    if (skip != kSkipOtherSource && g_nr.attempted.load(std::memory_order_relaxed))
         PublishStatus();
     ReleaseSRWLockExclusive(&g_lock);
     if (skip != kSkipNone)
@@ -3527,10 +3559,10 @@ void NrAfterEvaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* param
 void NrSourceReleased(unsigned id)
 {
     // No lock: this may run while the render thread is inside NR, and must not wait for it.
-    if (!g_nr.attempted.load(std::memory_order_relaxed) || !g_nr.bound.load(std::memory_order_relaxed) ||
-        g_nr.sourceId.load(std::memory_order_relaxed) != id)
+    uint64_t expected = id;
+    if (!g_nr.sourceId.compare_exchange_strong(expected, kNoSource, std::memory_order_relaxed))
         return;
-    g_nr.bound.store(false, std::memory_order_relaxed);
+    FreezeRequest(false);
     Log("NR: the DLSS handle it followed (#%u) was released; the next SR/RR handle takes over", id);
 }
 
@@ -3541,12 +3573,15 @@ namespace
 unsigned ReleaseEverything()
 {
     unsigned released = 0;
-    if (g_nr.handle != nullptr)
+    for (void* feature : { g_nr.handle, g_nr.otherPreset })
     {
-        g_nr.bridge.release(g_nr.handle);
-        ++released;
+        if (feature != nullptr)
+        {
+            g_nr.bridge.release(feature);
+            ++released;
+        }
     }
-    g_nr.handle = nullptr;
+    g_nr.handle = g_nr.otherPreset = nullptr;
     FreezeRelease(); // parks its copies, released with the rest just below
     for (Parked& p : g_nr.parked)
     {
@@ -3602,14 +3637,18 @@ template <typename Object> void Drop(Object** object)
 
 void NrBeforeCoreShutdown()
 {
-    if (!g_nr.attempted.load(std::memory_order_acquire))
-        return; // nothing of ours was ever loaded or created
     AcquireSRWLockExclusive(&g_lock);
+    if (g_nr.device == nullptr) // even a freeze without a model needs a device for its markers
+    {
+        ReleaseSRWLockExclusive(&g_lock);
+        return;
+    }
+    // A freeze while bypassed can own copies and markers before the first model evaluation.
+    const unsigned released = ReleaseEverything();
     if (g_nr.initAttempt != nullptr)
     {
         // The model was initialised: its features first, then its own shutdown, while the core, NvAPI and the device
         // are all still there. Our two parameter blocks stay allocated.
-        const unsigned released = ReleaseEverything();
         const int result = g_nr.bridge.shutdown(g_nr.device);
         Log("NR: the game is shutting the NGX core down; %u feature%s released, model Shutdown1 -> 0x%08X %s",
             released, released == 1 ? "" : "s", unsigned(result), ResultName(result));
@@ -3643,7 +3682,8 @@ size_t NrDescribe(char* out, size_t size)
 {
     // Not attempted, but frames whose textures were all there skipped for the list's state: those are counted too.
     if (!g_nr.attempted.load(std::memory_order_relaxed) &&
-        g_nr.skipped[kSkipState].load(std::memory_order_relaxed) == 0)
+        g_nr.skipped[kSkipState].load(std::memory_order_relaxed) == 0 &&
+        g_nr.skipped[kSkipZero].load(std::memory_order_relaxed) == 0)
     {
         const uint64_t disabled = g_nr.skipped[kSkipDisabled].load(std::memory_order_relaxed);
         if (disabled == 0)
