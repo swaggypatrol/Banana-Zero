@@ -13,6 +13,7 @@
 #include <cstdint>
 
 #include "model_config.h"
+#include "nr_inputs.h"
 
 struct NVSDK_NGX_Parameter;
 
@@ -25,7 +26,8 @@ struct NrSource
     unsigned outHeight;
     unsigned renderWidth;
     unsigned renderHeight;
-    int createFlags;      // NVSDK_NGX_DLSS_Feature_Flags
+    int createFlags = -1; // -1 absent. An explicit 0 is meaningful.
+    int depthType = -1;   // RR DLSS.Use.HW.Depth, -1 absent, 0 linear, 1 device
 };
 
 // The evaluate path. `params` is the game's block: read, never written. Returns without doing anything when NR is
@@ -46,6 +48,11 @@ void NrCoreGone();
 // What the menu shows about the pass (M3): copied out of the render thread's state after each evaluation.
 struct NrStatusState
 {
+    bool observed;         // includes incomplete input and a bypassed pass
+    NrInputs inputs;
+    NrBlock block;         // hard input failures and persistent dispatch failures
+    WhiteSource white;     // effective source for the current linear input
+    bool pending;          // rebuild, first evaluation or transient list/GPU wait
     bool attempted;        // an SR/RR evaluation with textures has reached the pass
     bool off;              // NR is off for the rest of the process: `offReason` says why
     const char* offReason;
@@ -62,16 +69,23 @@ struct NrStatusState
     unsigned width, height; // the frame
     unsigned feature;       // 1 SR or 13 RR
     int format;             // the Output's DXGI_FORMAT
-    bool hdr;               // the DLSS feature's IsHDR flag
+    bool hdr;               // application input range before a user override
     bool linear;            // the encode treated the last frame as linear HDR
     bool havePreExposure;
     bool exposureTexture;
+    bool adaptive;       // last successful NR dispatch used the stabilizer
+    bool adaptiveDepth;  // depth bands active, sky is separate (inputs.Sky())
+    bool adaptiveMotion; // reprojection actually available
     double lastEvaluateAt;  // LogClock() of the last evaluation that reached the pass
     unsigned modelWidth, modelHeight; // the model's picture (ModelScale): the frame's size, or smaller; 0 until the
                                       // model's first evaluation
     bool haveTiming;                  // gpuMs and modelMs hold a measurement
     float gpuMs;            // the whole pass on the GPU, encode to composite: the median of the last 16 frames
     float modelMs;          // of which the model itself
+
+    bool Blocked() const { return off || block != NrBlock::None; }
+    bool CanFreeze(bool frozen) const { return frozen || !Blocked(); }
+    bool CanCompare(bool enabled, bool original) const { return original || (enabled && !Blocked()); }
 };
 
 // Copies the latest state out; false (and zeroes) while nothing has reached the pass yet. Any thread; waits at most

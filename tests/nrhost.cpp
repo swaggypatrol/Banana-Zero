@@ -6,7 +6,7 @@
 // and the second is DLSS alone. Each captured frame is written both ways, from one run.
 //
 //   build\Release\nrhost.exe --out <folder> [--snippets <folder holding nvngx_dlss.dll>] [--sdr]
-//                            [--exposure X] [--pre-exposure X] [--fps F] [--cuts] [--frames N]
+//                            [--exposure X] [--exposure-gap] [--pre-exposure X] [--fps F] [--cuts] [--gpu-time] [--frames N]
 //                            [--capture last|all|I,J,...] [--set Key=Value]... <picture.pfm>[*frames]...
 //
 // DLSS's own DLL is looked for in --snippets, else in the snippets folder beside the exe (tools/nrloop.py prepare
@@ -18,7 +18,8 @@
 // after the first evaluation. Frame 0 is a Reset; with --cuts so is the first frame of every picture. --fps paces the
 // frames on the wall clock (the scene meter's speeds are in seconds); without it they go as fast as the GPU does.
 // --exposure gives DLSS (and so dxgi.dll) a 1x1 exposure texture holding X; without it DLSS has AutoExposure.
-// --pre-exposure passes DLSS.Pre.Exposure.
+// --pre-exposure passes DLSS.Pre.Exposure. With --exposure-gap the middle third
+// withdraws the optional texture on the same handles, without a game Reset.
 //
 // Before anything else it writes dlssnr.ini beside itself, replacing what was there: Badge=0, StatsLog=0, then each
 // --set in order (a later line wins), so a run's settings are exactly the ones it was given.
@@ -32,6 +33,7 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -507,7 +509,9 @@ struct Options
     unsigned frames = 90;
     bool sdr = false;
     bool cuts = false;
+    bool gpuTime = false;
     bool haveExposure = false;
+    bool exposureGap = false;
     float exposure = 1.0f;
     bool havePreExposure = false;
     float preExposure = 1.0f;
@@ -531,6 +535,10 @@ bool ParseOptions(int argc, wchar_t** argv, Options* o)
             o->sdr = true;
         else if (arg == L"--cuts")
             o->cuts = true;
+        else if (arg == L"--gpu-time")
+            o->gpuTime = true;
+        else if (arg == L"--exposure-gap")
+            o->exposureGap = true;
         else if (arg == L"--exposure" && hasValue)
         {
             o->haveExposure = true;
@@ -559,7 +567,8 @@ bool ParseOptions(int argc, wchar_t** argv, Options* o)
         else
             return false;
     }
-    return !o->out.empty() && !o->pictures.empty() && o->frames != 0;
+    return !o->out.empty() && !o->pictures.empty() && o->frames != 0 &&
+           (!o->exposureGap || (o->haveExposure && !o->sdr));
 }
 
 bool WriteIni(const std::wstring& path, const std::vector<std::string>& sets)
@@ -628,8 +637,8 @@ int wmain(int argc, wchar_t** argv)
 {
     Options o;
     if (!ParseOptions(argc, argv, &o))
-        return Fail("usage: nrhost --out <folder> [--snippets <folder>] [--sdr] [--exposure X] [--pre-exposure X]\n"
-                    "              [--fps F] [--cuts] [--frames N] [--capture last|all|I,J,...] [--set Key=Value]...\n"
+        return Fail("usage: nrhost --out <folder> [--snippets <folder>] [--sdr] [--exposure X] [--exposure-gap] [--pre-exposure X]\n"
+                    "              [--fps F] [--cuts] [--gpu-time] [--frames N] [--capture last|all|I,J,...] [--set Key=Value]...\n"
                     "              <picture.pfm>[*frames]...");
     g_sdr = o.sdr;
     const std::wstring exeFolder = FolderOf(nullptr);
@@ -773,6 +782,23 @@ int wmain(int argc, wchar_t** argv)
     }
     Say("SR: two features at DLAA %ux%u, flags 0x%X", w, h, unsigned(flags));
 
+    // Optional GPU timing of the followed SR feature including NR. Keep the second feature, pacing, upload
+    // and capture out of the interval. Submit already waits for completion, so two timestamps are enough.
+    ID3D12QueryHeap* timer = nullptr;
+    ID3D12Resource* stamps = nullptr;
+    UINT64 hz = 0;
+    std::vector<double> timings;
+    if (o.gpuTime)
+    {
+        D3D12_QUERY_HEAP_DESC desc = {};
+        desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+        desc.Count = 2;
+        stamps = MakeBuffer(D3D12_HEAP_TYPE_READBACK, 16, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (!stamps || FAILED(g.queue->GetTimestampFrequency(&hz)) || !hz ||
+            FAILED(g.device->CreateQueryHeap(&desc, IID_PPV_ARGS(&timer))))
+            return Fail("no GPU timestamps");
+    }
+
     // The frames.
     LARGE_INTEGER frequency, start, now;
     QueryPerformanceFrequency(&frequency);
@@ -795,6 +821,7 @@ int wmain(int argc, wchar_t** argv)
             shown = pic;
         }
         const unsigned reset = frame == 0 || (o.cuts && newPicture) ? 1u : 0u;
+        const bool gap = o.exposureGap && frame >= total / 3 && frame < total - total / 3;
         for (Sr& s : sr)
         {
             NVSDK_NGX_Parameter* p = s.params;
@@ -812,8 +839,15 @@ int wmain(int argc, wchar_t** argv)
             if (o.havePreExposure)
                 p->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, o.preExposure);
             if (exposure != nullptr)
-                p->Set(NVSDK_NGX_Parameter_ExposureTexture, exposure);
+                p->Set(NVSDK_NGX_Parameter_ExposureTexture, gap ? nullptr : exposure);
+            if (timer && &s == &sr[0])
+                g.list->EndQuery(timer, D3D12_QUERY_TYPE_TIMESTAMP, 0);
             result = evaluate(g.list, s.handle, p, nullptr);
+            if (timer && &s == &sr[0])
+            {
+                g.list->EndQuery(timer, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                g.list->ResolveQueryData(timer, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, stamps, 0);
+            }
             if (result != NVSDK_NGX_Result_Success)
             {
                 if (++failures <= 5)
@@ -830,6 +864,17 @@ int wmain(int argc, wchar_t** argv)
             }
         if (!Submit("frame"))
             return Fail("frame %u did not run", frame);
+        if (timer && frame >= 32)
+        {
+            void* clockData = nullptr;
+            if (FAILED(stamps->Map(0, nullptr, &clockData)))
+                return Fail("cannot read GPU timestamps");
+            UINT64 ts[2];
+            std::memcpy(ts, clockData, sizeof ts);
+            const D3D12_RANGE empty = {};
+            stamps->Unmap(0, &empty);
+            timings.push_back(1000.0 * double(ts[1] - ts[0]) / double(hz));
+        }
         if (capture)
         {
             const char* const kinds[2] = { "nr", "dlss" };
@@ -859,6 +904,21 @@ int wmain(int argc, wchar_t** argv)
     QueryPerformanceCounter(&now);
     Say("ran %u frames in %.1f s, %u captured, %u evaluations failed", total,
         double(now.QuadPart - start.QuadPart) / double(frequency.QuadPart), written, failures);
+    if (timer)
+    {
+        stamps->Release();
+        timer->Release();
+        if (!timings.empty())
+        {
+            std::sort(timings.begin(), timings.end());
+            const size_t n = timings.size();
+            double sum = 0;
+            for (double ms : timings)
+                sum += ms;
+            Say("GPU SR+NR ms (%zu frames, 32 warmup): mean %.4f p50 %.4f p95 %.4f p99 %.4f max %.4f", n,
+                sum / double(n), timings[n / 2], timings[n * 95 / 100], timings[n * 99 / 100], timings.back());
+        }
+    }
 
     // As a game ends: the features released, then the core shut down (dxgi.dll shuts the model down first).
     for (Sr& s : sr)

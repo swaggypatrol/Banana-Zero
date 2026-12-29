@@ -21,6 +21,7 @@
 #include "menu.h"
 #include "nr_dx12.h"
 #include "nvsdk_ngx.h"
+#include "nr_ngx_inputs.h"
 
 namespace
 {
@@ -169,14 +170,15 @@ struct Tracked
     std::atomic<unsigned> outHeight { 0 };
     std::atomic<unsigned> renderWidth { 0 };
     std::atomic<unsigned> renderHeight { 0 };
-    std::atomic<int> createFlags { 0 };
+    std::atomic<int> createFlags { -1 };
+    std::atomic<int> depthType { -1 };
 };
 
 // What CreateFeature(SR/RR) was given, as far as we read it.
 struct CreateInfo
 {
     unsigned width = 0, height = 0, outWidth = 0, outHeight = 0;
-    int quality = -1, flags = 0;
+    int quality = -1, flags = -1, depthType = -1;
     bool haveSize = false, haveOut = false, haveQuality = false, haveFlags = false;
 };
 
@@ -226,6 +228,7 @@ bool Track(const NVSDK_NGX_Handle* handle, unsigned feature, unsigned id, const 
         slot->renderWidth.store(info.width, std::memory_order_relaxed);
         slot->renderHeight.store(info.height, std::memory_order_relaxed);
         slot->createFlags.store(info.flags, std::memory_order_relaxed);
+        slot->depthType.store(info.depthType, std::memory_order_relaxed);
         slot->handle.store(handle, std::memory_order_release);
         if (slot == &g_tracked[end])
             g_trackedEnd.store(end + 1, std::memory_order_release);
@@ -406,22 +409,24 @@ using CoreShutdown1 = decltype(&NVSDK_NGX_D3D12_Shutdown1);
 using CoreShutdown = NVSDK_NGX_Result(NVSDK_CONV*)(); // the SDK declares it only under NGX_ENABLE_DEPRECATED_SHUTDOWN
 
 // The SR/RR creation parameters the NR pass depends on. Only read; the game's parameters stay as they are.
-CreateInfo ReadCreateParameters(const NVSDK_NGX_Parameter* params)
+CreateInfo ReadCreateParameters(const NVSDK_NGX_Parameter* params, bool rr)
 {
     CreateInfo info;
-    info.haveSize = params->Get(NVSDK_NGX_Parameter_Width, &info.width) == NVSDK_NGX_Result_Success &&
-                    params->Get(NVSDK_NGX_Parameter_Height, &info.height) == NVSDK_NGX_Result_Success;
-    info.haveOut = params->Get(NVSDK_NGX_Parameter_OutWidth, &info.outWidth) == NVSDK_NGX_Result_Success &&
-                   params->Get(NVSDK_NGX_Parameter_OutHeight, &info.outHeight) == NVSDK_NGX_Result_Success;
+    info.width = NrNgx::Unsigned(params, NVSDK_NGX_Parameter_Width);
+    info.height = NrNgx::Unsigned(params, NVSDK_NGX_Parameter_Height);
+    info.haveSize = info.width > 0 && info.height > 0;
+    info.outWidth = NrNgx::Unsigned(params, NVSDK_NGX_Parameter_OutWidth);
+    info.outHeight = NrNgx::Unsigned(params, NVSDK_NGX_Parameter_OutHeight);
+    info.haveOut = info.outWidth > 0 && info.outHeight > 0;
     info.haveQuality = params->Get(NVSDK_NGX_Parameter_PerfQualityValue, &info.quality) == NVSDK_NGX_Result_Success;
-    info.haveFlags =
-        params->Get(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, &info.flags) == NVSDK_NGX_Result_Success;
+    info.flags = NrNgx::Option(params, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags);
+    info.haveFlags = info.flags >= 0;
+    if (rr)
+        info.depthType = NrNgx::DepthType(params);
     if (!info.haveSize)
         info.width = info.height = 0;
     if (!info.haveOut)
         info.outWidth = info.outHeight = 0;
-    if (!info.haveFlags)
-        info.flags = 0;
     return info;
 }
 
@@ -483,7 +488,7 @@ void OnCreate(unsigned feature, const NVSDK_NGX_Parameter* params, const NVSDK_N
     const unsigned id = handle->Id;
     g_counts[Slot(feature)].created.fetch_add(1, std::memory_order_relaxed);
     const bool upscaler = (feature == kFeatureSR || feature == kFeatureRR) && params != nullptr;
-    const CreateInfo info = upscaler ? ReadCreateParameters(params) : CreateInfo();
+    const CreateInfo info = upscaler ? ReadCreateParameters(params, feature == kFeatureRR) : CreateInfo();
     const bool tracked = Track(handle, feature, id, info);
     Log("CreateFeature(%s) -> 0x%08X, handle #%u, from %s, thread %lu%s", label, unsigned(result), id, from,
         GetCurrentThreadId(), tracked ? "" : "; the handle table is full, its evaluations count as unknown");
@@ -614,7 +619,8 @@ NVSDK_NGX_Result NVSDK_CONV HookEvaluateFeature(ID3D12GraphicsCommandList* list,
                                       tracked->outHeight.load(std::memory_order_relaxed),
                                       tracked->renderWidth.load(std::memory_order_relaxed),
                                       tracked->renderHeight.load(std::memory_order_relaxed),
-                                      tracked->createFlags.load(std::memory_order_relaxed) };
+                                      tracked->createFlags.load(std::memory_order_relaxed),
+                                      tracked->depthType.load(std::memory_order_relaxed) };
             MenuOnEvaluate(list);
             NrAfterEvaluate(list, params, source);
         }

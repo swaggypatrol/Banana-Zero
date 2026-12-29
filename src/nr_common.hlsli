@@ -30,6 +30,78 @@ static const float kHeavyU = 0.64644661;
 
 float Max3(float3 v) { return max(v.r, max(v.g, v.b)); }
 
+// A cleared depth sample. Use the same predicate for the overlay, the meter and the final sky.
+bool IsSky(float d)
+{
+    return !(g.flags & NR_DEPTH_NO_SKY) && d >= 0.0 && d <= 1.0 &&
+           ((g.flags & NR_FLAG_DEPTH_INVERTED) ? d <= 1e-6 : d >= 1.0 - 1e-6);
+}
+
+float SurfaceDepthAt(uint2 pixel)
+{
+    const uint2 size = uint2(g.guideWidth, g.guideHeight);
+    const uint2 q = min((2 * pixel + 1) * size / (2 * uint2(g.width, g.height)), size - 1);
+    return gFrame.Load(int3(q + uint2(g.depthBaseX, g.depthBaseY), 0)).x;
+}
+
+bool SkyAtPixel(uint2 pixel)
+{
+    if (g.flags & NR_DEPTH_NO_SKY)
+        return false;
+    return IsSky(SurfaceDepthAt(pixel));
+}
+
+// Work in device depth measured from the sky endpoint, for either depth convention.
+// No camera near plane, distance in metres or game-specific threshold is assumed.
+float SurfaceLogDepth(float d, uint hint)
+{
+    // Match the existing log bands for ordinary hardware Z. Linear view Z can
+    // use either sign. With no direction, preserve ordering and resolution at
+    // both ends of [0,1] without declaring either endpoint to be the sky.
+    if (g.flags & NR_FLAG_LINEAR_DEPTH)
+        return -min(19.0, log2(1.0 + abs(d)));
+    if (g.flags & NR_FLAG_RELATIVE_DEPTH)
+    {
+        const float z = saturate(d);
+        // Use all ten layers at the densely populated end if the current
+        // distribution favours it. This hint never enables a sky mask.
+        if (hint != 0)
+            return log2(max(hint == 2 ? z : 1.0 - z, 1e-6));
+        const float odds = max(z, 1e-6) / max(1.0 - z, 1e-6);
+        return clamp(0.5 * log2(odds) - 9.5, -19.0, 0.0);
+    }
+    return log2(max((g.flags & NR_FLAG_DEPTH_INVERTED) ? d : 1.0 - d, 1e-6));
+}
+
+float DepthLayer(float logDepth)
+{
+    return clamp(-0.5 * logDepth - 0.5, 0.0, float(NR_DEPTH_LAYERS - 1));
+}
+
+uint RegionIndex(uint2 cell, uint layer)
+{
+    return (cell.y * g.lightCols + cell.x) * NR_DEPTH_LAYERS + layer;
+}
+uint RegionOutput(uint2 cell, uint layer) { return NR_LIGHT_OFFSET + RegionIndex(cell, layer) * 16u; }
+uint RegionHistory(uint2 cell, uint layer, uint frame)
+{
+    return NR_REGION_BANKS + ((frame & 1u) * NR_REGION_RECORDS + RegionIndex(cell, layer)) * NR_REGION_STRIDE;
+}
+
+uint LightAddress(uint2 cell)
+{
+    return NR_LIGHT_OFFSET + 8u * (cell.y * g.lightCols + cell.x);
+}
+
+float SurfaceBand(float logY) { return saturate((logY + 10.0) / 8.0); }
+
+// Remove a fast change in the slope of NR's response to input light. Both the broad
+// field and its full-resolution residual must use exactly the same adjusted change.
+float SurfaceDelta(float logY, float deltaEV, float slopeCorrection)
+{
+    return deltaEV + (SurfaceBand(logY) - 0.5) * slopeCorrection;
+}
+
 // A channel the model can be given: NaN is 0, below zero is 0, infinity is a very large number.
 float Clean1(float v) { return isnan(v) ? 0.0 : clamp(v, 0.0, 1.0e30); }
 float3 Clean(float3 c) { return float3(Clean1(c.r), Clean1(c.g), Clean1(c.b)); }
@@ -75,6 +147,27 @@ float ShoulderInverse(float y, float s)
 
 // What undoing the shoulder multiplies a proxy pixel by, given its largest channel y: 1 below the shoulder.
 float InverseScale(float y, float s) { return y > s ? ShoulderInverse(y, s) / max(y, 1.0e-20) : 1.0; }
+
+// A continuous coordinate on the game's sky, from dim cloud to bright sky. Both meter
+// and composite use the *input*, so a change in the model cannot move the reference.
+float SkyBand(float yp)
+{
+    return smoothstep(-5.5, -1.75, log2(max(yp, 1.0e-6)));
+}
+
+// RGB values are linear in the proxy's range. Use the game's HDR radiance as the reference.
+// Around a clipped sun, a one-code difference can explode through the inverse shoulder. Soften
+// just the extra expansion above the shoulder, keeping the original sun's radiance available.
+float SkyDeltaEV(float3 p, float3 o, float yp, float yo)
+{
+    float delta = log2(max(yo, 1.0e-6)) - log2(max(yp, 1.0e-6));
+    if (g.flags & NR_FLAG_LINEAR_HDR)
+    {
+        const float extra = log2(InverseScale(Max3(o), g.shoulder) / InverseScale(Max3(p), g.shoulder));
+        delta += (1.0 - smoothstep(0.90, 1.0, Max3(p))) * extra / (1.0 + abs(extra));
+    }
+    return clamp(delta, -3.0, 3.0);
+}
 
 
 // The frame as the model's input (linear, before sRGB): white point, then the shoulder on the largest channel.

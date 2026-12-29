@@ -38,7 +38,7 @@ It is NVIDIA's and not ours to hand out, so you bring your own, the way you brin
 | New-model standalone tests | RTX 5090, driver 621.01, model 310.9.16.0, presets 1 and 2; see [compatibility notes](docs/DLSSNR_COMPATIBILITY.md) |
 | Frequency response | One frame in, the same frame out |
 | Crossover point | Right after DLSS, before tone mapping, the HUD and frame generation |
-| Distortion | Each pixel moves at most 1 EV brighter or darker by default. Hard limit, not a suggestion |
+| Output | Full-resolution Pure NR+ with optional adaptive lighting and highlight protection |
 
 ### Tested games
 
@@ -50,8 +50,7 @@ It is NVIDIA's and not ours to hand out, so you bring your own, the way you brin
 | Gears of War E-Day | `<game folder>\FairlightConcept\Binaries\Win64\`, next to `GoWEDay-Steam.exe`. Ships EasyAntiCheat: see [Anti-cheat](#anti-cheat) | Super Resolution, plus Frame Generation through Streamline |
 | Grand Theft Auto V Enhanced | The game's root folder, next to `GTA5_Enhanced.exe`. Ships BattlEye: see [Anti-cheat](#anti-cheat) | Super Resolution + Frame Generation, through Streamline |
 
-Other DX12 games with DLSS should work the same way in principle. "In principle" is doing some heavy lifting in that
-sentence; please report back.
+This table records earlier game tests. For a new title or build, see [Checking a different game](#checking-a-different-game).
 
 ## Installation
 
@@ -97,164 +96,196 @@ There is none. It sounds its best on day one. We just always wanted to write tha
 ## The in-game menu
 
 Press **`End`**. The menu only opens while the game is actually running DLSS, so not in the main menu. Close it with
-`End` again, `Esc`, or the Close menu button.
+`End` again, `Esc`, or the **Close** button.
 
 - While the menu is open the game gets no mouse input, and in most games no keyboard input either (in Gears of War
   E-Day the keys you press reach the game as well). It gets it all back when the menu closes.
 - Holding a key or a mouse button as the menu opens (`End` itself counts)? That device stays the game's until you let
   go, so the game sees the release and you don't keep walking. After ten seconds the menu takes it anyway, and a game
   that reads raw input, like GTA V, may then treat that key as held until you press it again.
-- **Sliders apply while you drag**: the picture follows the mouse, step by step. No Apply button. We trust you.
-- **Right-click a slider** to put it back to its default. `Ctrl`+click to type a number.
-- A **hollow slider** means "not set, the model uses its own default". Click or drag it to take over; right-click to
-  hand it back.
-- Everything is saved to `dlssnr.ini` next to `dxgi.dll`, a second after the last change and when the menu closes.
+- Drag a slider for live changes. Click its number or Ctrl+click its track to type a value. Enter applies it
+  and Esc cancels the edit. Right-click a slider to reset it.
+- A hollow thumb and **Default** mean the model chooses the value. Drag or type to override it.
+- Persistent settings are saved to `dlssnr.ini` next to `dxgi.dll`, a second after the last change and when the menu closes.
   Only the keys you changed are written; your own comments and lines in the file stay put. Edit the file by hand while
   the game runs and it is picked up too. If the menu cannot write that file (in GTA V something holds it open while
   the game runs), it saves a copy in `%LOCALAPPDATA%\Banana-Zero` instead, and from the next start on that copy is
   the file to edit (see [dlssnr.ini](#dlssnrini)).
-- The status line at the top reads like `3840x2160 RR HDR   NR's own processing 0.22 ms on the GPU, the model 7.17 ms`:
-  resolution, which DLSS the game uses, HDR or not, and the GPU time of the NR pass apart from the model's (the encode,
-  the white balance and the composite) next to the model's own. Below it, what holds NR back, if anything (A/B, off,
-  frozen). The counts and versions are under Diagnostics on the Compare page.
-- Four pages: **Picture**, **Model**, **Compare** and **Settings**. The rarely needed parts are folded.
+- The footer shows resolution, SR or RR, input format, active weights and total NR GPU time when available.
+  Open **Settings → Preview and diagnostics** for the breakdown.
 
-### The top row
-
-| Control | What it does |
+| Tab | Controls |
 |---|---|
-| **NR on** | The master power switch. Off means the game runs exactly as if Banana-Zero were a plain pass-through |
-| **A/B: show original** | Shows the untouched picture until you click again. Not saved. The best tool in the box |
-| **Freeze frame** | Every frame reuses one captured frame, so every slider is judged on the same picture. Closing the menu unfreezes |
+| **Pure NR+** | Adaptive lighting, sky, highlight protection and the three filters |
+| **Model** | Weights, style, strength, local adjustments, masks and the model's HDR input |
+| **Settings** | Shortcuts, interface, preview, diagnostics and full reset |
 
-### Picture
+**NR on**, **Freeze**, **Split** and **A/B original** stay under the tabs. Freeze reuses the captured frame
+until released or the menu closes. Split shows DLSS on the left and Pure NR+ on the right. Adjust **DLSS share**
+to move the divider. A/B temporarily shows the full original frame. Click **Back to NR** to return.
 
-Three knobs. For most people, three knobs is plenty. Under them, Model input size (see
-[Model input size](#model-input-size-experimental)).
+### Checking a different game
 
-| Control | Range | What it does |
-|---|---|---|
-| **Strength** | 0 to 1.5, default 1 | How much of the model's change lands on screen. **0 is bit-for-bit what DLSS made** with overlays off. At zero the model runs only for the preview, overlays and diagnostics. Raising Strength again resets its history after a bypass. 1 applies the full change and 1.5 adds half again |
-| **Colour** | 0 to 1.5, default 1 | How much of the model's colour change comes along. 0 keeps the game's own colours and takes only brightness |
-| **Style** | Standard, Natural, Cinematic | The model's three built-in styles. NVIDIA has not documented what they do, so audition them. Takes effect on the next frame |
+The line under the comparison controls describes the current DLSS inputs. It follows the actual
+SR or RR call. In Streamline titles this covers the parameters passed to NGX by NVIDIA's
+[SR](https://github.com/NVIDIA-RTX/Streamline/blob/main/source/plugins/sl.dlss/dlssEntry.cpp#L664-L720)
+and [RR](https://github.com/NVIDIA-RTX/Streamline/blob/main/source/plugins/sl.dlss_d/dlss_dEntry.cpp#L839-L894)
+plugins. Engine data that never reaches the call is unavailable.
 
-### Model: weights, masks and strengths
-
-Open **Model** directly in the tab bar; these controls are not hidden inside Advanced. You only need the two
-Banana-Zero DLLs alongside your existing model DLL: no supplied or hand-edited INI is needed. Menu changes apply
-automatically and create/update the settings file after a short idle or when the menu closes. **Reset model controls**
-restores the model parameters (including Style), while leaving HDR/composite settings and keys alone.
-
-The model's own knobs. NVIDIA has not documented any of them. What they feed and where comes from taking the
-model's DLL apart; what they look like is our best guess from their names. Each one takes effect on the next frame,
-so you see it while you drag. Style, Local structure, Local tone, Auto mask and Skin structure also restart the
-model's memory of earlier frames at every step, so the picture looks a touch rougher while you drag them and for a
-frame or two after you let go.
-
-| Control | Range | Our best guess |
-|---|---|---|
-| **Model intensity** | 0 to 1 | Blends the model's result back towards its input, inside the model. Much the same job as Strength, which does it on the HDR frame and goes further, so leave this at 1 |
-| **Local structure** | 0 to 1.5 | Fine texture and small light-and-shade detail |
-| **Local tone** | 0 to 1.5 | Local contrast |
-| **Model weights** | dropdown: DLL default, HT (1), CC Small FP8 (2) | On 310.9.16.0, switching once keeps both models in VRAM until the output size changes or the game shuts down. Switching back reuses the feature and resets its history. New creations still wait 30 evaluations and count towards the limit of 64. Right-click restores DLL default (CC Small FP8). Later DLLs carrying both weight sets are marked unverified and rebuild on changes. 310.8 has HT only |
-| **Auto mask** | Off, On | Lets the model pick out skin by itself, so that Skin structure can treat it apart from everything else. **Combine**, in Depth and sky, says how it works with the sky sliders. With a sky slider in use it is disabled on 310.8; on 310.9.16.0 and later it stays usable unless Combine is set to \"Sky mask only\" |
-| **Skin structure** | follows local structure, or 0 to 1.5 | Texture on skin. Only does anything with Auto mask on (greyed out otherwise). Turn it down for less texture on faces |
-
-### Advanced image processing
-
-On **Picture**, **Advanced (rarely needed)** holds HDR encode and composite controls.
-
-*HDR encode.* The Witcher 3 and TLOU2 hand DLSS linear HDR values with no upper limit, even with Windows in SDR mode
-(GTA V hands it linear HDR too), but the model expects a finished-looking picture. So Banana-Zero shows it a
-stand-in: the frame divided by a **white point**, encoded like a display would, with highlights above the white point
-folded into a smooth **shoulder**.
-
-| Control | Range | What it does |
-|---|---|---|
-| **White point from** | Auto, Game exposure, Manual, Scene meter | What counts as "white". Auto (default) uses the game's exposure when the game provides it (TLOU2 and GTA V do) and meters the scene when it does not (Witcher 3). It decides every frame: GTA V provides none on some of its own screens, such as around its pause menu and when you quit, so Auto meters those frames. Each switch restarts the model's memory of earlier frames, once. The scene meter follows a brighter scene within about a second and a darker one over several, and lets the scene's brightness wander by a quarter of an EV without following it, so the picture does not breathe as you drive or look around |
-| **White point (EV)** | -2 to +2, default 0 | Shifts the white point. +1 hands the model a picture one stop darker |
-| **Highlight shoulder** | 0.50 to 0.90, default 0.70 | Where highlight compression starts, as a fraction of the white point |
-
-*Composite.* How the model's answer goes back into the real frame.
-
-| Control | Range | What it does |
-|---|---|---|
-| **Max gain (EV)** | 0 to 1.5, default 1 | The hard limit on how far any one pixel may move. Bright specks, noise or white fringes? Lower this first |
-| **Model white balance** | 0 to 1, default 0 | How much of the model's own white balance comes along (ini key `GlobalColour`). The model shifts the white balance of the whole picture as the scene changes (cooler whenever there is a lot of sky in The Witcher 3; in Forza Horizon 6 the greys of a road went yellow and blue by turns within seconds), so the colours drift as you drive or look around. At 0 it is measured every frame on the greyish parts of the picture, as a gain per colour channel, told apart from the model's change of saturation (which a near-grey colour, a warm-lit wall, shows as a tint of its own), and divided out of every pixel's colour change: greys stay grey, the model's local colour changes stay. A frame with very little grey in it (a loading screen) has less of it taken off. 1 keeps it, as before v0.3.0 |
-| **Highlight colour (EV)** | 0 to 4, default 2 | How far above the white point the model's colour change still goes in at full strength. Above it a pixel gets only as much colour as a display that tops out there would show, so a light hundreds of times as bright as the white point does not take on the colour of the model's glow around it (Forza Horizon 6's tail lights went purple). 0 stops at the white point; lower it if bright lights take on odd colours |
-
-### Compare
-
-| Control | What it does |
+| Status | Effect |
 |---|---|
-| **Split screen (original left, NR right)** + **Divider** | Side-by-side at the divider. Pair it with Freeze frame |
-| **Preview window** | Off, Model input (what the model sees), Model output (what it returns). Comes with a histogram and a few readings |
-| **Zebra stripes** | On the Model input preview: purple where highlights enter the shoulder, red where they are squeezed more than 3 EV. Purple belongs on skies, lamps and reflections, not on walls and faces. Healthy scenes showed roughly 3 to 16% purple |
-| **Calibration card** | Draws a test chart onto a frozen frame, with grey steps, mid grey, white, a bright dot and colour patches, all in units of the white point. Put the split-screen divider through the middle: the two halves should look the same. Where they differ, that knob has gone too far |
-| **Card corner** | Where the card goes |
-| **Diagnostics** | Frames processed, failures, how many times the model was built, the model DLL's version and the requested/active preset, the size the model gets, and the GPU time: the whole NR pass, the model's part and NR's own processing. Not in it: the CPU time in the hooks and the menu's own drawing |
+| **Full** (green) | Direct inputs for the current path. Display-encoded frames have no HDR input adjustments. |
+| **Inferred** (blue) | A usable value came from another input, such as a projection matrix or matching texture dimensions. |
+| **Reduced** (amber) | NR works with fewer guides or a fallback white source. Unavailable adjustments are grey. |
+| **DLSS only** (red) | The original frame passes through. Read the reason beside the label. |
 
-### Depth and sky (experimental)
+**Settings → Preview and diagnostics** lists individual inputs. Saved choices take effect again
+when the missing input returns. **Waiting**, **Paused** and **Frozen** are temporary states.
+A game must first reach a successful D3D12 DLSS SR or RR evaluation to open the menu.
 
-Folded at the end of the **Model** page. Two experiments with something the game hands DLSS anyway: how far away every
-pixel is. Neither does anything until you touch it, and Reset all puts both back.
+- Clear hardware depth with a known direction enables sky controls. Without flags, an unambiguous
+  RR perspective matrix can supply the direction. A matching RR display-depth texture can replace
+  missing primary depth. Linear depth retains the ten bands but has no reliable sky endpoint.
+- With unknown direction, the existing 4,096 samples steer layer precision toward the denser end
+  of the range. Ambiguous distributions use symmetric bands. These votes never select sky pixels.
+- Without reliable motion scale or extent, Adaptive stops reprojecting and disables dilation.
+  If NR has its required resources but Adaptive cannot read either guide, it still stabilises by region.
+  Missing required resources, an unusable output or a failed model evaluation leave the DLSS frame intact.
 
-| Control | Range | What it does |
+### Pure NR+
+
+This build always uses Pure NR+ at full resolution. It reads older files without asking for an output mode.
+To see the direct model result, turn off **Adaptive** and **Filters** and set **Protect whites** to 0%.
+If an old file has disabled the pass with a zero detail strength, click **Restore NR output**.
+
+The direct path writes display-encoded RGB to an SDR target. For a linear HDR target it decodes sRGB and undoes
+the input shoulder and white-point scaling. A clipped peak has no unique inverse, so very bright lights can change
+substantially. The game can still apply its own post-processing.
+
+**Pure NR+** uses a smooth curve on the brightest linear RGB channel and scales all three channels together.
+The curve starts above twice the white point on a linear HDR target or 80% of linear white on an SDR target.
+If the original pixel was already brighter, the curve starts at its original peak. Below that threshold, with
+manual colour and exposure stability off, the result is identical to Pure NR. The curve samples no neighbouring pixels. It reduces
+contrast in highlights and cannot restore detail already clipped in the model's output.
+
+#### Calibrating added highlights in Pure NR+
+
+Leave the game's HDR settings as calibrated. Choose **Pure NR+ → Test highlights**.
+Set **Protect whites** to 100% and move left until you can just make out the sun in the bright
+square on the right. Click **Done** to hide it. The slider saves automatically. Right-click it for
+the original 50% curve. At 0% the protection is off and manual colour still works.
+
+The sun and its background are two neutral test levels processed by the same curve as a new NR highlight.
+They bypass model inference and manual colour. The game may still tone-map both. This is a visual check
+of highlight separation in that scene. If the square stays blank, reset to 50% and compare real reflections
+or bright clouds. Changing tabs or closing the menu also hides the square. It never starts on its own.
+
+#### Adaptive lighting
+
+**Adaptive** is on by default. Compare it on and off while walking past a lamp. Watch a distant wall,
+a shaded area, and the sky. Highlight protection and manual colour work with the checkbox in either state.
+
+- The meter compares 4,096 points to detect cuts and account for shifts of the HDR white point.
+  Changes in the input's brightness pass through. A nearby torch no longer adjusts the whole picture.
+- The filter samples up to 20 × 12 overlapping regions. With depth it separates each region into ten
+  overlapping bands so foliage and distant hills can change independently. Without a readable depth view it uses a single
+  estimate per region. It tracks the change in brightness and contrast added by NR relative to the same
+  frame's input. A sudden jump gets a short correction. Repeated reversals sustain it. Stable NR lighting
+  and slow ramps retain their spatial shape.
+- With usable motion vectors and scale the filter looks up the previous location of each region. It checks depth when available,
+  brightness, contrast, colour and sample coverage. It discards stale history after cuts and gaps. The filter
+  stores numbers only. Each output pixel uses this frame's texture and colour.
+- **Keep NR sky** is on by default. It tracks dim and bright sky separately and keeps the current NR cloud
+  detail. Saturated sunlight fades toward the source. Turn this off for the original sky. Without usable depth,
+  sky pixels use the regional path. Check the mask in **Model → Depth and sky → Show sky mask**.
+  Set **Sky tone** and **Sky structure** to 1.0 for the same model settings as the ground.
+
+Fast intentional changes in the model's lighting can briefly attract a correction. A game can also change
+exposure after the plugin. The log's `regions (valid, tracked, active)` gives counts on that sampled frame
+and a peak correction estimate in stops. With depth, `layers` reports the same counts across depth bands.
+`multi` counts regions with three or more usable bands. `sky NR` or `sky bypass` reports sky coverage.
+`correction EV (dim, bright)` records both sky corrections. The two sky step measurements precede correction.
+
+The status beside **Adaptive** reports the inputs actually used on the last NR frame. **Depth + motion**
+uses both. **Depth**, **Motion only** and **Regions only** indicate which inputs remain available.
+
+#### Filters
+
+Use **Freeze** to compare the same frame. Toggle **Filters** to bypass all three sliders together.
+**Reset filters** puts them at zero and keeps the saved mix available. Adaptive and highlight protection
+stay independent.
+
+| Filter | Range | Effect |
 |---|---|---|
-| **Dilate by depth** | Off, On | Each motion vector takes the motion of whatever is nearest among itself and its four neighbours, so the edge of a moving thing moves with the thing, not with what is behind it. `nrprobe --tuning` measured it a little better over most of the frame and a little worse right on thin moving things. Judge it in motion: pan the camera past poles, branches and railings against the sky |
-| **Sky local tone** | 0 to 1.5, default 1 | Local tone on the sky alone, as a multiple of Local tone. 1 is the same as the rest of the picture, 0.5 half as much, 0 none. Watch cloud contrast and smooth gradients |
-| **Sky local structure** | 0 to 1.5, default 1 | The same for Local structure: the fine texture in clouds. Turn it down if the sky looks grainy |
-| **Show what counts as sky** | Off, On | Purple stripes over what the sky sliders work on. Not saved |
-| **Combine** | Auto (default), Sky mask only, Average, Keep the lower, Keep the higher | 310.9.16.0 and later (DLLs with the `DLSSNR.MaskBlendMode` key). How Sky local structure and Auto mask's Skin structure work together while both are in use: both set a structure strength, and the model gets one. **Auto** picks for you from the sliders: anything turned down and nothing up, keep the lower (each lowered setting is kept exactly); anything up and nothing down, keep the higher; one up and one down, average (no choice keeps both, each gets half). A line under it says what is in use now and why, with the numbers. **Sky mask only** is the old rule: the sky mask turns Auto mask off. Only structure is combined; Sky local tone always applies. Without Auto mask or with both sky sliders at 1 there is nothing to combine. Taken from the DLL's GPU code and confirmed on an RTX 5090 (`nrprobe --mask-tests`) |
+| **Hue** | ±30° | Rotates colours. Positive turns red towards yellow. |
+| **Warmth** | ±0.25 EV | Left cools the image and right warms it. |
+| **Colour** | ±100% | Scales a mix of colour adjustments together. Zero leaves Hue and Warmth alone. |
 
-The sky is whatever sits at the far end of the game's depth: the sky dome, and anything else the game never gave a
-depth. Indoors, unless a window shows the sky, there is none and the sky sliders have nothing to work on; Show what
-counts as sky tells you. The model looks at the picture as a whole, so what the sky gets moves the rest of the
-picture too, by about a fifth as much.
+On upgrade, the existing adjustments become a reference mix. Hover over **Colour** to see its level.
+The largest relative adjustment determines the signed percentage. For example, foliage −0.06, firelight
++0.28 and water/sky +0.60 start at +60%. At +30% each has half its original strength. Returning to +60%
+restores the original numbers. The menu stores the amount separately so repeated changes do not accumulate.
 
-### Model input size (experimental)
+A new profile and the opposite side of zero use a standard mix. Move right to boost faded colour, especially
+warm lights, or left to soften it. The adjustments select pixels by colour and brightness, so similar paint or
+clothes can change too. The input can help recover colour in bright flames, but an area that is white both
+before and after NR provides no colour to recover. The settings stay fixed across frames.
 
-On the **Picture** page. The 310.8 model costs about 7 ms a frame at 4K on an RTX 5090, nearly all of it inside the
-model, and its time follows the number of pixels it looks at. This slider trades some of its effect for some of that
-time. DLSS is not touched: the game
-renders and upscales exactly as before, and only the model's own copy of the frame gets smaller.
+### Model
 
-| Control | Range | What it does |
-|---|---|---|
-| **Model input size** | 33.3% to 100%, default 100% | The model looks at a copy of the frame this big on each side. What it changes is carried back to the full frame along the full frame's own edges, so outlines stay sharp; what thins out is the finest of the model's own detail. 100% is the model on the whole frame, as before. The slider has notches at 33.3%, 50%, 66.7% and 80%: it clicks into one and stays there for a little more mouse travel, so they are easy to hit. Between them it moves in 1% steps. A notch holds on to the grab, so the step just past it is reached by coming back from the other side. Applies while you drag; each new size restarts the model's memory of earlier frames, so the picture looks a touch rougher for a frame or two |
+The model controls are undocumented. Their visual effects are estimates from testing. Changing Style,
+Local structure, Local tone, Auto mask or Skin structure can restart the model's history. Let the image
+settle after dragging. **Reset model** restores model settings, sky and motion while retaining HDR input
+and the Pure NR+ settings.
 
-The model's time is on the status line at the top; the size the model actually gets, and the whole pass, are under
-Diagnostics on the Compare page. Both are measured on the GPU at every frame (the median of the last 16 frames; the
-log's 10-second lines carry them too).
+| Control | Effect |
+|---|---|
+| **Weights** | DLL default, HT or CC Small FP8. On 310.9.16.0 the default is CC Small FP8. Switching keeps both features in VRAM until output size changes or the game exits. 310.8 has HT only. |
+| **Style** | Standard, Natural or Cinematic. |
+| **Intensity** | Model strength from 0 to 1. Leave at 1 for full effect. |
+| **Local tone** | Local contrast from 0 to 1.5. |
+| **Local structure** | Fine texture from 0 to 1.5. |
+| **Auto mask** | Enables the model's skin adjustments where supported. |
+| **Skin structure** | Appears with Auto mask. Type −1 to follow Local structure or pick 0 to 1.5. |
 
-`nrprobe` timed the model alone on an RTX 5090 at 4K: 7.1 ms at 100%, 4.4 at 75%, 3.8 at 66.7%, 2.9 at 50%, and 2.4 for
-a 1280x720 picture, which is 33.3%. The slider stops at a third because about 1.7 ms of the model's time does not
-shrink with the picture: below that, the picture would keep thinning for very little time back. Judge the trade with
-A/B and Split screen.
+#### Depth and sky
+
+**Sky tone** and **Sky structure** multiply their respective local settings by 0 to 2. At 1 they match
+the ground. **Show sky mask** marks the far end of the depth buffer with purple stripes. Parts of the scene
+that lack depth may also be marked. The stripes clear when the section or the menu closes or you change tabs.
+
+**Mask blend** appears on supported models. With both sky and auto masks active, Auto keeps the lower
+structure value for reductions and the higher one for increases. Opposing adjustments are averaged.
+**Sky only** gives the sky mask priority. Sky tone remains independent. **Dilate motion** uses motion
+from the nearer surface at edges. Test this while panning past thin branches against the sky.
+
+#### HDR input
+
+This section is grey for display-encoded input. These settings control what the model sees.
+Use **Protect whites** for highlights added at the output.
+
+| Control | Effect |
+|---|---|
+| **White source** | Auto prefers the game's exposure texture, then the scene meter. Game exposure can also use a non-unit pre-exposure. With neither game data nor a meter, manual EV remains. The line below the selector shows the active source. |
+| **White point** | −4 to +4 EV. +1 hands the model a picture one stop darker. |
+| **Shoulder** | Starts compressing highlights at 0.50 to 0.95 of input white. Default 0.70. |
 
 ### Settings
 
-| Control | Default | What it does |
-|---|---|---|
-| **Menu** | End | Opens and closes the menu |
-| **A/B toggle** | not bound | A/B without opening the menu |
-| **Freeze frame** | not bound | Freezes and opens the menu; press again to unfreeze |
-| **Theme** | Kraft paper | Kraft paper or Dark |
-| **Menu colour** | Auto | Auto, SDR, HDR. Pick by hand if the menu looks too dark, too bright or washed out on an HDR display |
-| **Menu brightness (nits, HDR)** | 200 | How bright the menu's white is in HDR, 80 to 400 |
-| **Green badge (seconds)** | 3 | How long the power LED shows. 0 turns it off, for the minimalists |
+Click a shortcut and press a key to bind it. Esc cancels. **Default** restores End for the menu.
+**Clear** unbinds A/B or Freeze. The Freeze shortcut also opens the menu.
 
-To bind a key, click its button and press the key. `Esc` cancels, Clear unbinds.
+**Theme** selects Dark or Kraft paper. **Menu output** can follow the game or use SDR or HDR.
+**HDR menu** sets the interface white level from 80 to 400 nits. **Start badge** sets how long the
+green square appears when NR starts. Zero hides it.
 
-### Suggested tuning session
+**Preview and diagnostics** shows frame counts, failures, model version, requested and active weights,
+input sizes, depth convention, motion guidance, white source and GPU timings. **Model input** shows what the model sees. For linear HDR
+input optional stripes mark compression in magenta and strong compression in red. **Model output** shows
+the result before Pure NR+ adjustments.
 
-1. Stand somewhere with both bright and dark areas. Tick Freeze frame.
-2. Click A/B or turn on Split screen and see what NR actually changes. Adjust Strength to taste, pull Colour down if
-   colours drift, try each Style.
-3. That is usually it. For extra credit, open Advanced, set Preview window to Model input and check the stand-in looks
-   like your screen: too bright, push White point (EV) up; too dark, push it down.
-4. Unfreeze and walk around. Look at lamps, bright windows and skies for halos, noise or fringes. Found some? Lower Max
-   gain, then Strength.
+**Reset all tuning...** asks for confirmation before clearing the saved mix, model and picture settings.
+It keeps shortcuts, interface preferences and logging options.
 
 ## dlssnr.ini
 
@@ -264,45 +295,48 @@ writes it for you; this is for people who like to open the back panel.
 | Key | Values | Default | In the menu |
 |---|---|---|---|
 | `Enabled` | 1 / 0 | 1 | NR on |
-| `DetailStrength` | 0 to 2 | 1 | Strength |
-| `ColourStrength` | 0 to 2 | 1 | Colour |
-| `GlobalColour` | 0 to 1 | 0 | Model white balance |
+| `HighlightProtection` | 0 to 100% | 50 | Protect whites |
+| `ExposureStability` | `scene` or `off` | `scene` | Adaptive. Legacy enabled values including `game` and `nr` map to `scene`. |
+| `NRSky` | 0 / 1 | 1 | Keep NR sky. Requires Adaptive and sky depth. |
+| `DetailStrength` | 0 to 2 | 1 | Legacy zero bypasses the pass. Any positive setting uses full strength. |
+| `GradeEnabled` | 1 / 0 | 1 | Filters |
+| `Hue` | −180 to +180° (slider ±30°) | 0 | Hue |
+| `Warmth` | −0.25 to +0.25 EV | 0 | Warmth |
+| `Colour` | −1 to +1, shown as a percentage | saved mix or 0 | Colour |
 | `Style` | 0 standard, 1 natural, 2 cinematic | not set (standard) | Style |
-| `Intensity` | 0 to 1; more acts as 1 | not set (1) | Model intensity |
+| `Intensity` | 0 to 1; more acts as 1 | not set (1) | Intensity |
 | `LocalStructure` | 0 to 2 | not set (1) | Local structure |
 | `LocalTone` | 0 to 2 | not set (1) | Local tone |
 | `SkinStructure` | 0 to 2, -1 follows local structure; only with `AutoMask = 1` | not set (-1) | Skin structure |
 | `AutoMask` | 1 / 0 | not set (0) | Auto mask |
-| `Preset` | 0 DLL default, 1 HT, 2 CC Small FP8 | not set (0) | Model weights. 310.8 always selects HT. On 310.9.16.0, 0 and 2 share the same cached feature |
-| `MaskBlendMode` | `auto`, 0 to 3 | not set (Auto) | Combine (Model page, Depth and sky): not set or `auto` picks from the sliders; 0 sky mask only, 1 average, 2 keep the lower, 3 keep the higher. Not sent to DLLs without the key (310.8) |
-| `InputType` | `auto` / `linear` / `tonemapped` | `auto` | file only; `auto` follows the game's own HDR flag |
-| `WhiteSource` | `auto` / `exposure` / `scene` / `manual` | `auto` | White point from |
-| `WhiteEV` | -4 to +4 | 0 | White point (EV) |
-| `Shoulder` | 0.5 to 0.95 | 0.70 | Highlight shoulder |
-| `MaxGainEV` | 0 to 2 | 1 | Max gain (EV) |
-| `HighlightColour` | 0 to 6 | 2 | Highlight colour (EV) |
-| `Compare` | 1 / 0 | 0 | Split screen |
-| `CompareSplit` | 10 to 90 | 50 | Divider |
-| `Preview` | `off` / `input` / `output` | `off` | Preview window |
-| `Zebra` | 1 / 0 | 1 | Zebra stripes |
-| `CardCorner` | `topleft` / `topright` / `bottomleft` / `bottomright` | `bottomleft` | Card corner |
+| `Preset` | 0 DLL default, 1 HT, 2 CC Small FP8 | not set (0) | Weights. 310.8 always selects HT. On 310.9.16.0, 0 and 2 share the same cached feature |
+| `MaskBlendMode` | `auto`, 0 to 3 | not set (Auto) | Mask blend. 0 sky only, 1 average, 2 keep the lower, 3 keep the higher. Requires model support. |
+| `InputType` | `auto` / `linear` / `tonemapped` | `auto` | File only. Auto uses the explicit DLSS HDR flag. If absent, linear HDR requires floating-point colour and exposure evidence. |
+| `WhiteSource` | `auto` / `exposure` / `scene` / `manual` | `auto` | White source |
+| `WhiteEV` | -4 to +4 | 0 | White point |
+| `Shoulder` | 0.5 to 0.95 | 0.70 | Shoulder |
+| `Compare` | 1 / 0 | 0 | Split |
+| `CompareSplit` | 10 to 90 | 50 | DLSS share |
+| `Preview` | `off` / `input` / `output` | `off` | Preview |
+| `Zebra` | 1 / 0 | 1 | Highlight stripes in preview |
 | `MenuKey` | virtual-key code, hex | `0x23` (End) | Menu |
-| `ToggleKey` | same, 0 = not bound | 0 | A/B toggle |
-| `FreezeKey` | same | 0 | Freeze frame |
+| `ToggleKey` | same, 0 = not bound | 0 | A/B original |
+| `FreezeKey` | same | 0 | Freeze |
 | `MenuTheme` | `paper` / `dark` | `paper` | Theme |
-| `MenuColour` | `auto` / `sdr` / `hdr` | `auto` | Menu colour |
-| `MenuNits` | 80 to 400 | 200 | Menu brightness |
-| `Badge` | 0 to 10 seconds | 3 | Green badge |
-| `DilateMotion` | 1 / 0 | 0 | Dilate by depth |
-| `SkyTone` | 0 to 2 | 1 | Sky local tone |
-| `SkyStructure` | 0 to 2 | 1 | Sky local structure |
-| `ShowSky` | 1 / 0 | 0 | Show what counts as sky; the menu never saves it |
-| `ModelScale` | 33.3 to 100, read as the nearest of the slider's steps | 100 | Model input size |
+| `MenuColour` | `auto` / `sdr` / `hdr` | `auto` | Menu output |
+| `MenuNits` | 80 to 400 | 200 | HDR menu |
+| `Badge` | 0 to 10 seconds | 3 | Start badge |
+| `DilateMotion` | 1 / 0 | 0 | Dilate motion |
+| `SkyTone` | 0 to 2 | 1 | Sky tone |
+| `SkyStructure` | 0 to 2 | 1 | Sky structure |
 | `StatsLog` | seconds, 0 = off | 10 | file only; a statistics line in the log every N seconds (`tools/bzstats.py` reads them); on by default while Banana-Zero is being developed |
 | `DumpEvery` | seconds, 0 = off | 0 | file only; a frame dump to `%LOCALAPPDATA%\Banana-Zero\dumps` every N seconds, at most 16 (`tools/bzdump.py` turns them into pictures) |
 
-The file accepts wider ranges than the menu's sliders. Freeze, the calibration card, the sky's stripes and A/B are
-never saved.
+The file accepts wider ranges than the sliders. An absent `Colour` uses the original values of `Tint`,
+`Vibrance`, `Foliage`, `Firelight`, `WaterSky` and `Stone` directly. With a saved mix, `Colour=0` disables
+that mix without erasing it. `ColourStrength` is unrelated to the new slider. Freeze, A/B, the highlight
+test and the sky overlay are temporary. Obsolete `Card` and `CardCorner` keys are ignored and removed
+when the menu saves changes.
 
 When the menu cannot write the file next to the game (a read-only folder, the file held open by another program, or a
 security tool that stops the game replacing files), it writes its own copy, the file it read plus your changes, to
@@ -320,20 +354,18 @@ file next to the game (that one is not picked up then, and the menu's next save 
 | `End` does nothing | The game is not running DLSS at that moment (main menu, loading screen), or another tool uses End. Rebind `MenuKey` |
 | The game crashes at start | Another `dxgi.dll` or overlay is fighting for the same spot. Try with only Banana-Zero |
 | Resident Evil Requiem closes a few seconds in, NR on or off | The game's tamper check. Install [REFramework](#re-engine-games-and-reframework) |
-| Halos, noise, white fringes | Lower Max gain (EV), then Strength |
-| Colours look off | Lower Colour |
-| Menu too dark or washed out in HDR | Set Menu colour by hand and adjust Menu brightness |
+| Halos, noise, white fringes | Check Protect whites and Model → Intensity |
+| Colours look off | Freeze a frame. Toggle Filters and compare Hue, Warmth and Colour one at a time. |
+| Menu too dark or washed out in HDR | Set Menu output by hand and adjust HDR menu |
 | Menu changes do not reach `dlssnr.ini` next to the game, or are gone after a restart | Read `dlssnr.log`. `could not write ... (error 5 at the replace)` means the file is read-only, or Windows or a security tool refused the game the file; `(error 5 at the write)` means the game may not write that folder; `(error 32 at the replace)` means another program holds the file open (in GTA V something does while the game runs). In each case the menu saves its own copy instead, and the next start reads it (see [dlssnr.ini](#dlssnrini)). To keep the file next to the game after error 5 from a security tool, allow the game's `.exe` in that tool. `could not write ... either` means the copy failed too, and the changes are lost |
 | Something failed | Any failure means "no NR on this frame" and the game carries on as normal. `dlssnr.log` and `dlssnr.prev.log` (the previous session) have the details. Attach them to an issue |
 
 ## Known limitations
 
 - **DirectX 12 only.** Vulkan is the next milestone. DX11 is not planned.
-- **Tested in exactly five games.** The `dxgi.dll` export list comes from Windows 11; other Windows versions are
+- **Compatibility varies by game and build.** The `dxgi.dll` export list comes from Windows 11; other Windows versions are
   untested.
-- **It costs frame time.** About 7 ms per frame for the whole NR pass on an RTX 5090 at 4K output, nearly all of it
-  inside the model. The status line shows what it costs on your machine, and Model input size trades some of the
-  effect for time.
+- **It costs frame time.** Check the status line on your machine. This build runs the model at full resolution.
 - **The model's knobs are undocumented.** `nrprobe --tuning` measured that they act and what their defaults are; what
   each one does to the picture is our best guess from its name.
 - Night scenes in Witcher 3, the pause menus and photo modes have not been tested specifically.
@@ -372,15 +404,8 @@ file next to the game (that one is not picked up then, and the menu's next save 
   values included.
 - After a successful SR or RR evaluate, on the same command list, the NR pass encodes the stand-in picture, runs the
   model 1:1 at display size (no upscaling, it does not replace DLSS), and composites the result back.
-- The composite takes only the model's *ratio* of change per pixel and applies it to the untouched HDR frame, capped
-  by Max gain. That is why the model cannot make the whole picture blow out or go dark. Its colour change goes in at
-  most at the brightness Highlight colour sets above the white point, so a light far brighter than that gets no more
-  colour than one at it.
-- With Model input size below 100% the model gets a smaller copy instead, each of its pixels the average of the frame
-  pixels it covers. Its change comes back to full size through a guided filter: fitted in small windows against the
-  brightness of the model's input, applied to the brightness of each full-size pixel, and never more than the model
-  itself changed at the four nearest of its pixels. The model is not rebuilt for this; each frame it is simply handed
-  a smaller part of its input and output.
+- Pure NR+ decodes the full-resolution output, optionally applies the Adaptive corrections,
+  protects new highlights and applies manual colour once. Only the NR side of a split is changed.
 - The model only uses what the game already gives DLSS: colour, depth and motion vectors. No per-game patching.
 - The NR pass binds descriptor heaps, a compute root signature and pipelines of its own on the game's command list.
   Banana-Zero follows what the game has bound (through the command list's function table, or each list's own where
@@ -417,7 +442,10 @@ and a periodic report.
 ### Tests
 
 Run these from the repository root after a build. Exit code 0 means pass; a nonzero code means failure.
-`menutest --no-input` skips the two device-input suites, for testing settings and the panel without sending keyboard or mouse events.
+`menutest --no-input` tests the NGX input reader, menu and recovery without sending system keyboard or mouse events.
+`shadertest --warp-output` runs synthetic output checks on the software adapter. Use `--warp-dawn` for the lighting subset.
+With the real model in the test folder, `nrhost --exposure 1.2 --exposure-gap --frames 96 --capture 31,63,95 --out gap levels.pfm`
+withdraws exposure for the middle 32 frames. Check `NR inputs` in `dlssnr.log` for game texture, scene meter, then game texture again.
 
 | Program | Needs | Checks |
 |---|---|---|
@@ -463,6 +491,7 @@ Every build compares the new `dxgi.dll` with the local `System32\dxgi.dll` and w
 |---|---|
 | `src/main.cpp` | `DllMain`: loads the real `dxgi.dll`, fills the forwarding table |
 | `src/ngx_hook.*` | The five NGX hooks |
+| `src/nr_inputs.h`, `src/nr_ngx_inputs.h` | Per-frame capabilities, NGX parameter reader, fallback policy and labels |
 | `src/nr_dx12.*`, `src/nr_frame.h` | The NR pass: bridge, model, parameters, build and rebuild, encode, model, composite |
 | `src/model_config.*` | Known DLL version profiles, typed creation/evaluation keys, preset rebuild decisions |
 | `src/nr.hlsl`, `src/nr_stats.hlsl`, `src/nr_common.hlsli`, `src/nr_shared.h` | The compute shaders and the maths they share |

@@ -55,13 +55,12 @@ template <typename T> void Tunable(Key* key, const char* name, const ::Tunable<T
 const char* const kInputText[] = { "auto", "linear", "tonemapped" };
 const char* const kWhiteText[] = { "exposure", "manual", "scene", "auto" };
 const char* const kPreviewText[] = { "off", "input", "output" };
-const char* const kCornerText[] = { "topleft", "topright", "bottomleft", "bottomright" };
 const char* const kMenuColourText[] = { "auto", "sdr", "hdr" };
 const char* const kMenuThemeText[] = { "dark", "paper" };
 
 // The keys in the order new lines are added. `wanted` is set for a key whose line should exist: a value away from
-// the default, or a model parameter that is set. Room for the 35 keys MakePlan adds and a few more: nothing checks.
-constexpr unsigned kMaxKeys = 40;
+// the default, or a model parameter that is set. Leave room for the colour controls and a few more.
+constexpr unsigned kMaxKeys = 64;
 struct Plan
 {
     Key keys[kMaxKeys];
@@ -78,6 +77,12 @@ void Add(Plan* plan, const char* name, const char* alternative, bool wanted, con
     snprintf(k.value, sizeof k.value, "%s", value);
     plan->wanted[plan->count] = wanted;
     ++plan->count;
+}
+
+void Omit(Plan* plan, const char* name, const char* alternative = nullptr)
+{
+    Add(plan, name, alternative, false, "");
+    plan->keys[plan->count - 1].remove = true;
 }
 
 void AddBool(Plan* plan, const char* name, bool value, bool fallback)
@@ -132,9 +137,33 @@ Plan MakePlan(const Settings& s)
     AddChoice(&plan, "WhiteSource", nullptr, unsigned(s.whiteSource), unsigned(d.whiteSource), kWhiteText, 4);
     AddFloat(&plan, "WhiteEV", s.whiteEV, d.whiteEV);
     AddFloat(&plan, "Shoulder", s.shoulder, d.shoulder);
+    // Keep old installations readable by the previous DLL without offering output selection.
+    Add(&plan, "OutputMode", nullptr, false, "pureplus");
+    AddFloat(&plan, "HighlightProtection", s.highlightProtection, d.highlightProtection);
+    Add(&plan, "ExposureStability", nullptr, !s.adaptive, s.adaptive ? "scene" : "off");
+    Omit(&plan, "NRContrast");
+    AddBool(&plan, "NRSky", s.nrSky, d.nrSky);
+    // Discard even a hand-written test switch. Never include the live value in the writer or dirty check.
+    Omit(&plan, "HighlightTest");
     AddFloat(&plan, "DetailStrength", s.detailStrength, d.detailStrength);
     AddFloat(&plan, "ColourStrength", s.colourStrength, d.colourStrength);
     plan.keys[plan.count - 1].alternative = "ColorStrength";
+    Omit(&plan, "AutoColour", "AutoColor");
+    Omit(&plan, "FaceLock");
+    AddBool(&plan, "GradeEnabled", s.grade.enabled, d.grade.enabled);
+    AddFloat(&plan, "Hue", s.grade.hue, d.grade.hue);
+    AddFloat(&plan, "Warmth", s.grade.warmth, d.grade.warmth);
+    // Zero must be saved when an old mix is non-zero. Omitting it would restore
+    // the previous tint and selective adjustments on the next launch.
+    AddFloat(&plan, "Colour", s.grade.Amount(), s.grade.Reference());
+    plan.keys[plan.count - 1].alternative = "Color";
+    plan.keys[plan.count - 1].remove = !s.grade.colour.has_value();
+    AddFloat(&plan, "Tint", s.grade.tint, d.grade.tint);
+    AddFloat(&plan, "Vibrance", s.grade.vibrance, d.grade.vibrance);
+    AddFloat(&plan, "Foliage", s.grade.foliage, d.grade.foliage);
+    AddFloat(&plan, "Firelight", s.grade.firelight, d.grade.firelight);
+    AddFloat(&plan, "WaterSky", s.grade.waterSky, d.grade.waterSky);
+    AddFloat(&plan, "Stone", s.grade.stone, d.grade.stone);
     AddFloat(&plan, "MaxGainEV", s.maxGainEV, d.maxGainEV);
     AddFloat(&plan, "GlobalColour", s.globalColour, d.globalColour);
     plan.keys[plan.count - 1].alternative = "GlobalColor";
@@ -142,10 +171,8 @@ Plan MakePlan(const Settings& s)
     plan.keys[plan.count - 1].alternative = "HighlightColor";
     AddChoice(&plan, "Preview", nullptr, unsigned(s.preview), unsigned(d.preview), kPreviewText, 3);
     AddBool(&plan, "Zebra", s.zebra, d.zebra);
-    AddChoice(&plan, "CardCorner", nullptr, unsigned(s.cardCorner), unsigned(d.cardCorner), kCornerText, 4);
-    // The card is not stored: a line the file already has is kept true to what the menu shows.
-    AddBool(&plan, "Card", s.card, d.card);
-    plan.wanted[plan.count - 1] = false;
+    Omit(&plan, "Card");
+    Omit(&plan, "CardCorner");
     AddKey(&plan, "MenuKey", s.menuKey, d.menuKey);
     AddKey(&plan, "ToggleKey", s.toggleKey, d.toggleKey);
     AddKey(&plan, "FreezeKey", s.freezeKey, d.freezeKey);
@@ -155,9 +182,7 @@ Plan MakePlan(const Settings& s)
     AddBool(&plan, "DilateMotion", s.dilateMotion, d.dilateMotion);
     AddFloat(&plan, "SkyTone", s.skyTone, d.skyTone);
     AddFloat(&plan, "SkyStructure", s.skyStructure, d.skyStructure);
-    // The sky's stripes are not stored either, like the card.
-    AddBool(&plan, "ShowSky", s.showSky, d.showSky);
-    plan.wanted[plan.count - 1] = false;
+    Omit(&plan, "ShowSky");
     AddFloat(&plan, "ModelScale", s.modelScale, d.modelScale);
     return plan;
 }
@@ -447,8 +472,10 @@ size_t SettingsDiff(const Settings& before, const Settings& after, char* out, si
         const Key& y = b.keys[i];
         if (x.remove == y.remove && strcmp(x.value, y.value) == 0)
             continue;
+        const bool linked = strcmp(y.name, "Colour") == 0;
         const int n = snprintf(out + length, size - length, "%s%s %s -> %s", length != 0 ? ", " : "", y.name,
-                               x.remove ? "(model default)" : x.value, y.remove ? "(model default)" : y.value);
+                               x.remove && !linked ? "(model default)" : x.value,
+                               y.remove && !linked ? "(model default)" : y.value);
         if (n < 0)
             break;
         length += size_t(n) < size - length ? size_t(n) : size - length - 1;

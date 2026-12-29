@@ -10,13 +10,41 @@ ImVec4 Rgb(unsigned hex, float alpha = 1.0f)
                   alpha);
 }
 
-// The dark theme: ImGui's own dark colours, a little rounding. What the menu looked like first.
+// Quiet backgrounds leave coloured game detail easy to judge alongside the panel.
 void Dark(ImGuiStyle& style)
 {
     ImGui::StyleColorsDark(&style);
-    style.Colors[ImGuiCol_TitleBgCollapsed] = style.Colors[ImGuiCol_TitleBg]; // opaque: the arrow is drawn over it
-    style.WindowRounding = 4.0f;
-    style.FrameRounding = 3.0f;
+    ImVec4* c = style.Colors;
+    c[ImGuiCol_WindowBg] = Rgb(0x14191F, 0.97f);
+    c[ImGuiCol_PopupBg] = Rgb(0x1D242D, 0.99f);
+    c[ImGuiCol_Border] = Rgb(0x3E4954);
+    c[ImGuiCol_TitleBg] = c[ImGuiCol_TitleBgCollapsed] = Rgb(0x1A2027);
+    c[ImGuiCol_TitleBgActive] = Rgb(0x20272F);
+    c[ImGuiCol_Text] = Rgb(0xEDF2F5);
+    c[ImGuiCol_TextDisabled] = Rgb(0xA3B1BE);
+    c[ImGuiCol_Tab] = Rgb(0x212932);
+    c[ImGuiCol_TabSelected] = Rgb(0x2A3C47);
+    c[ImGuiCol_TabSelectedOverline] = Rgb(0x76DADD);
+    c[ImGuiCol_CheckboxSelectedBg] = Rgb(0x25464B);
+    c[ImGuiCol_CheckMark] = Rgb(0x9DEAE1);
+    c[ImGuiCol_SliderGrab] = Rgb(0x6BD4CF);
+    c[ImGuiCol_SliderGrabActive] = Rgb(0xB0F7EF);
+    c[ImGuiCol_Separator] = Rgb(0x394550);
+    c[ImGuiCol_FrameBg] = Rgb(0x2A333E);
+    c[ImGuiCol_Button] = Rgb(0x303C48);
+    c[ImGuiCol_Header] = Rgb(0x242F3A);
+    c[ImGuiCol_FrameBgHovered] = c[ImGuiCol_ButtonHovered] = c[ImGuiCol_HeaderHovered] = Rgb(0x3A5061);
+    c[ImGuiCol_FrameBgActive] = c[ImGuiCol_ButtonActive] = c[ImGuiCol_HeaderActive] = Rgb(0x355E68);
+    style.WindowPadding = ImVec2(16.0f, 14.0f);
+    style.FramePadding = ImVec2(10.0f, 5.0f);
+    style.ItemSpacing = ImVec2(9.0f, 8.0f);
+    style.ItemInnerSpacing = ImVec2(9.0f, 6.0f);
+    style.SeparatorTextPadding = ImVec2(12.0f, 4.0f);
+    style.SeparatorTextBorderSize = 1.0f;
+    style.WindowRounding = 9.0f;
+    style.FrameRounding = 5.0f;
+    style.PopupRounding = 5.0f;
+    style.ScrollbarSize = 12.0f;
 }
 
 // The paper theme: warm, low-saturation kraft paper with a clay accent, dark warm text. Nothing on it is
@@ -28,7 +56,7 @@ constexpr unsigned kPaperPress = 0xC8BDA9; // pressed
 constexpr unsigned kPaperTitle = 0xE1D9CA; // the title bar
 constexpr unsigned kLine = 0xC9BFAE;       // borders and separators
 constexpr unsigned kInk = 0x4A443D;        // text: warm dark grey, not black
-constexpr unsigned kInkFaint = 0x8A8275;   // disabled text, notes
+constexpr unsigned kInkFaint = 0x71695E;   // disabled text, notes
 constexpr unsigned kClay = 0xD97757;       // the accent: clay
 constexpr unsigned kClayDeep = 0xC0532F;   // the accent pressed, warnings
 constexpr unsigned kOchre = 0x96691C;      // attention
@@ -55,7 +83,8 @@ void Paper(ImGuiStyle& style)
     c[ImGuiCol_ScrollbarGrab] = Rgb(kLine);
     c[ImGuiCol_ScrollbarGrabHovered] = Rgb(0xB8AE9C);
     c[ImGuiCol_ScrollbarGrabActive] = Rgb(0xA99F8C);
-    c[ImGuiCol_CheckMark] = Rgb(kClayDeep);
+    c[ImGuiCol_CheckboxSelectedBg] = Rgb(0xF2D3BB);
+    c[ImGuiCol_CheckMark] = Rgb(0xA53E22);
     c[ImGuiCol_SliderGrab] = Rgb(kClay);
     c[ImGuiCol_SliderGrabActive] = Rgb(kClayDeep);
     c[ImGuiCol_Button] = Rgb(kPaperDeep);
@@ -72,7 +101,7 @@ void Paper(ImGuiStyle& style)
     c[ImGuiCol_ResizeGripActive] = Rgb(kClayDeep);
     c[ImGuiCol_Tab] = Rgb(kPaperDeep);
     c[ImGuiCol_TabHovered] = Rgb(kPaperHover);
-    c[ImGuiCol_TabSelected] = Rgb(kPaper);
+    c[ImGuiCol_TabSelected] = Rgb(0xF4EDDF);
     c[ImGuiCol_TabSelectedOverline] = Rgb(kClay);
     c[ImGuiCol_TabDimmed] = Rgb(kPaperDeep);
     c[ImGuiCol_TabDimmedSelected] = Rgb(kPaper);
@@ -138,8 +167,10 @@ ImVec4 MenuToneColour(MenuTone tone)
     {
         switch (tone)
         {
+        case MenuTone::Ready:
+            return Rgb(0x215B42);
         case MenuTone::Warn:
-            return Rgb(kClayDeep);
+            return Rgb(0x9A271E);
         case MenuTone::Attention:
             return Rgb(kOchre);
         case MenuTone::Info:
@@ -150,6 +181,8 @@ ImVec4 MenuToneColour(MenuTone tone)
     }
     switch (tone)
     {
+    case MenuTone::Ready:
+        return Rgb(0x85DDB4);
     case MenuTone::Warn:
         return ImVec4(1.0f, 0.5f, 0.4f, 1.0f);
     case MenuTone::Attention:

@@ -16,6 +16,9 @@
 
 RWTexture2D<float> gScene : register(u0); // meter resolve: the scene white point, stored as an exposure (1 / W)
 RWByteAddressBuffer gStats : register(u1); // the statistics buffer, or for the meter its histogram
+Texture2D<float4> gStableMotion : register(t4); // optional game motion vectors for the stability pass
+groupshared float2 sCameraMotion;
+groupshared uint sDepthHint; // packed votes in Stabilize, layer orientation in Regions
 
 groupshared uint sHist[NR_HIST_BINS * 2];
 groupshared uint sCount[NR_COUNTS];
@@ -123,9 +126,654 @@ uint HistBin(float value, float lowEv, float perEv, uint bins, inout uint below,
     return uint(at);
 }
 
+// Pure NR+ exposure stability. A single group takes the same 4096 stratified samples every frame.
+// Reuse the existing shared arrays for two 128-bin histograms. Store the sums inside each bin as
+// well as its population so crossing a bin boundary does not quantise the result to 1/8 EV.
+void ExposureSample(uint base, float ev, uint weight)
+{
+    const float v = clamp(ev + 14.0, 0.0, 16.0);
+    const uint bin = base + min(127u, uint(v * 8.0));
+    // The largest sum is 4096 samples * 8 weight * 65536 fixed-point units, within uint32.
+    InterlockedAdd(sHist[bin], weight);
+    InterlockedAdd(sMeter[bin], weight * uint(v * 4096.0 + 0.5));
+}
+
+// Middle half by accumulated weight. A lamp that covers a few percent of the screen
+// cannot dominate this estimate just by being hundreds of times brighter than the background.
+float ExposureMiddle(uint base, float total)
+{
+    float before = 0.0;
+    float sum = 0.0;
+    [loop] for (uint i = 0; i < 128; ++i)
+    {
+        const float count = float(sHist[base + i]);
+        const float inside = min(before + count, total * 0.75) - max(before, total * 0.25);
+        if (inside > 0.0)
+            sum += float(sMeter[base + i]) * (inside / count);
+        before += count;
+    }
+    return sum / (2048.0 * total) - 14.0;
+}
+
+float2 StabilityFlow(float2 uv)
+{
+    const uint2 size = uint2(g.outWidth, g.outHeight);
+    const uint2 pos = min(uint2(uv * size), size - 1) + uint2(g.motionBaseX, g.motionBaseY);
+    return gStableMotion.Load(int3(pos, 0)).xy * float2(g.stepX, g.stepY);
+}
+
+float2 MedianFlow(float2 a, float2 b, float2 c) { return max(min(a, b), min(max(a, b), c)); }
+
+// Estimate screen-wide translation from nine widely separated points. A common pan is not a
+// moving lamp. Invalid motion contributes no directional information and never discards a sample.
+float2 BackgroundFlow()
+{
+    float2 rows[3];
+    [unroll] for (uint y = 0; y < 3; ++y)
+    {
+        float2 v[3];
+        [unroll] for (uint x = 0; x < 3; ++x)
+        {
+            const float2 m = StabilityFlow((float2(x, y) + 0.5) / 3.0);
+            v[x] = all(isfinite(m)) && all(abs(m) <= 1.0) ? m : 0.0;
+        }
+        rows[y] = MedianFlow(v[0], v[1], v[2]);
+    }
+    return MedianFlow(rows[0], rows[1], rows[2]);
+}
+
+uint ExposureWeight(uint2 q)
+{
+    const float2 uv = (float2(q) + 0.5) / float2(g.width, g.height);
+    if ((g.flags & NR_FLAG_STABLE_MOTION) != 0)
+    {
+        const float2 v = StabilityFlow(uv);
+        if (all(isfinite(v)) && all(abs(v) <= 1.0))
+        {
+            const float dt = g.seconds > 0.0 ? max(g.seconds, 1.0 / 240.0) : 1.0 / 40.0;
+            const float speed = length(v - sCameraMotion) / dt;
+            return 8u - uint(7.0 * smoothstep(0.12, 0.90, speed) + 0.5);
+        }
+    }
+    return 8;
+}
+
+// Estimate the broad NR gain, measured relative to the SAME frame of the game. The tent
+// footprint overlaps adjacent cells. Keep the mass as well as the sum so sky, letterbox
+// bars and sparse cells do not pull interpolated lighting towards an arbitrary exposure.
+groupshared float2 sLightTotals[256];
+
+void LightField(uint2 cell, uint gi)
+{
+    const float2 dimensions = float2(g.lightCols, g.lightRows);
+    const float correction = asfloat(gStats.Load(NR_TONE_CORRECTION));
+    float2 total = 0.0;
+    [unroll] for (uint i = 0; i < 4; ++i)
+    {
+        const uint n = gi + 256 * i;
+        const uint2 stratum = uint2(n & 31, n >> 5);
+        const float2 sub = (float2(MeterPixel(stratum)) + 0.5) / (32 * NR_METER_STEP);
+        const float2 offset = 2.0 * sub - 1.0;
+        const float2 uv = (float2(cell) + 0.5 + offset) / dimensions;
+        if (any(uv < 0.0) || any(uv >= 1.0))
+            continue;
+        const uint2 q = min(uint2(uv * float2(g.width, g.height)), uint2(g.width, g.height) - 1);
+        if (g.flags & NR_FLAG_STABLE_DEPTH)
+        {
+            if (SkyAtPixel(q))
+                continue;
+        }
+        const float3 p = gProxy.Load(int3(q, 0)).rgb;
+        const float3 o = gModel.Load(int3(q, 0)).rgb;
+        if (!all(isfinite(p)) || !all(isfinite(o)))
+            continue;
+        const float3 source = ProxyLinear(p);
+        const float yp = dot(source, kLuma), yo = dot(ProxyLinear(o), kLuma);
+        if (min(yp, yo) <= 1.0e-6)
+            continue;
+        // Weights depend on input alone. An NR pulse must not change the population.
+        const float2 tent = 1.0 - abs(offset);
+        const float weight = tent.x * tent.y * smoothstep(0.000015, 0.0002, yp)
+                             * (1.0 - smoothstep(0.30, 0.65, Max3(source)));
+        const float change = SurfaceDelta(log2(yp), log2(yo) - log2(yp), correction);
+        total += weight * float2(clamp(change, -3.0, 3.0), 1.0);
+    }
+    sLightTotals[gi] = total;
+    [unroll] for (uint stride = 128; stride > 0; stride >>= 1)
+    {
+        GroupMemoryBarrierWithGroupSync();
+        if (gi < stride)
+            sLightTotals[gi] += sLightTotals[gi + stride];
+    }
+    if (gi == 0)
+        gStats.Store2(LightAddress(cell), asuint(sLightTotals[0] / 256.0));
+}
+
+// A regularized line fit in stops. Quantized moments allow the whole group to reduce
+// reproducibly. The largest possible sum is 4096 * 64 * (4 + 3) * 1024, within uint32.
+void AddLightingSample(inout uint4 moments, inout uint square, float position, float delta)
+{
+    const uint t = uint(position * 64.0 + 0.5);
+    const uint gain = uint((clamp(delta, -3.0, 3.0) + 4.0) * 1024.0 + 0.5);
+    moments += uint4(1, t, gain, t * gain);
+    square += t * t;
+}
+
+float4 LightingFit(uint start, float regularization, float limit)
+{
+    const float n = max(1.0, float(sCount[start]));
+    const float t = float(sCount[start + 1]) / (64.0 * n);
+    const float gain = float(sCount[start + 2]) / (1024.0 * n) - 4.0;
+    const float crossMoment = float(sCount[start + 3]) / (65536.0 * n) - t * (gain + 4.0);
+    const float variance = max(0.0, float(sCount[start + 4]) / (4096.0 * n) - t * t);
+    return float4(t, gain, variance, clamp(crossMoment / (variance + regularization), -limit, limit));
+}
+
+// The mean lighting can remain steady while shadows and highlights pulse in opposite
+// directions. Follow only the slope, leaving the game's exposure and steady NR contrast
+// intact. A flat wall, a change of scene or missing frames invalidate the estimate.
+void SurfaceHistory()
+{
+    const float4 fit = LightingFit(11, 0.001, 4.0);
+    float trend = fit.w, base = fit.w, correction = 0.0;
+    if (sCount[11] >= 128 && fit.z > 0.001 && g.seconds > 0.0)
+    {
+        const uint4 history = gStats.Load4(NR_TONE_CORRECTION);
+        const float4 old = asfloat(gStats.Load4(NR_TONE_FILTER));
+        if (history.w == g.frame - 1 && history.z >= 128 && all(isfinite(old)) &&
+            old.w > 0.001 && abs(fit.x - old.z) < 0.16 && min(fit.z, old.w) * 3.0 > max(fit.z, old.w))
+        {
+            trend = lerp(fit.w, old.x, exp(-g.seconds / 0.075));
+            base = lerp(trend, old.y, exp(-g.seconds / 0.44));
+            correction = clamp(base - fit.w, -2.5, 2.5) * smoothstep(0.001, 0.008, fit.z);
+        }
+    }
+    gStats.Store4(NR_TONE_FILTER, asuint(float4(trend, base, fit.x, fit.z)));
+    gStats.Store4(NR_TONE_CORRECTION, uint4(asuint(correction), asuint(g.nrContrast), sCount[11], g.frame));
+}
+
+// Track short-term fluctuations at render cadence. The periodic log samples this history
+// asynchronously. These are input and raw NR measurements, before correction.
+void SkyHistory(float logWhite)
+{
+    float2 now = 0.0;
+    float2 step = 0.0;
+    bool continuous = false;
+    if (sCount[3] >= 32)
+    {
+        const float2 ev = float2(sCount[4], sCount[5]) / (4096.0 * float(sCount[3]));
+        now = float2(logWhite - ev.x, ev.x - ev.y);
+        if (g.seconds > 0.0)
+        {
+            const uint4 a = gStats.Load4(NR_SKY_OFFSET);
+            const uint4 b = gStats.Load4(NR_SKY_OFFSET + 16);
+            if (a.x == g.frame - 1 && a.x == b.w && a.z >= 32)
+            {
+                const float2 previous = float2(asfloat(a.w), asfloat(b.x));
+                step = lerp(abs(now - previous), asfloat(b.yz), exp(-g.seconds / 0.75));
+                // A large change in view or input discards the old sky. Never carry the
+                // outdoor adjustment into a new view through a tiny window.
+                continuous = abs(now.x - previous.x) < 1.5 &&
+                             min(a.y, sCount[2]) * 2 >= max(a.y, sCount[2]);
+            }
+        }
+    }
+    // Fit the NR gain as a function of the input sky brightness. A single gain cannot handle
+    // dim clouds and a bright horizon pulsing by different amounts. Only two coefficients
+    // have a history. The current frame supplies all spatial detail and all chromaticity.
+    float2 trend = 0.0, base = 0.0, correction = 0.0;
+    const float n = float(sCount[6]);
+    if (n >= 8.0)
+    {
+        const float4 fit = LightingFit(6, 0.0025, 2.5);
+        const float2 measured = fit.y + fit.w * (float2(0.0, 1.0) - fit.x);
+        trend = base = measured;
+        if (continuous)
+        {
+            const uint4 history = gStats.Load4(NR_SKY_CORRECTION);
+            const float4 old = asfloat(gStats.Load4(NR_SKY_FILTER));
+            if (history.w == g.frame - 1 && history.z >= 32 && all(isfinite(old)))
+            {
+                trend = lerp(measured, old.xy, exp(-g.seconds / 0.075));
+                base = lerp(trend, old.zw, exp(-g.seconds / 0.44));
+                correction = clamp(base - measured, -1.5, 1.5) * smoothstep(8.0, 48.0, n);
+            }
+        }
+    }
+    gStats.Store4(NR_SKY_FILTER, asuint(float4(trend, base)));
+    gStats.Store4(NR_SKY_CORRECTION, uint4(asuint(correction), sCount[6], g.frame));
+    gStats.Store4(NR_SKY_OFFSET, uint4(g.frame, sCount[2], sCount[3], asuint(now.x)));
+    gStats.Store4(NR_SKY_OFFSET + 16, uint4(asuint(now.y), asuint(step), g.frame));
+}
+
+void Stabilize(uint gi)
+{
+    sHist[gi] = 0;
+    sMeter[gi] = 0;
+    if (gi < NR_COUNTS)
+        sCount[gi] = 0;
+    if (gi == 0)
+    {
+        sDepthHint = 0;
+        sCameraMotion = 0.0;
+        if ((g.flags & NR_FLAG_STABLE_MOTION) != 0)
+            sCameraMotion = BackgroundFlow();
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint valid = 0, mass = 0, skyPixels = 0, skyValid = 0;
+    uint depthVotes = 0;
+    uint2 skySum = 0;
+    uint4 moments = 0;
+    uint square = 0;
+    uint4 surfaces = 0;
+    uint surfaceSquare = 0;
+    [loop] for (uint i = gi; i < NR_STABLE_SAMPLES; i += 256)
+    {
+        const uint2 cell = uint2(i & 63, i >> 6);
+        const uint2 q = (2 * MeterPixel(cell) + 1) * uint2(g.width, g.height) / (128 * NR_METER_STEP);
+        bool sky = false;
+        if (g.flags & NR_FLAG_STABLE_DEPTH)
+        {
+            if (g.flags & NR_FLAG_RELATIVE_DEPTH)
+            {
+                const float z = SurfaceDepthAt(q);
+                // The 4096 samples fit two 16-bit counts in one atomic sum.
+                // Ignore clears: an all-black sky or a missing depth write must
+                // not decide how to distribute the layers on real surfaces.
+                if (z > 1e-6 && z < 1.0 - 1e-6)
+                    depthVotes += z < 0.1 ? 65536u : z > 0.9 ? 1u : 0u;
+            }
+            else
+                sky = SkyAtPixel(q);
+        }
+        if (sky)
+            ++skyPixels;
+        else if ((g.flags & NR_FLAG_GAME_LIGHT) && g.nrContrast == 0.0)
+            continue;
+        const float3 p = gProxy.Load(int3(q, 0)).rgb;
+        const float3 o = gModel.Load(int3(q, 0)).rgb;
+        if (!all(isfinite(p)) || !all(isfinite(o)))
+            continue;
+        const float3 inLight = ProxyLinear(p), outLight = ProxyLinear(o);
+        const float yp = dot(inLight, kLuma);
+        const float yo = dot(outLight, kLuma);
+        if (min(yp, yo) < 1.0 / 65536.0)
+            continue;
+        const float source = log2(yp);
+        const float output = log2(yo);
+        if (sky)
+        {
+            ++skyValid;
+            skySum += uint2(max(-float2(source, output), 0.0) * 4096.0 + 0.5);
+            if ((g.flags & NR_FLAG_NR_SKY) && Max3(inLight) < 0.98)
+            {
+                AddLightingSample(moments, square, SkyBand(yp), SkyDeltaEV(inLight, outLight, yp, yo));
+            }
+            // The independently treated sky must never drive compensation on the ground.
+            if (g.flags & (NR_FLAG_STABLE_SCENE | NR_FLAG_GAME_LIGHT))
+                continue;
+        }
+        if (g.flags & NR_FLAG_GAME_LIGHT)
+        {
+            if (Max3(inLight) < 0.50 && yp > 0.0002)
+                AddLightingSample(surfaces, surfaceSquare, SurfaceBand(source), output - source);
+            continue;
+        }
+        // Keep a flickering lamp out even when it dips just below clipping.
+        if (Max3(p) >= 0.85 || Max3(o) >= 0.85)
+            continue;
+        const uint weight = sky ? 1u : ExposureWeight(q);
+        ExposureSample(0, source, weight);
+        ExposureSample(128, clamp(output - source, -2.0, 2.0), weight);
+        mass += weight;
+        ++valid;
+    }
+    if (depthVotes)
+        InterlockedAdd(sDepthHint, depthVotes);
+    InterlockedAdd(sCount[0], valid);
+    InterlockedAdd(sCount[1], mass);
+    InterlockedAdd(sCount[2], skyPixels);
+    InterlockedAdd(sCount[3], skyValid);
+    InterlockedAdd(sCount[4], skySum.x);
+    InterlockedAdd(sCount[5], skySum.y);
+    InterlockedAdd(sCount[6], moments.x);
+    InterlockedAdd(sCount[7], moments.y);
+    InterlockedAdd(sCount[8], moments.z);
+    InterlockedAdd(sCount[9], moments.w);
+    InterlockedAdd(sCount[10], square);
+    InterlockedAdd(sCount[11], surfaces.x);
+    InterlockedAdd(sCount[12], surfaces.y);
+    InterlockedAdd(sCount[13], surfaces.z);
+    InterlockedAdd(sCount[14], surfaces.w);
+    InterlockedAdd(sCount[15], surfaceSquare);
+    GroupMemoryBarrierWithGroupSync();
+    if (gi != 0)
+        return;
+    const float logWhite = (g.flags & NR_FLAG_LINEAR_HDR) ? log2(WhitePoint()) : 0.0;
+    SkyHistory(logWhite);
+    if (g.flags & NR_FLAG_STABLE_SCENE)
+    {
+        // A thin ridge can still have a useful history when almost the entire view is sky.
+        gStats.Store4(NR_REGION_GLOBAL, uint4(0, 0, g.seconds > 0.0 ? 0u : 1u, g.frame));
+        gStats.Store4(NR_REGION_DIAG, 0u);
+        gStats.Store4(NR_LAYER_DIAG, 0u);
+        uint hint = 0;
+        if (g.flags & NR_FLAG_RELATIVE_DEPTH)
+        {
+            const uint high = sDepthHint & 65535u, low = sDepthHint >> 16;
+            // Require substantial coverage and a clear majority to change
+            // sides. Retain an existing choice with weaker evidence, but
+            // never across a gap, reset or a screen full of invalid samples.
+            const uint2 last = gStats.Load2(NR_DEPTH_HINT);
+            const uint previousHint = (g.seconds > 0.0 && last.y == g.frame - 1) ? last.x : 0;
+            if (high >= NR_STABLE_SAMPLES / 4 && high > 3 * low)
+                hint = 1;
+            else if (low >= NR_STABLE_SAMPLES / 4 && low > 3 * high)
+                hint = 2;
+            else if (max(high, low) >= NR_STABLE_SAMPLES / 16 &&
+                     ((previousHint == 1 && high > low) || (previousHint == 2 && low > high)))
+                hint = previousHint;
+        }
+        gStats.Store4(NR_TONE_FILTER, uint4(asuint(sCameraMotion), hint, g.frame));
+    }
+    else
+        SurfaceHistory();
+    if (sCount[0] < 256)
+    {
+        gStats.Store4(0, uint4(asuint(1.0), 0, 0, 0));
+        return;
+    }
+    const float2 measured = float2(ExposureMiddle(0, float(sCount[1])), ExposureMiddle(128, float(sCount[1])));
+    // Changes to input light are evidence for a cut, never an exposure compensation.
+    // Applying them globally made an unchanged distant wall pulse with a moving lantern.
+    const uint4 h = gStats.Load4(0);
+    const float4 previous = asfloat(gStats.Load4(16));
+    const bool validHistory = g.seconds > 0.0 && h.w != 0 && h.w == g.frame - 1 && all(isfinite(previous));
+    const float delta = validHistory ? measured.x - previous.z : 0.0;
+    const float whiteStep = validHistory ? logWhite - previous.w : 0.0;
+    const bool cut = abs(delta) >= 1.5 && abs(delta + whiteStep) >= 1.5;
+    if (g.flags & NR_FLAG_STABLE_SCENE)
+    {
+        gStats.Store4(NR_REGION_GLOBAL, uint4(asuint(whiteStep), asuint(delta),
+                      (cut || g.seconds <= 0.0) ? 1u : 0u, g.frame));
+        gStats.Store4(0, uint4(asuint(1.0), 0u, 0u, g.frame));
+        gStats.Store4(16, asuint(float4(0.0, 0.0, measured.x, logWhite)));
+        return;
+    }
+    // Frame-wide NR-only reference used by the shader comparison harness.
+    float trend = measured.y, baseline = measured.y;
+    if (validHistory && !cut && isfinite(asfloat(h.z)))
+    {
+        trend = lerp(measured.y, previous.y, exp(-g.seconds / 0.10));
+        baseline = lerp(trend, asfloat(h.z), exp(-g.seconds / 0.50));
+    }
+    const float gain = exp2(clamp(baseline - measured.y, -1.0, 1.0));
+    gStats.Store4(0, uint4(asuint(gain), 0u, asuint(baseline), g.frame));
+    gStats.Store4(16, asuint(float4(0.0, trend, measured.x, logWhite)));
+}
+
+// Fit the NR change in stops against the ORIGINAL input light. The intercept describes a
+// region-wide flash and the slope describes shadows and highlights pulsing in opposite directions.
+// Nothing here removes the fitted lighting itself. Only the short-lived error is applied.
+// Integer moments are reproducible regardless of the order of the waves. The largest
+// possible sum (1024 samples * 16^2 * 4096) is below signed 32-bit capacity.
+groupshared int sDepthMoments[NR_DEPTH_LAYERS * 8];
+groupshared uint4 sDepthCounts[NR_DEPTH_LAYERS];
+static const float4 kRegionA = float4(65536.0, 8192.0, 65536.0, 4096.0);
+static const float4 kRegionB = float4(8192.0, 8192.0, 65536.0, 65536.0);
+
+void AddLayer(uint layer, float weight, float4 a, float4 b)
+{
+    if (weight < 0.0001)
+        return;
+    const int4 first = int4(round(a * (weight * kRegionA)));
+    const int4 second = int4(round(b * (weight * kRegionB)));
+    [unroll] for (uint i = 0; i < 4; ++i)
+    {
+        InterlockedAdd(sDepthMoments[layer * 8 + i], first[i]);
+        InterlockedAdd(sDepthMoments[layer * 8 + 4 + i], second[i]);
+    }
+}
+
+float2 RegionFlow(float2 center, float2 grid)
+{
+    if (!(g.flags & NR_FLAG_STABLE_MOTION))
+        return 0.0;
+    // A lamp crossing the centre must not drag the history of an entire wall along with it.
+    const float2 dx = float2(0.30 / grid.x, 0.0);
+    const float2 dy = float2(0.0, 0.30 / grid.y);
+    const float2 mid = StabilityFlow(center);
+    const float2 a = MedianFlow(mid, StabilityFlow(center - dx), StabilityFlow(center + dx));
+    const float2 b = MedianFlow(mid, StabilityFlow(center - dy), StabilityFlow(center + dy));
+    const float2 v = MedianFlow(a, b, sCameraMotion);
+    return all(isfinite(v)) ? v : float2(2, 2);
+}
+
+// Bilinear reprojection repeatedly flattens a smooth gradient during a pan. Estimate its
+// curvature from last frame's measurements, never from the smoothed values. Apply the same
+// bounded offset to all three levels so an existing temporal error is not filtered twice.
+float2 RegionCurvature(uint2 at, uint layer, uint2 axis, float fraction, uint tag, float2 measured)
+{
+    if (fraction <= 0.001 || any(at < axis) || any(at + axis >= uint2(g.lightCols, g.lightRows)))
+        return 0.0;
+    const uint l = RegionHistory(at - axis, layer, g.frame - 1);
+    const uint r = RegionHistory(at + axis, layer, g.frame - 1);
+    const uint2 expected = uint2(g.frame - 1, tag);
+    if (any(gStats.Load2(l) != expected) || any(gStats.Load2(r) != expected))
+        return 0.0;
+    const float2 second = 2.0 * measured - asfloat(gStats.Load2(l + 64)) - asfloat(gStats.Load2(r + 64));
+    return 0.5 * fraction * (1.0 - fraction) * clamp(second, -0.65, 0.65);
+}
+
+// All history reads use the opposite bank. Compare input luminance, spread, depth, chroma and
+// sample coverage before accepting a previous region. A disocclusion starts on this frame's NR.
+uint4 UpdateRegion(uint2 cell, uint layer, float4 a, float4 b)
+{
+    const uint address = RegionHistory(cell, layer, g.frame);
+    const float coverage = a.x / 256.0;
+    if (coverage < 0.009)
+    {
+        gStats.Store4(address, 0u);
+        gStats.Store4(RegionOutput(cell, layer), 0u);
+        return 0u;
+    }
+    b /= a.x;
+    a /= a.x;
+    const float variance = max(a.w - a.y * a.y, 0.0);
+    const float spread = sqrt(variance);
+    const float slope = clamp((b.x - a.y * a.z) / (variance + 0.010), -0.85, 0.85)
+                        * smoothstep(0.006, 0.045, variance);
+    const float2 now = float2(a.z, slope);
+    const float gainSpread = sqrt(max(b.w - a.z * a.z, 0.0));
+    float historicSpread = 0.0;
+    const uint2 size = uint2(g.lightCols, g.lightRows);
+    const float2 grid = float2(size);
+    const float2 center = (float2(cell) + 0.5) / grid;
+    const float2 motion = RegionFlow(center, grid);
+    const float2 uv = center + motion;
+    const uint tag = sDepthHint | (g.flags & (NR_FLAG_STABLE_DEPTH | NR_FLAG_STABLE_MOTION | NR_FLAG_DEPTH_INVERTED | NR_DEPTH_NO_SKY));
+    const uint4 global = gStats.Load4(NR_REGION_GLOBAL);
+    float mass = 0.0;
+    float2 last = 0.0;
+    float4 filter = 0.0, path = 0.0;
+    const float motionCells = length(motion * grid);
+    if (global.z == 0 && global.w == g.frame && g.seconds > 0.0 && g.seconds <= 0.20 &&
+        motionCells < 1.5 && all(uv >= 0.0) && all(uv <= 1.0))
+    {
+        const float2 p = clamp(uv * grid - 0.5, 0.0, grid - 1.0);
+        const uint2 origin = uint2(p);
+        const float2 f = frac(p);
+        [unroll] for (uint j = 0; j < 4; ++j)
+        {
+            const uint2 d = uint2(j & 1u, j >> 1);
+            const float2 w = lerp(1.0 - f, f, float2(d));
+            const uint2 neighbor = min(origin + d, size - 1);
+            const uint prev = RegionHistory(neighbor, layer, g.frame - 1);
+            const uint4 meta = gStats.Load4(prev);
+            if (w.x * w.y < 0.0001 || meta.x != g.frame - 1 || meta.y != tag)
+                continue;
+            const float4 source = asfloat(gStats.Load4(prev + 16));
+            const float4 signal = asfloat(gStats.Load4(prev + 32));
+            const float4 memory = asfloat(gStats.Load4(prev + 48));
+            float4 distance = abs(source - float4(a.y, spread, b.y, b.z));
+            // Changes to the game exposure texture shift the proxy even on a fixed surface.
+            distance.x = min(distance.x, abs(a.y - source.x + asfloat(global.x)));
+            const float4 match = 1.0 - smoothstep(float4(0.10, 0.10, 0.18, 0.06),
+                                                float4(0.62, 0.55, 0.95, 0.32), distance);
+            const float prior = asfloat(meta.z);
+            const float support = smoothstep(0.35, 0.80, min(prior, coverage) / max(prior, coverage));
+            const float weight = w.x * w.y * match.x * match.y * match.z * match.w * support;
+            mass += weight;
+            const float3 oldGain = asfloat(gStats.Load3(prev + 64));
+            historicSpread += weight * oldGain.z;
+            const float2 measured = oldGain.xy;
+            const float2 offset = RegionCurvature(neighbor, layer, uint2(1, 0), f.x, tag, measured) +
+                                  RegionCurvature(neighbor, layer, uint2(0, 1), f.y, tag, measured);
+            last += weight * (measured + offset);
+            filter += weight * (signal + offset.xyxy);
+            path += weight * memory;
+        }
+    }
+    float2 fast = now, base = now, travel = 0.0, drift = 0.0, correction = 0.0;
+    const bool tracked = mass > 0.18;
+    float referenceSpread = gainSpread;
+    if (tracked)
+    {
+        last /= mass;
+        filter /= mass;
+        path /= mass;
+        const float2 step = now - last;
+        const float memory = exp(-g.seconds / 0.22);
+        travel = path.xy * memory + abs(step);
+        drift = path.zw * memory + step;
+        // Travel minus net displacement is zero for a monotone ramp, large for repeated
+        // reversals. Reject a sharp first impulse, then release a sustained change quickly.
+        const float2 scale = float2(1.0, clamp(spread, 0.35, 2.0));
+        const float2 reversal = smoothstep(0.015, 0.080, (travel - abs(drift)) * scale);
+        fast = lerp(now, filter.xy, exp(-g.seconds / 0.060));
+        base = lerp(fast, filter.zw, exp(-g.seconds / 0.38));
+        const float2 onset = smoothstep(0.020, 0.11, abs(now - fast) * scale);
+        const float confidence = smoothstep(0.18, 0.80, mass) * (1.0 - smoothstep(0.45, 1.50, motionCells));
+        correction = (base - now) * max(reversal, onset) * confidence;
+        correction *= smoothstep(0.002, 0.010, abs(correction) * scale);
+        correction.y *= smoothstep(0.006, 0.045, variance);
+        // A lamp can change the regression slope by changing ONLY the independent variable
+        // (the input). Require a change in the spread of the actual NR gains as well.
+        referenceSpread = lerp(gainSpread, historicSpread / mass, exp(-g.seconds / 0.38));
+        const float limit = 2.0 * max(0.0, abs(referenceSpread - gainSpread) - 0.002) / max(0.12, spread);
+        correction.y = clamp(correction.y, -limit, limit);
+    }
+    gStats.Store4(address, uint4(g.frame, tag, asuint(coverage), 0u));
+    gStats.Store4(address + 16, asuint(float4(a.y, spread, b.y, b.z)));
+    gStats.Store4(address + 32, asuint(float4(fast, base)));
+    gStats.Store4(address + 48, asuint(float4(travel, drift)));
+    gStats.Store4(address + 64, asuint(float4(now, referenceSpread, 0.0)));
+    const float confidence = smoothstep(0.009, 0.065, coverage);
+    gStats.Store4(RegionOutput(cell, layer), asuint(float4(correction, a.y, confidence)));
+    const float amount = abs(correction.x) + abs(correction.y) * min(spread, 2.0);
+    return uint4(1u, tracked ? 1u : 0u, amount >= 0.01 ? 1u : 0u, uint(min(1.0, amount) * 4096.0 + 0.5));
+}
+
+void Regions(uint2 cell, uint gi)
+{
+    if (gi == 0)
+    {
+        sCameraMotion = asfloat(gStats.Load2(NR_TONE_FILTER));
+        sDepthHint = (g.flags & NR_FLAG_RELATIVE_DEPTH) ? gStats.Load(NR_DEPTH_HINT) : 0;
+    }
+    if (gi < NR_DEPTH_LAYERS * 8)
+        sDepthMoments[gi] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    [loop] for (uint i = gi; i < 1024; i += 256)
+    {
+        const uint2 stratum = uint2(i & 31u, i >> 5);
+        const float2 sub = (float2(MeterPixel(stratum)) + 0.5) / (32 * NR_METER_STEP);
+        const float2 offset = 2.0 * sub - 1.0;
+        const float2 uv = (float2(cell) + 0.5 + offset) / float2(g.lightCols, g.lightRows);
+        if (any(uv < 0.0) || any(uv >= 1.0))
+            continue;
+        const uint2 q = uint2(uv * float2(g.width, g.height));
+        float depth = 0.0;
+        if (g.flags & NR_FLAG_STABLE_DEPTH)
+        {
+            const uint2 size = uint2(g.guideWidth, g.guideHeight);
+            const uint2 z = min((2 * q + 1) * size / (2 * uint2(g.width, g.height)), size - 1);
+            const float d = gFrame.Load(int3(z + uint2(g.depthBaseX, g.depthBaseY), 0)).x;
+            if (!isfinite(d) || IsSky(d))
+                continue;
+            depth = SurfaceLogDepth(d, sDepthHint);
+        }
+        const float3 p = gProxy.Load(int3(q, 0)).rgb;
+        const float3 o = gModel.Load(int3(q, 0)).rgb;
+        if (!all(isfinite(p)) || !all(isfinite(o)))
+            continue;
+        const float3 input = ProxyLinear(p), output = ProxyLinear(o);
+        const float yp = dot(input, kLuma), yo = dot(output, kLuma);
+        if (min(yp, yo) < 1.0 / 65536.0 || Max3(input) > 0.80 || Max3(output) > 0.92)
+            continue;
+        const float x = log2(yp);
+        const float gain = clamp(log2(yo) - x, -3.0, 3.0);
+        const float2 tent = 1.0 - abs(offset);
+        const float w = tent.x * tent.y * (float(ExposureWeight(q)) / 8.0) *
+                        smoothstep(-16.0, -12.0, x) * (1.0 - smoothstep(0.48, 0.80, Max3(input)));
+        const float4 a = float4(1.0, x, gain, x * x);
+        const float4 b = float4(x * gain, depth, (input.r - input.b) / Max3(input), gain * gain);
+        const float band = DepthLayer(depth);
+        const uint lower = uint(band);
+        AddLayer(lower, w * (1.0 - frac(band)), a, b);
+        if (lower + 1 < NR_DEPTH_LAYERS)
+            AddLayer(lower + 1, w * frac(band), a, b);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi < NR_DEPTH_LAYERS)
+    {
+        float4 a, b;
+        [unroll] for (uint j = 0; j < 4; ++j)
+        {
+            a[j] = float(sDepthMoments[gi * 8 + j]) / kRegionA[j];
+            b[j] = float(sDepthMoments[gi * 8 + 4 + j]) / kRegionB[j];
+        }
+        sDepthCounts[gi] = UpdateRegion(cell, gi, a, b);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0)
+    {
+        uint3 counts = 0;
+        uint peak = 0;
+        [unroll] for (uint k = 0; k < NR_DEPTH_LAYERS; ++k)
+        {
+            counts += sDepthCounts[k].xyz;
+            peak = max(peak, sDepthCounts[k].w);
+        }
+        [unroll] for (uint n = 0; n < 3; ++n)
+        {
+            gStats.InterlockedAdd(NR_REGION_DIAG + n * 4, min(counts[n], 1u));
+            gStats.InterlockedAdd(NR_LAYER_DIAG + n * 4, counts[n]);
+        }
+        gStats.InterlockedMax(NR_REGION_DIAG + 12, peak);
+        if (counts.x >= 3)
+            gStats.InterlockedAdd(NR_LAYER_DIAG + 12, 1u);
+    }
+}
+
 [numthreads(16, 16, 1)]
 void CSMain(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 {
+    if (g.mode == NR_STATS_REGIONS)
+    {
+        Regions(id.xy >> 4, gi);
+        return;
+    }
+    if (g.mode == NR_STATS_LIGHT_FIELD)
+    {
+        LightField(id.xy >> 4, gi);
+        return;
+    }
+    if (g.mode == NR_STATS_STABILIZE)
+    {
+        Stabilize(gi);
+        return;
+    }
     if (g.mode == NR_STATS_METER)
     {
         for (uint i = gi; i < NR_METER_BINS; i += 256)

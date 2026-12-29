@@ -115,7 +115,8 @@ def prepare(model, dlss):
         print("%s -> %s (version %s, sha256 %s)" % (source, target, file_version(target), sha256(target)[:16]))
 
 
-def run(name, pictures, sets=None, sdr=False, frames=90, fps=None, capture="last", exposure=None, cuts=False):
+def run(name, pictures, sets=None, sdr=False, frames=90, fps=None, capture="last", exposure=None, cuts=False,
+        gpu_time=False):
     """Runs nrhost over the pictures (arrays of Output values, or (array, frames) pairs) with the dlssnr.ini lines in
     sets (a dict). Returns {frame: (after, before)} as the Output held them, and the run's dlssnr.log."""
     busy = subprocess.run(["tasklist", "/FI", "IMAGENAME eq nrhost.exe", "/NH"], capture_output=True, text=True).stdout
@@ -133,6 +134,8 @@ def run(name, pictures, sets=None, sdr=False, frames=90, fps=None, capture="last
         arguments += ["--exposure", str(exposure)]
     if cuts:
         arguments.append("--cuts")
+    if gpu_time:
+        arguments.append("--gpu-time")
     for key, value in (sets or {}).items():
         arguments += ["--set", "%s=%s" % (key, value)]
     for i, item in enumerate(pictures):

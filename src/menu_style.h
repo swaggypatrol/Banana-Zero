@@ -9,6 +9,7 @@
 
 enum class MenuTone
 {
+    Ready,     // original inputs are available
     Warn,      // NR stopped, the model refused
     Attention, // A/B, disabled, rebuilding
     Info,      // frozen, the white-point line

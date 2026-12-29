@@ -1,9 +1,10 @@
 #pragma once
 
-// What one SR/RR evaluation hands the Neural Rendering pass, read from the game's parameters (nr_dx12.cpp,
-// ReadFrame). Its own header since M3: the frozen frame (freeze.h) swaps the game's textures for its copies here.
+// What one SR/RR evaluation hands the Neural Rendering pass, read from the game's parameters (NrNgx::Read). Its own header since M3: the frozen frame (freeze.h) swaps the game's textures for its copies here.
 
 #include <d3d12.h>
+
+#include "nr_inputs.h"
 
 struct Frame
 {
@@ -18,7 +19,7 @@ struct Frame
     DXGI_FORMAT exposureView;         // what we read the exposure texture with; UNKNOWN: it is not used
     unsigned width, height;           // the frame: the DLSS output size
     unsigned baseX, baseY;            // where it lies inside the Output texture
-    unsigned guideWidth, guideHeight; // the depth subrect: what the game rendered
+    unsigned guideWidth, guideHeight; // depth subrect, optionally RR display depth
     unsigned depthBaseX, depthBaseY;
     unsigned motionWidth, motionHeight;
     unsigned motionBaseX, motionBaseY;
@@ -30,4 +31,5 @@ struct Frame
     bool renderSubrectGiven; // the game passed Render_Subrect_Dimensions (else the creation size stands in)
     bool havePreExposure;
     float preExposure;
+    NrInputs inputs;
 };

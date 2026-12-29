@@ -2,3 +2,5 @@ build/
 .vs/
 *.user
 __pycache__/
+# Local NVIDIA model supplied by the user.
+/nvngx_dlssnr.dll

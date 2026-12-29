@@ -27,10 +27,17 @@ LINE = re.compile(
     r"; luminance / W: p50 " + NUM + r", p99 " + NUM +
     r"(?:; Shoulder ([0-9.]+): in it ([0-9.]+)%, compressed >3 EV ([0-9.]+)%)?"
     r"; 0 in 8 bits ([0-9.]+)%, black ([0-9.]+)%, negative ([0-9.]+)%, not finite (\d+)"
+    r"(?:; (?:Pure NR\+?|unrestricted) \([^;\r\n]*\))?"
+    r"(?:; (?:NR contrast|regions) [^;\r\n]*)?(?:; sky [^;\r\n]*)?"
     r"(?:; model change x DetailStrength ([0-9.]+) in EV: p1 " + NUM + r", p50 " + NUM + r", p99 " + NUM +
     r", beyond MaxGainEV ([0-9.]+): ([0-9.]+)% / ([0-9.]+)%, colour changed ([0-9.]+)%|; the model did not deliver this frame)"
     r"; settings #(\d+)")
 EDGES = {"black": -16.0, "<-16": -16.0, ">+8": 8.0, "<-4": -4.0, ">+4": 4.0}
+SKY_STEPS = re.compile(r"sky mean abs step EV/frame \(input, NR gain\) " + NUM + ", " + NUM)
+SKY_EV = re.compile(r"correction EV \(dim, bright\) " + NUM + ", " + NUM + r" \((\d+) samples\)")
+REGIONS = re.compile(r"; regions \(valid, tracked, active\) (\d+), (\d+), (\d+), peak " + NUM + r" EV")
+LAYERS = re.compile(r", layers (\d+)/(\d+)/(\d+), multi (\d+)")
+CONTRAST = re.compile(r"; NR contrast " + NUM + r"%, slope correction " + NUM + r" \((\d+) samples\)")
 
 
 def value(text):
@@ -67,6 +74,11 @@ def load(path):
                     print("not understood:", raw.strip()[:200])
                 continue
             g = m.groups()
+            sky = SKY_STEPS.search(raw)
+            correction = SKY_EV.search(raw)
+            contrast = CONTRAST.search(raw)
+            regions = REGIONS.search(raw)
+            layers = LAYERS.search(raw)
             rows.append({
                 "frame": int(g[0]), "feature": g[1], "size": "%sx%s" % (g[2], g[3]), "linear": g[4] == "linear HDR",
                 "W": value(g[5]), "source": g[6], "pre": value(g[7]), "exposure": value(g[8]), "whiteEV": value(g[9]),
@@ -77,6 +89,19 @@ def load(path):
                 "nonfinite": int(g[26]), "detail": value(g[27]), "gain1": value(g[28]), "gain50": value(g[29]),
                 "gain99": value(g[30]), "maxGain": value(g[31]), "low": value(g[32]), "high": value(g[33]),
                 "colour": value(g[34]), "generation": int(g[35]),
+                "skyInputStep": value(sky[1]) if sky else None,
+                "skyGainStep": value(sky[2]) if sky else None,
+                "skyDim": value(correction[1]) if correction and int(correction[3]) >= 8 else None,
+                "skyBright": value(correction[2]) if correction and int(correction[3]) >= 8 else None,
+                "validRegions": int(regions[1]) if regions else None,
+                "trackedRegions": int(regions[2]) if regions else None,
+                "activeRegions": int(regions[3]) if regions else None,
+                "regionPeak": value(regions[4]) if regions else None,
+                "validLayers": int(layers[1]) if layers else None,
+                "trackedLayers": int(layers[2]) if layers else None,
+                "activeLayers": int(layers[3]) if layers else None,
+                "multiCells": int(layers[4]) if layers else None,
+                "slope": value(contrast[2]) if contrast and int(contrast[3]) >= 128 else None,
             })
     return rows
 
@@ -108,9 +133,21 @@ def summarize(rows):
                       ("inShoulder", "in the shoulder, %"), ("heavy", "compressed > 3 EV, %"),
                       ("dark", "0 in 8 bits, %"), ("negative", "negative, %"), ("gain1", "model change p1, EV"),
                       ("gain50", "model change p50, EV"), ("gain99", "model change p99, EV"),
-                      ("low", "clamped at -MaxGainEV, %"), ("high", "clamped at +MaxGainEV, %"),
+                      ("low", "below -MaxGainEV, %"), ("high", "above +MaxGainEV, %"),
                       ("colour", "colour changed, %")):
         print("  " + describe(name, [r[key] for r in rows]))
+    for key, name in (("skyInputStep", "sky input mean absolute EV/frame"),
+                      ("skyGainStep", "sky raw NR gain mean absolute EV/frame"),
+                      ("skyDim", "dim sky correction, EV"), ("skyBright", "bright sky correction, EV"),
+                      ("validRegions", "valid regions"), ("trackedRegions", "tracked regions"),
+                      ("activeRegions", "regions corrected by at least 0.01 EV"),
+                      ("regionPeak", "peak regional estimate, EV"),
+                      ("validLayers", "valid depth layers"), ("trackedLayers", "tracked depth layers"),
+                      ("activeLayers", "depth layers corrected by at least 0.01 EV"),
+                      ("multiCells", "regions with three or more valid depth bands"),
+                      ("slope", "surface slope correction")):
+        if any(r[key] is not None for r in rows):
+            print("  " + describe(name, [r[key] for r in rows]))
     print("  not finite, all lines together: %d; lines without a model result: %d" % (
         sum(r["nonfinite"] for r in rows), sum(1 for r in rows if r["detail"] is None)))
     # A white point that follows the game's exposure keeps the luminance median where it is as W moves.

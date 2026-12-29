@@ -42,12 +42,15 @@ void MenuCloseLocked();
 void MenuDragStepLocked();
 void MenuDragEndedLocked();
 
-// True while the panel waits for a key to bind: the hotkeys do nothing then.
+// Suppress hotkeys while binding a key or typing a number.
 bool MenuPanelListening();
+// Called under the menu lock on every close path, including hotkeys.
+void MenuPanelCancelInput();
 
 #ifdef BZ_MENU_TEST
 // Where the panel last drew the control for an ini key ("Intensity"), in ImGui's coordinates; false when it did
 // not draw it. Only in menutest's build (BZ_MENU_TEST), which drives the panel with the mouse.
+bool MenuItemDisabled(const char* key);
 bool MenuItemRect(const char* key, float* x0, float* y0, float* x1, float* y1);
 #endif
 
