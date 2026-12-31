@@ -75,3 +75,87 @@ void DistortionTests14(const Model& m, void* handle, NVSDK_NGX_Parameter* p, Inp
     else Expect(false, "T14 texture setup");
     for (auto* t : {zero, warped, z, mv}) if (t) t->Release();
 }
+
+// T14b. Pan a textured plane past each edge. The final colour is identical
+// in every run. Change only the previous border, then measure how much that
+// perturbation survives in the newly visible strip. The reset is a reference
+// for history dependence, not a ground truth image or a test of DLL internals.
+void BorderTests14(const Model& m, void* handle, NVSDK_NGX_Parameter* p, Inputs in)
+{
+    const int w=int(in.width), h=int(in.height);
+    if (w<32 || h<32) return;
+    const size_t pixels=size_t(w)*h;
+    const Tunables normal{};
+    std::vector<float> depth(pixels, .5f);
+    auto* flat=MakeFilled(DXGI_FORMAT_R32_FLOAT,w,h,depth.data(),w*4);
+    if (!flat) { Expect(false,"T14b depth"); return; }
+    in.depth=flat;
+    in.mvScaleX=in.mvScaleY=1;
+    auto* still=in.motion;
+    for (int axis : {0,1}) for (int shift : {-4,-3,-2,-1,1,2,3,4})
+    {
+        const int extent=axis?h:w;
+        const auto uncovered=[&](int i) { return i+shift<0 || i+shift>=extent; };
+        std::vector<uint16_t> prev(pixels*4), other(prev), now(prev), flow(pixels*2), stopped(flow);
+        for (int y=0; y<h; ++y) for (int x=0; x<w; ++x)
+        {
+            const int i=axis?y:x, j=axis?x:y;
+            const size_t k=size_t(y)*w+x;
+            const auto pattern=[&](int a, int c) {
+                return .46f+.18f*std::sin(.21f*a+.06f*j+c)+.14f*std::cos(.39f*j-.14f*a);
+            };
+            for (int c=0; c<3; ++c)
+            {
+                const auto idx=4*k+c;
+                prev[idx]=FloatToHalf(pattern(i,c));
+                other[idx]=uncovered(i) ? FloatToHalf((c==1)==((j/9)%2==0) ? .91f:.09f) : prev[idx];
+                now[idx]=FloatToHalf(pattern(i+shift,c));
+            }
+            now[4*k+3]=prev[4*k+3]=other[4*k+3]=FloatToHalf(1);
+            flow[2*k+axis]=FloatToHalf(float(shift));
+            if (!uncovered(i)) stopped[2*k+axis]=flow[2*k+axis];
+        }
+        const auto texture=[&](const auto& data) {
+            return MakeFilled(DXGI_FORMAT_R16G16B16A16_FLOAT,w,h,data.data(),w*8);
+        };
+        auto *a=texture(prev), *b=texture(other), *target=texture(now);
+        auto *pan=MakeFilled(DXGI_FORMAT_R16G16_FLOAT,w,h,flow.data(),w*4);
+        auto *zero=MakeFilled(DXGI_FORMAT_R16G16_FLOAT,w,h,stopped.data(),w*4);
+        auto run=[&](ID3D12Resource* image,ID3D12Resource* motion,std::vector<float>& strip) {
+            in.colour=image;
+            in.motion=still;
+            if (image) for (unsigned i=0;i<5;++i)
+            {
+                SetTunables(p,normal);
+                if (!EvaluateOnce(m,handle,p,in,i==0)) return false;
+            }
+            in.colour=target;
+            in.motion=motion;
+            SetTunables(p,normal);
+            std::vector<float> out;
+            if (!EvaluateOnce(m,handle,p,in,!image) ||
+                !ReadRgb(in.output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,w,h,&out)) return false;
+            for (int y=0;y<h;++y) for (int x=0;x<w;++x) if (uncovered(axis?y:x))
+                for (int c=0;c<3;++c)
+                {
+                    float v=out[3*(size_t(y)*w+x)+c];
+                    if (!std::isfinite(v)) return false;
+                    strip.push_back(v);
+                }
+            return !strip.empty();
+        };
+        std::vector<float> reset, movingA, movingB, zeroA, zeroB, repeat;
+        const bool ok=a && b && target && pan && zero && run(nullptr,pan,reset) &&
+            run(a,pan,movingA) && run(b,pan,movingB) && run(a,zero,zeroA) && run(b,zero,zeroB) && run(a,pan,repeat);
+        Expect(ok,"T14b finite border");
+        if (ok)
+        {
+            Say("T14b %c%+d border RGB MAE: prior pan=%.9f zero=%.9f reset pan=%.9f zero=%.9f delta=%.9f repeat=%.9f",
+                axis?'y':'x',shift,Difference(movingA,movingB),Difference(zeroA,zeroB),Difference(movingA,reset),
+                Difference(zeroA,reset),Difference(movingA,zeroA),Difference(movingA,repeat));
+            Expect(Difference(movingA,repeat)<.00001,"T14b deterministic history after reset");
+        }
+        for (auto* resource : {a,b,target,pan,zero}) if (resource) resource->Release();
+    }
+    flat->Release();
+}

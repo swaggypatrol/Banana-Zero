@@ -5,6 +5,7 @@ The three raw frames are the scene, game+HUD and final image, in actual display 
 from pathlib import Path
 import os,sys,subprocess
 import numpy as np
+from wide_checks import check_wide
 root=Path.cwd().resolve()
 files={"dxgi.dll","banana.nvngx.dll","nrhost.exe","sl.interposer.dll","sl.common.dll",
        "sl.dlss.dll","nvngx_dlss.dll","nvngx_dlssnr.dll"}
@@ -100,6 +101,7 @@ def check(mode):
     else:
         assert semi>0
     if display!='sdr':
+        check_wide(shown,after,display=='scrgb')
         assert not diff[:32,:256].any()
         if kind!='split':assert not diff[:32,512:640].any()
         def nits(q):

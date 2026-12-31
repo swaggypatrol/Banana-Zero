@@ -1003,7 +1003,7 @@ bool ModelPage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
             st.adaptiveFX&32?" reflection":"",st.adaptiveFX&64?" emission":"",st.adaptiveFX&128?" scattering":"",
             st.adaptiveFX?"":" no dedicated guides",
             (st.adaptiveFlags&AD_SIGNALS)&&(mat&NR_MAT_DIFFUSE)?"scene + albedo":"limited",
-            !st.materialUsed?"idle":st.adaptiveFlags&AD_TABLE?"HT calibrated":"generic",
+            !st.materialUsed?"idle":st.adaptiveFlags&AD_TABLE?"HT calibrated":st.adaptiveFlags&AD_CC_TABLE?"FP8 matte":"generic",
             !st.materialUsed?"idle":st.adaptiveFlags&AD_REUSE?(st.adaptiveFlags&AD_CAMERA_ONLY?"camera + depth":"motion + depth"):
             st.adaptiveFlags&AD_STORE?"new history":"spatial only");
     ImGui::EndDisabled();

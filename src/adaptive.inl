@@ -122,8 +122,13 @@ bool PlanAdaptive(AdaptiveDispatch& plan,Adaptive::Inputs& in,const NVSDK_NGX_Pa
     const float localScale=ModelMaterialScale(caps,settings);
     if(localScale==2.f)c.flags|=AD_HALF_B;
     if(localScale==.5f)c.flags|=AD_DOUBLE_B;
-    if(caps.major==310&&caps.minor==9&&caps.build==16&&caps.revision==0&&caps.ResolvePreset(g_nr.createdPreset)==1)
-        c.flags|=AD_TABLE;
+    // The FP8 fit covers textured diffuse materials only. Expose the generic
+    // path in diagnostics when the frame cannot select that curve at all.
+    unsigned response=caps.KnownMulti()?caps.ResolvePreset(g_nr.createdPreset):0;
+    constexpr unsigned matte=NR_MAT_DIFFUSE|NR_MAT_ROUGHNESS;
+    if(response==2 && (in.bits&matte)!=matte)response=0;
+    if(response==1)c.flags|=AD_TABLE;
+    if(response==2)c.flags|=AD_CC_TABLE;
     // High manual values retain their meaning. Reduce local modulation as
     // either slider leaves the neighbourhood calibrated at unit controls.
     const auto& m=settings.model;
@@ -200,9 +205,9 @@ bool PlanAdaptive(AdaptiveDispatch& plan,Adaptive::Inputs& in,const NVSDK_NGX_Pa
         if(++a.reports<32 || a.reports%300==0){
             char ids[300]{};size_t n=0;
             for(unsigned i=0;i<AD_COUNT;++i)if(in.has(i)&&n+6<sizeof ids)n+=sprintf_s(ids+n,sizeof(ids)-n," %u",i);
-            Log("Adaptive: mask=%ux%u guides=[%s ] inline=%u flags=0x%x fx=0x%x calibrated=%u temporal=%u camera=%u mv=%g/%g SL=%u",
-                c.width,c.height,ids,in.inlineCount,c.flags,in.fx,unsigned(!!(c.flags&AD_TABLE)),unsigned(stamp.stored),
-                unsigned(!!(c.flags&AD_CAMERA)),double(c.mvX),double(c.mvY),unsigned(scoped));
+            Log("Adaptive: mask=%ux%u guides=[%s ] inline=%u flags=0x%x fx=0x%x calibrated=%u temporal=%u camera=%u mv=%g/%g SL=%u response=%u",
+                c.width,c.height,ids,in.inlineCount,c.flags,in.fx,unsigned(response!=0),unsigned(stamp.stored),
+                unsigned(!!(c.flags&AD_CAMERA)),double(c.mvX),double(c.mvY),unsigned(scoped),response);
         }
         a.lastKey=key;a.lastFlags=c.flags;
     }

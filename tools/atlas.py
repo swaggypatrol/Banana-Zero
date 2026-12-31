@@ -1,4 +1,4 @@
-"""Prepare reproducible in-memory-derived HT response atlases, no frame data in the source archive."""
+"""Prepare response atlases locally. No frame data in the source archive."""
 from pathlib import Path
 import json,sys,hashlib,itertools
 import numpy as np
@@ -26,8 +26,8 @@ def encode(p):
     d=np.maximum(m-.70,0)
     rgb*=np.minimum(1,(.70+.30*d/(d+.30))/np.maximum(m,1e-8))
     return np.where(rgb<=.0031308,12.92*rgb,1.055*rgb**(1/2.4)-.055)
-def build(root,name,tiles):
-    out=BASE/'lab'/name
+def build(root,name,tiles,lab=BASE/'lab'):
+    out=lab/name
     out.mkdir(parents=True, exist_ok=True)
     frame=np.ones((H,W,4),dtype='<f2')
     association=np.zeros((H,W),dtype='f4')

@@ -3,6 +3,31 @@
 #include <atomic>
 inline std::atomic<unsigned> displayRevision{};
 
+// A process may use unrelated composition and HWND implementations. Reserve
+// one immutable forwarding target per native table, not per swap chain.
+// Installations are serialized by the caller. Calls never take that lock.
+template<typename Fn> struct DisplayTargets
+{
+    static constexpr unsigned capacity=4;
+    void** tables[capacity]{};
+    std::atomic<Fn> original[capacity]{};
+
+    template<typename Install> void Attach(void** table,Fn prior,Install install)
+    {
+        for (unsigned i=0;i<capacity;++i)
+        {
+            if (tables[i]==table) return;
+            if (tables[i]) continue;
+            original[i].store(prior);
+            // Publish the target before exposing its callback. Losing a
+            // compare-exchange leaves the slot available for a later table.
+            if (install(i)) tables[i]=table;
+            else original[i].store(nullptr);
+            return;
+        }
+    }
+};
+
 // Accepted transfer belongs to this swap chain, not the monitor or process.
 inline constexpr GUID kDisplaySpace =
     {0xa911d304,0x74f6,0x436b,{0x9e,0xfd,0xc1,0x47,0x45,0x18,0x33,0xd2}};

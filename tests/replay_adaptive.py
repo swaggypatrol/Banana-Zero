@@ -20,6 +20,7 @@ with open('lamp.pfm','xb') as f:
     a.astype('<f4').tofile(f)
 frames={}
 cut='--cut' in sys.argv
+cc='--cc' in sys.argv
 def test(mode):
     path=root/mode
     env["BZ_SR_HINT"]={'off':'none','disabled':'rough'}.get(mode,mode)
@@ -29,9 +30,12 @@ def test(mode):
          '--set','MatchRange=1','--exposure','1.2','--pre-exposure','1.05','--capture','47',str(root/'lamp.pfm')]
     if os.environ.get("BZ_VERIFY_AUTO")=="1":
         cmd[cmd.index("LateNR=hdr10")]="LateNR=auto"
+    if cc:
+        # The 310.9.16 default must also use the preset-2 response table.
+        cmd[cmd.index("Preset=1")]="Preset=0"
     if os.environ.get("BZ_VERIFY_MATERIAL")=="1":
         cmd[cmd.index("AutoMask=0")]="AutoMask=1"
-        cmd[1:1]=["--set","SkinStructure=0.75"]
+        cmd[1:1]=["--set","SkinStructure=0.75","--set","SkyStructure=0.95"]
     # A real cut restarts the wall-time-based exposure history. Without a cut,
     # two independently scheduled processes do not receive the same dt.
     if cut:
@@ -70,7 +74,8 @@ def test(mode):
         after=check_stage(47,True)
         assert 'UI fallback:' not in s
     frames[mode]=after
-    assert 'Pass2 totals: 0 successful' in s and 'preset request 1, resolved 1' in s
+    assert 'Pass2 totals: 0 successful' in s
+    assert ('preset request 0, resolved 2' if cc else 'preset request 1, resolved 1') in s
     report=list(map(int,re.search(r'Adaptive totals: recorded=(\d+) reproject=(\d+) cold=(\d+)',s).groups()))
     keys=re.findall(r'RR material: enabled=(\d+) available=0x(\w+)',s)
     n,r,c=report
@@ -82,20 +87,32 @@ def test(mode):
     elif mode=='drop':
         assert np.array_equal(frames['off'],after)
         assert 2<n<=16 and r>0 and keys==[('1','8'),('0','0')]
+        if os.environ.get("BZ_VERIFY_MATERIAL")=="1":
+            scales=re.findall(r'NR: MaskBlendMode 2 .*?local scale ([0-9.]+)',s)
+            assert scales==['2.00','1.00'],scales
     else:
+        if 'known 310.9.16.0' in s:
+            response=(2 if mode=='matte' else 0) if cc else 1
+            assert re.search(rf'Adaptive: mask=.* calibrated={int(response!=0)} .* response={response}\b',s)
         assert re.search('SL survey: type='+('26' if mode=='fx' else '6')+' populated=1 .*inline=1 ',s)
-        assert 'guides=[ 0 1 3 13 26 ]' in s if mode=='fx' else 'guides=[ 0 1 3 6 13 ] inline=1' in s
+        if mode=='matte':
+            assert 'guides=[ 0 1 3 6 7 13 ] inline=2' in s
+        else:
+            assert 'guides=[ 0 1 3 13 26 ]' in s if mode=='fx' else 'guides=[ 0 1 3 6 13 ] inline=1' in s
         if os.environ.get("BZ_VERIFY_MATERIAL")=="1":
             assert "MaskBlendMode 2" in s and "local scale 2.00" in s
         if cut and mode=='rough':assert c>=2
-        assert n>=40 and keys==[('1','200' if mode=='fx' else '8')]
+        assert n>=40 and keys==[('1',{'fx':'200','matte':'9'}.get(mode,'8'))]
         assert (r==0 if mode=='fx' else r>0) and (frames['off']!=after).mean()>.10
 fail=[]
-for name in ('off','disabled','none','wrong','rough','fx','drop'):
+cases=['off','disabled','none','wrong','rough','fx','drop']
+if cc:
+    cases.append('matte')
+for name in cases:
     try:test(name)
     except AssertionError:
         import traceback
         traceback.print_exc()
         fail.append(name)
 if fail:sys.exit('FAIL '+' '.join(fail))
-print('PASS 7 SR adaptive cases', 'exposure + cut' if cut else 'isolated')
+print('PASS',len(cases),'SR adaptive cases', 'exposure + cut' if cut else 'isolated')

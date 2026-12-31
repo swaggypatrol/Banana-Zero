@@ -108,7 +108,7 @@
       <Outputs>$(IntDir)%(Filename)_shader.h</Outputs>
       <!-- What the shaders include (the shared constants and formulas), and the script that writes the header: a
            change to any of them rebuilds. -->
-      <AdditionalInputs>%(RootDir)%(Directory)adaptive_shared.h;%(RootDir)%(Directory)ht_response.hlsli;%(RootDir)%(Directory)late_colour.hlsli;%(RootDir)%(Directory)nr_layers.hlsli;%(RootDir)%(Directory)material.hlsli;%(RootDir)%(Directory)nr_shared.h;%(RootDir)%(Directory)nr_common.hlsli;$(RepoRoot)tools\create_header.py;%(AdditionalInputs)</AdditionalInputs>
+      <AdditionalInputs>%(RootDir)%(Directory)adaptive_shared.h;%(RootDir)%(Directory)ht_response.hlsli;%(RootDir)%(Directory)cc_response.hlsli;%(RootDir)%(Directory)late_colour.hlsli;%(RootDir)%(Directory)nr_layers.hlsli;%(RootDir)%(Directory)material.hlsli;%(RootDir)%(Directory)nr_shared.h;%(RootDir)%(Directory)nr_common.hlsli;$(RepoRoot)tools\create_header.py;%(AdditionalInputs)</AdditionalInputs>
     </CustomBuild>
     <CustomBuild Include="overlay.hlsl">
       <Message>dxc %(Filename).hlsl to %(Filename)_vs_shader.h and %(Filename)_ps_shader.h</Message>

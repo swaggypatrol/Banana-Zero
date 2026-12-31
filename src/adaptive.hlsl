@@ -2,6 +2,7 @@
 // except for our own compact factors and correspondence keys. No colour history.
 #include "adaptive_shared.h"
 #include "ht_response.hlsli"
+#include "cc_response.hlsli"
 ConstantBuffer<AdaptiveCB> g:register(b0);
 Texture2D<float4> guide[AD_COUNT]:register(t0);
 Texture2D<uint2> oldKeys:register(t72);
@@ -259,6 +260,14 @@ Surface Estimate(uint2 dst,uint2 q,float depth,float2 mv)
     float rich=smoothstep(.024,.125,.25*proxy+evidence*.076);
     float3 factors=float3(1,1+confidence*(.32*relief-.17*mirror),legacy);
     if(Flag(AD_TABLE))factors=lerp(factors,Table(legacy,rich),.76*saturate(confidence*1.45));
+    // On CC, strong B on textured diffuse surfaces can move the block
+    // average more than its fine contrast. Preserve the analytic tone and
+    // effect guards. Unsupported regions keep the original B as well.
+    if(Flag(AD_CC_TABLE) && D && R && legacy>1) {
+        float calibrated=1+(kCCMatte.x-1)*saturate((legacy-1)/.18)
+                          +(kCCMatte.y-kCCMatte.x)*saturate((legacy-1.18)/.22);
+        factors.b=lerp(legacy,calibrated,matte*rich*saturate(confidence*1.45));
+    }
     float surface=1-saturate(.74*lighting+.87*defocus+.85*trans+.48*shadow+.52*hot);
     float support=C&&D?lerp(.49,1.0,saturate(evidence*2.8+.38*detail)):1;
     // Resist treating a moving light or a smooth, untextured wall as grain.

@@ -486,7 +486,7 @@ struct Options
     bool uiTests = false;
     bool runtimeTests = false;
     bool presetTests = false;
-    std::wstring responseDir; // optional static, local HT response sweep
+    std::wstring responseDir; // optional static, local response sweep
     std::wstring labDir;      // offline observations only
     bool observeAllocations = false, captureWorkspace = false, gpuReadout = false;
     unsigned preset = 0;
@@ -2478,8 +2478,8 @@ int wmain(int argc, wchar_t** argv)
         return Fail("usage: nrprobe [--model <path>] [--size WxH] [--evaluates N] [--init N] [--capability]\n"
                     "               [--no-model-shutdown] [--no-core-shutdown] [--nvapi-first] [--tuning]\n"
                     "               [--dumps <folder>] [--subrects] [--preset N] [--mask-blend 0..3] [--mask-tests]\n"
-               "               [--preset-tests] [--ui-tests] [--runtime-tests]\n"
-               "               [--lab-dir <folder>] [--observe-allocations | --lab-workspace | --lab-readout]");
+                    "               [--preset-tests] [--ui-tests] [--runtime-tests] [--response-dir <folder>]\n"
+                    "               [--lab-dir <folder>] [--observe-allocations | --lab-workspace | --lab-readout]");
     if (options.model.empty())
     {
         const wchar_t* const known[] = { L"D:\\Program Files\\Epic Games\\TheWitcher3\\bin\\x64_dx12\\nvngx_dlssnr.dll",
@@ -2688,9 +2688,11 @@ int wmain(int argc, wchar_t** argv)
         }
     }
     if(!options.responseDir.empty()) {
-        if(options.preset!=1 || options.tuning || options.maskTests || options.subrects ||
+        if(!own || (options.preset!=1 && options.preset!=2) ||
+           g_modelCapabilities.ResolvePreset(options.preset)!=options.preset ||
+           options.maskBlendMode!=0 || options.tuning || options.maskTests || options.subrects ||
            options.uiTests || options.runtimeTests || options.presetTests || !ResponseFrame(options.responseDir,w,h,colour))
-            return Fail("response: expected independent HT run and an exact RGBA16F input");
+            return Fail("response: expected standalone supported preset 1 or 2, mode 0 and exact RGBA16F input");
         std::fill(depth.begin(),depth.end(),.5f);
     }
     ID3D12Resource* colourTexture = MakeTexture(DXGI_FORMAT_R16G16B16A16_FLOAT, w, h, D3D12_RESOURCE_FLAG_NONE,
@@ -2857,7 +2859,7 @@ int wmain(int argc, wchar_t** argv)
         basic.output = outputTexture;
         if (!options.labDir.empty() && (!own || !Lab::Sweep(model, handle, evalBlock, basic, options.labDir, options.gpuReadout)))
             ++failures;
-        if(!options.responseDir.empty() && !ResponseSweep(model,handle,evalBlock,basic,options.responseDir))
+        if(!options.responseDir.empty() && (!own || !ResponseSweep(model,handle,evalBlock,basic,options.responseDir)))
             ++failures;
         if (options.tuning)
         {
@@ -2875,6 +2877,7 @@ int wmain(int argc, wchar_t** argv)
             ReportRuntime("evaluate", ReadNrStats(createBlock, own && g_modelCapabilities.Known() ?
                           GetModuleHandleW(options.model.c_str()) : nullptr));
             DistortionTests14(model, handle, evalBlock, basic);
+            BorderTests14(model, handle, evalBlock, basic);
             if (own && g_modelCapabilities.Known())
             {
                 const auto module = GetModuleHandleW(options.model.c_str());

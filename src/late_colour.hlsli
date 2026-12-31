@@ -12,31 +12,72 @@ float3 LateDecode(float3 raw)
                        -0.018151,-0.100579,1.118730), rgb);
 }
 
+float3 To2020(float3 light)
+{
+    return mul(float3x3(0.627404,0.329283,0.043313,
+                        0.069097,0.919540,0.011363,
+                        0.016391,0.088013,0.895596), light);
+}
+
 float3 LateEncode(float3 light)
 {
     if (!(g.flags & NR_FLAG_LATE_PQ))
         return light;
-    const float3 rgb = mul(float3x3(0.627404,0.329283,0.043313,
-                                     0.069097,0.919540,0.011363,
-                                     0.016391,0.088013,0.895596), light);
+    const float3 rgb = To2020(light);
     const float3 t = pow(saturate(rgb / 125.0), 2610.0 / 16384.0);
     return pow((3424.0/4096.0 + (2413.0/128.0) * t) / (1.0 + (2392.0/128.0) * t), 2523.0/32.0);
 }
 
-// For bright lamps, the proxy is too close to clipping to invert reliably.
-// Preserve the game's display-referred peaks. Leave colours outside Rec.709
-// alone as they fall outside the model gamut. No inversion of the game's tonemap.
-float3 LateResult(float3 raw, float3 source, float3 light, float white)
+// Only a verified display transform establishes the primaries. A signed
+// filter undershoot outside even BT.2020 is not a wide-gamut surface.
+bool WideDisplay(float3 c)
+{
+    return dot(c,kLuma)>0 && ((g.flags & NR_FLAG_LATE_PQ) ||
+           ((g.flags & NR_FLAG_LATE_SCRGB) && all(To2020(c)>=-1e-5*Max3(c))));
+}
+
+// Require detail on opposite sides of a pixel. A flat sign, a light or
+// one isolated silhouette does not provide support for a new texture.
+float WideTexture(uint2 p)
+{
+    int2 q=int2(p), end=int2(g.width,g.height)-1;
+    int radius=clamp(int((g.height+540)/1080),1,3);
+    int2 x=int2(radius,0), y=int2(0,radius);
+    float3 c=gProxy[q].rgb;
+    float dx=min(Max3(abs(gProxy[max(q-x,0)].rgb-c)),Max3(abs(gProxy[min(q+x,end)].rgb-c)));
+    float dy=min(Max3(abs(gProxy[max(q-y,0)].rgb-c)),Max3(abs(gProxy[min(q+y,end)].rgb-c)));
+    return smoothstep(.002,.030,max(dx,dy));
+}
+
+// Fade to a bounded luminance change on the original chromaticity as the
+// model loses colour information. Protected peaks retain the raw game code.
+float3 LateResult(float3 raw, float3 source, float3 light, float white, uint2 p, float surface)
 {
     if (!all(isfinite(light)) || !all(isfinite(source)) || all(light == source))
         return raw;
     const float peak = max(Max3(source), 0.0);
     const float outside = max(-min(source.r, min(source.g, source.b)), 0.0);
-    const float confidence = (1.0 - smoothstep(1.0, 2.0, peak/white)) *
-                             (1.0 - smoothstep(0.0, 0.025, outside / max(peak, 0.00001)));
+    const float confidence = 1.0 - smoothstep(1.0, 2.0, peak/white);
     if (confidence <= 0.0)
         return raw;
     // Peak-limit only newly created light. Preserve the original peak if higher.
     light *= min(1.0, max(peak, white * 2.0) / max(Max3(light), 1.0e-6));
+    [branch] if (outside>0)
+    {
+        float wide=smoothstep(0.0,0.025,outside/max(peak,0.00001));
+        float delta=0;
+        [branch] if (surface>0 && WideDisplay(source))
+        {
+            // The existing model proxy clips negative 709 channels. Measure
+            // NR against that same input, then return the relative change to
+            // the signed original. Do not relight neighbours via a new proxy.
+            float y=dot(max(source,0),kLuma);
+            float relative=(dot(light,kLuma)-y)/max(y,white*kGainFloor);
+            delta=surface*WideTexture(p)*relative/(1+4*abs(relative));
+            delta=min(delta,max(0,white*2/max(peak,1e-6)-1));
+        }
+        if (wide==1 && delta==0) return raw;
+        light=lerp(light,source*(1+delta),wide);
+    }
     return LateEncode(lerp(source, light, confidence));
 }

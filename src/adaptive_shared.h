@@ -25,6 +25,7 @@
 #define AD_CAMERA_ADD 131072u
 #define AD_HALF_B 262144u
 #define AD_DOUBLE_B 524288u
+#define AD_CC_TABLE 1048576u
 #define AD_TAP_W 48u
 #define AD_TAP_H 27u
 #ifdef __cplusplus

@@ -1,5 +1,6 @@
 from pathlib import Path
 import numpy as np,sys
+from wide_checks import check_wide
 def run(folder,n):
     f=Path(folder)
     is16=f.name=='scrgb'
@@ -30,6 +31,7 @@ def run(folder,n):
             return 10000*(max(t-3424/4096,0)/(2413/128-2392/128*t))**(16384/2610)
         assert abs(cd(b[10,10,0])-1000)<6 and abs(cd(b[10,150,0])-600)<6
     diff=np.any(a!=b,axis=2).mean()
+    if not sdr and diff>.1:check_wide(a,b,is16)
     early=(f/('%04d.nr.pfm'%n)).read_bytes()!=(f/('%04d.dlss.pfm'%n)).read_bytes()
     print(f.name,n,'earlyChanged',early,'lateChanged %.2f%%'%(100*diff),'opaque %.3f LSB'%(opaque/step),'blend %.3f LSB'%(blend/step),'peak',round(cd(b[10,10,0]),2) if not sdr else 'SDR')
     assert not (early and diff>0),'double NR'

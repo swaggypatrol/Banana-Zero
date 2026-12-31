@@ -433,7 +433,8 @@ struct Nr
     NrRuntime driverCaps{}, modelStats{};
     unsigned requestedPreset = 0;
     unsigned createdPreset = 0;
-    int blendLogged = -1; // the MaskBlendMode last sent, for one log line per change
+    int blendLogged = -1;
+    float blendScaleLogged = 0.f;
     NVSDK_NGX_Parameter* createParams = nullptr;
     NVSDK_NGX_Parameter* evalParams = nullptr;
     NVSDK_NGX_Parameter* capability = nullptr; // the core's, for the fallbacks; never destroyed
@@ -2685,9 +2686,10 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     if (g_nr.model.MaskBlend())
     {
         const ModelBlendChoice blend = ModelMaskBlendResolve(g_nr.model, s.model, skyMask);
-        if (blend.mode != g_nr.blendLogged)
+        if (blend.mode != g_nr.blendLogged || skyMask.localScale != g_nr.blendScaleLogged)
         {
             g_nr.blendLogged = blend.mode;
+            g_nr.blendScaleLogged = skyMask.localScale;
             Log("NR: MaskBlendMode %d (%s), local scale %.2f, %s", blend.mode, ModelBlendName(blend.mode),double(skyMask.localScale),
                 blend.why == ModelBlendWhy::Manual ? "set by hand" : "Auto from the sky and skin sliders");
         }

@@ -922,6 +922,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
     // Colour correction covers the whole NR side, even where the model did nothing. DetailStrength 0 and non-finite
     // inputs still bypass the whole composite.
     const bool active = !left && g.detail != 0.0 && all(isfinite(frame.rgb));
+    float wideSurface=0;
     if (active && (g.flags & NR_FLAG_PURE) != 0)
     {
         // Pure NR always requests a full-size model input. Keep alpha, overlays, and split-screen behaviour.
@@ -962,6 +963,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         {
             float3 direct = frame.rgb;
             const float3 source = linearHdr ? frame.rgb : ProxyLinear(frame.rgb);
+            wideSurface=changed ? 1.0-sky : 0.0;
             float3 skyLight = source;
             if (useSky)
                 skyLight = SkyLighting(source, proxy, model, linearHdr);
@@ -972,7 +974,10 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
             }
             else if (sky < 1.0 && changed)
                 direct = DirectOutput(model, proxy, frame.rgb, white, linearHdr);
-            result.rgb = protect ? ProtectOutput(direct, frame.rgb, white, linearHdr, exposure, sky, skyLight) : direct;
+            // Match against the proxy's reference through the 709 boundary.
+            // Keep the signed original for the meter and the final residual.
+            const float3 reference=(g.flags & NR_FLAG_LATE_HDR) && changed ? max(frame.rgb,0) : frame.rgb;
+            result.rgb = protect ? ProtectOutput(direct, reference, white, linearHdr, exposure, sky, skyLight) : direct;
             write = true;
         }
     }
@@ -1012,7 +1017,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
     if (measuring)
     {
         // Exclude even semi-transparent tagged UI. HDR display paths also leave
-        // out-of-gamut colours and protected emitters intact (see LateResult).
+        // signed colours and protected emitters out of the range fit.
         if (!active || (withUI && ui.a > 0.001) || !all(isfinite(result.rgb))) return;
         const float3 a = linearHdr ? frame.rgb / white : SrgbDecode(saturate(frame.rgb));
         const float3 b = linearHdr ? result.rgb / white : SrgbDecode(saturate(result.rgb));
@@ -1054,7 +1059,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         {
             if (g.flags & NR_FLAG_LATE_HDR)
             {
-                float3 mapped = LateResult(rawFrame.rgb,frame.rgb,result.rgb,white);
+                float3 mapped = LateResult(rawFrame.rgb,frame.rgb,result.rgb,white,id.xy,wideSurface);
                 if (share) gCompanion[id.xy]=float4(mapped,rawFrame.a);
                 if (any(mapped != rawFrame.rgb))
                 {
@@ -1078,7 +1083,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
     if (write)
     {
         if (g.flags & NR_FLAG_LATE_HDR)
-            result.rgb = LateResult(rawFrame.rgb, frame.rgb, result.rgb, white);
+            result.rgb = LateResult(rawFrame.rgb, frame.rgb, result.rgb, white, id.xy, wideSurface);
         gTarget[pos] = result;
     }
 }

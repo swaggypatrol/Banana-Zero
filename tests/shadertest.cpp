@@ -989,6 +989,7 @@ struct Setup
     bool nrSky = true;
     bool matchRange = false;
     UINT splitX = 0;
+    UINT transfer = 0;
 };
 
 UINT ModelW(const Scene& s, const Setup& u) { return u.modelWidth != 0 ? u.modelWidth : s.width; }
@@ -1039,7 +1040,7 @@ NrConstants Constants(const Scene& s, const Setup& u, uint32_t mode)
         c.nrContrast = u.nrContrast * 0.01f;
     }
     if (u.linear)
-        c.flags |= NR_FLAG_LINEAR_HDR;
+        c.flags |= NR_FLAG_LINEAR_HDR | u.transfer;
     if (u.useExposure)
         c.flags |= NR_FLAG_EXPOSURE;
     c.modelWidth = ModelW(s, u);
@@ -4222,6 +4223,102 @@ void TestRangeUI()
     Drop(s);
 }
 
+// Real shader, signed scRGB. Test full-colour and luminance-only regions
+// with the same synthetic model gain, including the boundary between them.
+void TestWideDisplay()
+{
+    Scene s=MakeSceneOf(kHalf,208,16,4,[](UINT x,UINT y){
+        float v=(y&1) ? .72f:1.f;
+        if (x<16) return Pixel{-.5f,.1f,.02f,.5f};       // negative Y
+        if (x<32) return Pixel{-.15f,1.2f,.11f,.5f};    // flat
+        if (x<48) return Pixel{-.8f*v,8*v,.5f*v,.5f};   // >406 nits
+        if (x<80) return Pixel{-.17f*v,v,.04f*v,.5f};
+        return Pixel{v,v*(.01f-.0005f*(x-80)),.08f*v,.5f};
+    });
+    Setup u;
+    u.outputMode=OutputMode::PurePlus;
+    u.whiteScale=203.f/80;
+    u.transfer=NR_FLAG_LATE_SCRGB;
+    auto proxyBytes=EncodeAndReadProxy(s,u);
+    auto proxy=DecodeAll(kHalf,proxyBytes);
+    CheckUntouched(s,RunComposite(s,u,proxyBytes),"wide: identity is bit-exact including signed values");
+    auto ordinary=u;
+    ordinary.transfer=0;
+    Check(proxyBytes==EncodeAndReadProxy(s,ordinary),"wide: unchanged model proxy, including signed colours");
+    bool clipped=true;
+    for (UINT y=0;y<s.height;++y) for (UINT x=48;x<s.width;++x)
+    {
+        const auto& code=proxy[y*s.width+x];
+        const auto c=ref::ProxyLinear(Rgb(code));
+        auto a=s.Frame(x,y);
+        a.r=std::max(a.r,0.f); a.g=std::max(a.g,0.f);
+        clipped &= Finite(code) && code.r>=0 && code.g>=0 && code.b>=0 &&
+            std::abs(ref::Dot(c,ref::kLuma)*WhiteOf(u)-Luma(a))<.0016f;
+    }
+    Check(clipped,"wide: gain reference is the model's actual input below shoulder");
+    for(float gain:{.75f,1.2f})
+    {
+        const auto model=MakeModel(proxy,[gain](ref::F3 c,size_t){
+            return ref::F3{c.r*gain,c.g*gain,c.b*gain};
+        });
+        const auto out=DecodeAll(kHalf,RunComposite(s,u,Encode(model)));
+        bool bounded=true, retained=true;
+        float largest=0;
+        for (UINT y=0;y<s.height;++y)
+        {
+            float prior=0;
+            for (UINT x=0;x<s.width;++x)
+            {
+                const auto& a=s.Frame(x,y);
+                const auto& b=out[(y+s.baseY)*s.textureWidth+s.baseX+x];
+                retained &= Finite(b) && a.a==b.a;
+                if(x<48) retained &= a.r==b.r && a.g==b.g && a.b==b.b;
+                if(y==0 || y+1==s.height || x<48) continue;
+                const float k=Luma(b)/Luma(a);
+                if(x<80 || x>=152)
+                    bounded &= (gain<1?k<.96f:k>1.04f) && k>=.75f && k<=1.25f &&
+                               std::abs(b.r-a.r*k)<.002f && std::abs(b.g-a.g*k)<.002f &&
+                               std::abs(b.b-a.b*k)<.002f;
+                if(x>81) largest=std::max(largest,std::abs(k-prior));
+                prior=k;
+            }
+        }
+        Check(retained,"wide: preserve alpha, flat light, invalid input and HDR emitters");
+        Check(bounded && largest<.015f,"wide: textured signed colours receive bounded gain %.2f, max step %.6f",
+              gain,largest);
+    }
+    Drop(s);
+
+    // Identical luminance ramp on either side of green=0. The previously
+    // signed side skipped the range fit and could jump by much of the gain.
+    Scene ramp=MakeSceneOf(kHalf,384,128,2,[](UINT x,UINT y){
+        float v=.016f*std::exp2(y/20.f);
+        float green=std::clamp((255.f-float(x))*.00025f,-.032f,.04f);
+        return Pixel{v,v*green,.08f*v,.5f};
+    });
+    u.matchRange=true;
+    const auto codes=DecodeAll(kHalf,EncodeAndReadProxy(ramp,u));
+    for(float gain:{.65f,1.32f})
+    {
+        const auto model=MakeModel(codes,[gain](ref::F3 c,size_t){
+            return ref::F3{c.r*gain,c.g*gain,c.b*gain};
+        });
+        const auto matched=DecodeAll(kHalf,RunComposite(ramp,u,Encode(model)));
+        float step=0, correction=0;
+        for(UINT y=8;y<120;++y){
+            auto ev=[&](UINT x){
+                const auto& dst=matched[(y+ramp.baseY)*ramp.textureWidth+x+ramp.baseX];
+                return std::log2(Luma(dst)/Luma(ramp.Frame(x,y)));
+            };
+            step=std::max(step,std::abs(ev(256)-ev(254)));
+            correction=std::max(correction,std::abs(ev(254)-std::log2(gain)));
+        }
+        Check(correction>.06f && step<.01f,
+              "wide: active range fit %.4f EV, largest step across green=0 %.6f EV",correction,step);
+    }
+    Drop(ramp);
+}
+
 // A 1-pixel pattern exists only in the model. Neighbouring samples are deliberately much brighter.
 // Compare against Pure NR itself, including all quantisation, then check a separate highlight ramp.
 void TestPurePlus(const Format& f)
@@ -5502,6 +5599,7 @@ int main(int argc, char** argv)
     TestListState();
     TestMarker();
     TestLens();
+    TestWideDisplay();
     D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
     g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof options);
     Say("shadertest: nr_cso %zu bytes, nr_stats_cso %zu bytes, nr_fit_cso %zu bytes, typed UAV loads of the "

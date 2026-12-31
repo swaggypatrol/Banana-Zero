@@ -62,8 +62,37 @@ void TestAdaptive()
     };
     Pixel neutral=run();
     Check(neutral.r==1&&neutral.g==1&&neutral.b==1,"adaptive: identity without guidance");
+    const auto htFlags=c.flags;
+    c.flags=(htFlags&~AD_TABLE)|AD_CC_TABLE;
+    const auto ccBlank=run();
+    Check(ccBlank.r==1 && ccBlank.g==1 && ccBlank.b==1,"FP8: absent guides leave the mask neutral");
     fill(0,{.5f});fill(1,{0,0});fill(5,{0,0,1,.85f});
     fill(7,{.35f,.30f,.21f});fill(8,{.035f,.035f,.035f});fill(3,{.35f,.30f,.21f});
+    auto compareCC=[&](bool textured, const char* tag){
+        c.flags&=~AD_CC_TABLE;
+        const auto before=run();
+        c.flags|=AD_CC_TABLE;
+        const auto after=run();
+        Check(before.r==after.r && before.g==after.g &&
+              (textured ? (after.b>1 && after.b<before.b) : after.b==before.b),
+              "FP8: %s, B %.4f -> %.4f, identical R/G",tag,before.b,after.b);
+    };
+    compareCC(false,"uniform matte");
+    for(int i:{3,7}) fill(i,{.04f,.05f,.08f},mid,{.6f,.8f,.9f});
+    compareCC(true,"supported texture");
+    skip(7);
+    compareCC(false,"missing diffuse");
+    fill(7,{.04f,.05f,.08f},mid,{.6f,.8f,.9f});
+    c.flags&=~AD_PACKED;
+    compareCC(false,"missing roughness");
+    c.flags|=AD_PACKED;
+    fill(5,{0,0,1,.03f});
+    compareCC(false,"gloss protection");
+    fill(0,{1});
+    compareCC(false,"sky controls");
+    c.flags=htFlags;
+    fill(0,{.5f});fill(5,{0,0,1,.85f});
+    fill(7,{.35f,.30f,.21f});fill(3,{.35f,.30f,.21f});
     auto matte=run();
     const auto keys=Read(k0,8,uav);
     for (unsigned direction : {AD_HALF_B,AD_DOUBLE_B})
