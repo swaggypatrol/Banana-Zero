@@ -84,7 +84,7 @@ uint2 DepthTexel(uint2 p, uint2 size)
 float Shown(float3 c, float white)
 {
     const float m = Max3(Clean(c)) / (white * g.peak);
-    return m > g.shoulder ? Shoulder(m, g.shoulder) / m : 1.0;
+    return m > InputShoulder() ? Shoulder(m, InputShoulder()) / m : 1.0;
 }
 
 // Shorten the colour vector towards grey until every channel fits. Clipping one channel instead would turn
@@ -168,7 +168,7 @@ float3 DirectOutput(float3 encoded, float3 proxy, float3 frame, float white, boo
 
     const float3 rgb = SrgbDecode(saturate(encoded));
     const float peak = Max3(rgb);
-    if (peak <= g.shoulder)
+    if (peak <= InputShoulder())
         return min(rgb * white, kMaxOutput);
 
     // 1 has no finite inverse. At the ceiling use the last distinguishable half-float below 1.
@@ -177,7 +177,7 @@ float3 DirectOutput(float3 encoded, float3 proxy, float3 frame, float white, boo
     const float last = SrgbDecode1(1.0 - 1.0 / 2048.0);
     const float inputPeak = Max3(max(frame, 0.0));
     const float outputPeak = Max3(saturate(encoded));
-    float expanded = white * ShoulderInverse(min(peak, last), g.shoulder);
+    float expanded = white * ShoulderInverse(min(peak, last), InputShoulder());
     if (outputPeak == Max3(proxy))
         expanded = inputPeak;
     else if (outputPeak == 1.0)
@@ -393,7 +393,15 @@ float3 ProtectOutput(float3 direct, float3 frame, float white, bool linearHdr, f
         return direct; // preserve even the SDR code values exactly
     if (sky > 0.0)
     {
-        skyLight = MatchRange(skyLight, source, white, linearHdr);
+        // SkyLighting already referenced the game sky. Running it through the
+        // surface histogram again made a lamp on the ground relight the clouds.
+        // Retain the emergency roll-off, independent of the surface fit.
+        if (g.reserved & NR_MATCH_RANGE)
+        {
+            const float peak = Max3(skyLight);
+            const float rolled = NrRangePeak(peak, Max3(source), linearHdr ? 1.50 * white : 0.80);
+            if (rolled < peak) skyLight *= rolled / peak;
+        }
         light = sky >= 1.0 ? skyLight : lerp(light, skyLight, sky);
     }
     return ManualColour(light, source, white, linearHdr);
@@ -471,7 +479,7 @@ void TakeCastOff(inout float3 chroma, float3 light)
     if (!(grey > 0.0) || !(luminance > kChromaFloor))
         return;
     const float prior = NR_GREY_PRIOR * g.statsScale * float(g.modelWidth) * float(g.modelHeight);
-    const float room = saturate((1.0 - Max3(light)) / (1.0 - g.shoulder));
+    const float room = saturate((1.0 - Max3(light)) / (1.0 - InputShoulder()));
     const float2 tint = g.castColour * room * CastTint(grey, prior);
     const float3 own = light / luminance;
     const float3 c = (own + chroma) * float3(exp2(-tint.x), 1.0, exp2(-tint.y));
@@ -488,7 +496,7 @@ void TakeCastOff(inout float3 chroma, float3 light)
 // the shoulder for linear HDR, the decoded value for a display-encoded frame.
 float3 ProxyLight(float3 frame, float white, bool linearHdr)
 {
-    return linearHdr ? min(EncodeLinear(frame, white, g.shoulder), 1.0) : SrgbDecode(saturate(Clean(frame)));
+    return linearHdr ? min(EncodeLinear(frame, white, InputShoulder()), 1.0) : SrgbDecode(saturate(Clean(frame)));
 }
 
 // The model's input at texel q: the mean of that light over the frame pixels the texel spans, each weighted by how
@@ -570,9 +578,9 @@ uint ZebraClass(float3 proxyEncoded, bool linearHdr)
     if (!linearHdr)
         return 0;
     const float m = Max3(SrgbDecode(saturate(proxyEncoded)));
-    if (m > g.shoulder + kHeavyU * (1.0 - g.shoulder))
+    if (m > InputShoulder() + kHeavyU * (1.0 - InputShoulder()))
         return 2u;
-    return m > g.shoulder ? 1u : 0u;
+    return m > InputShoulder() ? 1u : 0u;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -768,7 +776,9 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
             DumpStore(2, id.xy, DumpReadModel(id.xy));
             if (g.part == 0 && all(id.xy == 0))
             {
-                const float exposure = (g.flags & NR_FLAG_EXPOSURE) != 0 ? gExposure.Load(int3(0, 0, 0)).x : 0.0;
+                const float exposure = InputExposure();
+                if (g.flags & NR_FLAG_AUTO_INPUT)
+                    gDump.Store2(NR_D_INPUT_FIT * 4, asuint(float2(gExposure.Load(int3(2,0,0)).x, InputShoulder())));
                 gDump.Store3(NR_D_TAG * 4, uint3(g.frame, asuint(linearHdr ? WhitePoint() : 1.0), asuint(exposure)));
             }
             return;
@@ -850,7 +860,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         float3 back = gFrame.Load(int3(pos,0)).rgb;
         float4 mask = gModel.Load(int3(pos,0));
         float a = (g.flags & NR_FLAG_UI_RED) ? mask.r : mask.a;
-        float3 encoded = linearHdr ? SrgbEncode(min(EncodeLinear(LateDecode(back), WhitePoint(), g.shoulder), 1.0))
+        float3 encoded = linearHdr ? SrgbEncode(min(EncodeLinear(LateDecode(back), WhitePoint(), InputShoulder()), 1.0))
                                    : saturate(Clean(back));
         gTarget[pos] = float4(encoded, isfinite(a) && a >= 0.0 && a <= 1.0 ? a : 1.0);
         return;
@@ -863,7 +873,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         if (linearHdr)
         {
             const float white = WhitePoint();
-            proxy = SrgbEncode(min(EncodeLinear(LateDecode(frame.rgb), white, g.shoulder), 1.0));
+            proxy = SrgbEncode(min(EncodeLinear(LateDecode(frame.rgb), white, InputShoulder()), 1.0));
         }
         else
             proxy = saturate(Clean(frame.rgb)); // display-encoded already: the model gets it as it is

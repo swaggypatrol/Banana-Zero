@@ -6,7 +6,7 @@
 // and the second is DLSS alone. Each captured frame is written both ways, from one run.
 //
 //   build\Release\nrhost.exe --out <folder> [--snippets <folder holding nvngx_dlss.dll>] [--sdr]
-//                            [--exposure X] [--exposure-gap] [--pre-exposure X] [--fps F] [--cuts] [--gpu-time] [--frames N]
+//                            [--sky] [--exposure X] [--exposure-gap] [--pre-exposure X] [--fps F] [--cuts] [--gpu-time] [--frames N]
 //                            [--capture last|all|I,J,...] [--set Key=Value]... <picture.pfm>[*frames]...
 //
 // DLSS's own DLL is looked for in --snippets, else in the snippets folder beside the exe (tools/nrloop.py prepare
@@ -519,6 +519,7 @@ struct Options
     bool gpuTime = false;
     bool haveExposure = false;
     bool exposureGap = false;
+    bool sky = false;
     float exposure = 1.0f;
     bool havePreExposure = false;
     float preExposure = 1.0f;
@@ -544,6 +545,8 @@ bool ParseOptions(int argc, wchar_t** argv, Options* o)
             o->cuts = true;
         else if (arg == L"--gpu-time")
             o->gpuTime = true;
+        else if (arg == L"--sky")
+            o->sky = true;
         else if (arg == L"--exposure-gap")
             o->exposureGap = true;
         else if (arg == L"--exposure" && hasValue)
@@ -644,7 +647,7 @@ int wmain(int argc, wchar_t** argv)
 {
     Options o;
     if (!ParseOptions(argc, argv, &o))
-        return Fail("usage: nrhost --out <folder> [--snippets <folder>] [--sdr] [--exposure X] [--exposure-gap] [--pre-exposure X]\n"
+        return Fail("usage: nrhost --out <folder> [--snippets <folder>] [--sdr] [--sky] [--exposure X] [--exposure-gap] [--pre-exposure X]\n"
                     "              [--fps F] [--cuts] [--gpu-time] [--frames N] [--capture last|all|I,J,...] [--set Key=Value]...\n"
                     "              <picture.pfm>[*frames]...");
     g_sdr = o.sdr;
@@ -743,7 +746,7 @@ int wmain(int argc, wchar_t** argv)
         !MakeStaging(motion, D3D12_HEAP_TYPE_UPLOAD, &motionUpload) ||
         (exposure != nullptr && !MakeStaging(exposure, D3D12_HEAP_TYPE_UPLOAD, &exposureUpload)))
         return Fail("could not create the textures");
-    // Depth: a plane at 0.5 (not inverted); motion: none. The scene holds still; only its pictures change.
+    // Static plane and optional far-plane sky across the upper third. No motion.
     auto fill = [](const Staging& s, unsigned rows, unsigned rowBytes, auto value) {
         uint8_t* mapped = nullptr;
         s.buffer->Map(0, nullptr, reinterpret_cast<void**>(&mapped));
@@ -758,6 +761,7 @@ int wmain(int argc, wchar_t** argv)
     };
     if(!sdk.prepareHint(w,h))return Fail("SR hint setup");
     fill(depthUpload, h, w * 4, 0.5f);
+    if (o.sky) fill(depthUpload, h / 3, w * 4, 1.0f);
     fill(motionUpload, h, w * 4, uint32_t(0));
     CopyBetween(depth, depthUpload, true);
     CopyBetween(motion, motionUpload, true);

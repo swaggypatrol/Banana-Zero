@@ -553,7 +553,9 @@ InputMessage InputSummary(const MenuModel& m, const NrStatusState& st, bool have
                  i.range == NrRange::ExposureHint ? "HDR from exposure and format" :
                  i.renderScale ? "Motion scale in render pixels" :
                  "Size from texture bounds", MenuTone::Info };
-    const char* line = !st.linear ? "Display input. HDR controls off." :
+    const char* line = !st.linear ? "Display input. No HDR input fit." :
+                       m.draft.adaptive && m.draft.matchRange && !i.meterFailed && !i.lightingFailed ?
+                           "Linear HDR with automatic white and shoulder" :
                        st.white == WhiteSource::Manual ? "Linear HDR with manual white" :
                        st.white == WhiteSource::Scene ? "Linear HDR with scene metering" :
                        i.texture ? "Linear HDR with game exposure" : "Linear HDR with pre-exposure";
@@ -809,8 +811,9 @@ void PurePage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
     ImGui::EndDisabled();
     ImGui::BeginDisabled(!d.adaptive || st.inputs.lightingFailed || !have || st.Blocked());
     commit |= Bool("MatchRange", "Match game range", &d.matchRange, def.matchRange);
-    Explain("Match game shadows and highlights. Soften extreme new NR peaks.\n"
-            "Needs Adaptive. Keeps the original bright lights and NR midtone detail.");
+    Explain("Adaptive fits input white and shoulder on scene-linear HDR.\n"
+            "Match output shadows and highlights to the game and soften extreme NR peaks.\n"
+            "Depth-identified sky keeps its own lighting history.");
     ImGui::EndDisabled();
     ImGui::Separator();
     commit |= Bool("GradeEnabled", "Filters", &d.grade.enabled, def.grade.enabled);
@@ -845,65 +848,6 @@ void PurePage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
             ImGui::SetTooltip("Right restores muted colours, including foliage, fire, water and sky.\n"
                               "Left softens them. Whites stay neutral.");
     }
-    ImGui::EndDisabled();
-}
-
-void HdrInput(Settings& d, const NrStatusState& st, bool have, bool& commit)
-{
-    const bool mapped = have && !st.linear;
-    ImGui::BeginDisabled(mapped);
-    const bool expanded = ImGui::CollapsingHeader(mapped ? "HDR input  (display input)###HDR input" :
-                                                           "HDR input###HDR input");
-    Record("HdrInput");
-    Explain(mapped ? "This frame is treated as display-encoded. Input white point and shoulder are inactive." :
-                     "Change the linear HDR image sent to the model.");
-    if (!expanded || mapped)
-    {
-        ImGui::EndDisabled();
-        return;
-    }
-    const NrInputs& i = st.inputs;
-    if (st.lateStage)
-    {
-        ImGui::TextDisabled("Display HDR   Model reference white 203 nits");
-        commit |= Float("Shoulder", "Shoulder", &d.shoulder, 0.50f, 0.95f, 46, false, g_defaults.shoulder, "%.2f");
-        Explain("Controls the model input only. Game exposure and your original white settings are preserved.");
-        ImGui::EndDisabled();
-        return;
-    }
-    const bool game = have && i.GameWhite();
-    const char* const whites[] = { game ? "Game exposure" : "Game exposure (unavailable)", "Manual",
-                                   i.meterFailed ? "Scene meter (unavailable)" : "Scene meter", "Auto" };
-    const unsigned unavailable = (game ? 0u : 1u) | (i.meterFailed ? 4u : 0u);
-    commit |= Choice("WhiteSource", "White source", &d.whiteSource, g_defaults.whiteSource, whites, 4, unavailable);
-    const WhiteSource selected = i.White(d.whiteSource);
-    const bool fallback = d.whiteSource != WhiteSource::Auto && d.whiteSource != selected;
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextDisabled("%s%s", fallback ? "Fallback   " : "Using   ", NrWhiteName(i, selected));
-    Explain("Auto uses the game's exposure texture, then the scene meter. Your preference is retained.");
-    float suggested = 0.0f;
-    const bool canFit = have && !st.Blocked() && !st.pending && d.enabled && d.detailStrength > 0.0f &&
-                        !commit && NrInputEV(d.generation, &suggested);
-    char fit[48] = "Fit EV###FitEV";
-    if (canFit) snprintf(fit, sizeof fit, "Fit EV  %+.2f###FitEV", double(suggested));
-    const float fitWidth = 7.5f * ImGui::GetFontSize();
-    AlignRight(fitWidth);
-    ImGui::BeginDisabled(!canFit);
-    if (ImGui::Button(fit, ImVec2(fitWidth, 0)))
-    {
-        d.whiteEV = suggested;
-        commit = true;
-    }
-    Record("FitEV");
-    Explain("Use one recent frame to reserve model input headroom. Choose a representative view.\n"
-            "Saves a fixed White point. Match game range follows the current scene.");
-    ImGui::EndDisabled();
-    commit |= Float("WhiteEV", "White point", &d.whiteEV, -4, 4, 49, true, g_defaults.whiteEV, "%+.2f EV");
-    Explain("Higher values lower the light entering NR and leave more highlight headroom.\n"
-            "The inverse mapping restores the scale. This does not set display brightness.");
-    commit |= Float("Shoulder", "Shoulder", &d.shoulder, 0.50f, 0.95f, 46, false, g_defaults.shoulder, "%.2f");
-    Explain("Start compressing highlights at this fraction of input white.\n"
-            "Match game range on Pure NR+ limits extreme new highlights.");
     ImGui::EndDisabled();
 }
 
@@ -1036,7 +980,6 @@ bool ModelPage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
         Explain("Mark the depth mask with purple stripes while this section is open.");
         ImGui::EndDisabled();
     }
-    HdrInput(d, st, have, commit);
     if (ImGui::Button("Reset model"))
     {
         mm = {};
@@ -1055,7 +998,7 @@ bool ModelPage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
         commit = true;
     }
     Record("ModelDefaults");
-    Explain("Restore model weights, style, strengths, masks and motion. Keep HDR input and Pure NR+ settings.");
+    Explain("Restore model weights, style, strengths, masks and motion. Keep Pure NR+ settings.");
     return canShowSky;
 }
 

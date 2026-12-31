@@ -13,8 +13,8 @@ gets one more go at that same frame, at display resolution, and the result goes 
 This is a hobby project and it would love some company. See [Help wanted](#help-wanted).
 
 **Upgrading** · Close the game and replace both Banana-Zero DLLs together. Keep your own model
-and `dlssnr.ini`. **Pure NR+ → Match game range** now includes automatic protection for extreme NR peaks.
-The old highlight slider and separate calibration are retired.
+and `dlssnr.ini`. **Pure NR+ → Match game range** now fits scene-linear HDR input and protects
+extreme NR peaks. It replaces the HDR input panel and separate highlight calibration.
 See the [中文调整指南](docs/Manual-Colour-zh.md) or [adaptive mask guide](#adaptive-material-mask).
 
 ## What's in the box
@@ -133,7 +133,7 @@ Press **`End`**. The menu only opens while the game is actually running DLSS, so
 | Tab | Controls |
 |---|---|
 | **Pure NR+** | Adaptive lighting, sky, Match game range and the three filters |
-| **Model** | Weights, style, strength, local adjustments, masks and the model's HDR input |
+| **Model** | Weights, style, strength, local adjustments, masks and depth controls |
 | **Settings** | Shortcuts, interface, preview, diagnostics and full reset |
 
 **NR on**, **Freeze**, **Split** and **A/B original** stay under the tabs. Freeze reuses the captured frame
@@ -180,8 +180,15 @@ substantially. The game can still apply its own post-processing.
 
 #### Matching the game's lighting range (optional)
 
-- Under **Pure NR+**, **Match game range** is on with **Adaptive** by default. Each frame,
-  up to 10,368 scene samples compare the original input with NR before highlight protection and
+- Under **Pure NR+**, **Match game range** is on with **Adaptive** by default. Before NR,
+  the GPU samples 4,096 points of scene-linear HDR. Trimmed midtones, bright surfaces and the
+  upper tail set input white and shoulder. A valid game exposure anchors the meter. If it drops
+  out, the scene meter keeps the last known relationship to mid-grey until a cut. With no prior
+  game data the meter estimates white from the scene. The same curve is used for decoding.
+- A large NR excess in the previous frame's broad bright band can request up to 0.18 EV of extra
+  headroom. The request is bounded afresh each frame. Manual grading never feeds the meter. Cuts
+  restart adaptation. Late HDR10, scRGB and display-encoded SDR skip this input fit.
+- After NR, up to 10,368 scene samples compare the original input with NR before highlight protection and
   grading. The curve follows the shadow floor, bright shoulder and upper tail more closely than
   midtones. It scales linear RGB together, limits the change to 0.95 EV and smooths the corrections
   across compatible frames. Flat or invalid frames skip the fit. A single hot pixel cannot set white.
@@ -191,15 +198,16 @@ substantially. The game can still apply its own post-processing.
   has too few useful samples or too little contrast, the global fit is skipped and the local check
   uses 1.50 for HDR or 0.80 for SDR. Only excesses above this knee roll off. All channels scale
   together before manual grading. The check cannot recover detail already clipped in the model.
-- Set `MatchRange=0` to bypass the fit and peak guard together. No extra model pass is needed.
+- Set `MatchRange=0` to bypass input fitting, output matching and the peak guard together.
+  This preserves Adaptive's regional and sky stabilization. No extra model pass is needed.
   The reference is the game's scene
   at the NR stage. Display-encoded SDR is decoded to linear light for the comparison and encoded
   again for output. When a game presenting SDR supplies a linear HDR scene to DLSS before tone
   mapping, the fit uses that HDR scene.
   Later game tone mapping and display processing can still change apparent brightness.
-- **Model → HDR input → Fit EV** is a separate one-shot estimate of input headroom from a recent
-  linear HDR scene. Pick representative lighting. The button saves a fixed White point that can
-  still be edited. A higher value gives the model a dimmer input. It does not raise display exposure.
+- Legacy INI settings for white source, EV and shoulder remain available as a fallback
+  for scene-linear input with automatic fitting disabled. The statistics log reports the
+  active curve on lines marked `[auto HDR input]`.
 
 #### Adaptive lighting
 
@@ -217,7 +225,9 @@ a shaded area, and the sky. Disabling Adaptive also bypasses range matching and 
   brightness, contrast, colour and sample coverage. It discards stale history after cuts and gaps. The filter
   stores numbers only. Each output pixel uses this frame's texture and colour.
 - **Keep NR sky** is on by default. It tracks dim and bright sky separately and keeps the current NR cloud
-  detail. Saturated sunlight fades toward the source. Turn this off for the original sky. Without usable depth,
+  detail. Depth-identified sky skips the surface curve, so a foreground lamp cannot change cloud
+  brightness through that curve. The local peak check uses the fixed fallback threshold on the sky.
+  Saturated sunlight fades toward the source. Turn this off for the original sky. Without usable depth,
   sky pixels use the regional path. Check the mask in **Model → Depth and sky → Show sky mask**.
   Set **Sky tone** and **Sky structure** to 1.0 for the same model settings as the ground.
 
@@ -256,8 +266,7 @@ before and after NR provides no colour to recover. The settings stay fixed acros
 
 The model controls are undocumented. Their visual effects are estimates from testing. Changing Style,
 Local structure, Local tone, Auto mask or Skin structure can restart the model's history. Let the image
-settle after dragging. **Reset model** restores model settings, sky and motion while retaining HDR input
-and the Pure NR+ settings.
+settle after dragging. **Reset model** restores model settings, sky and motion while retaining Pure NR+ settings.
 
 | Control | Effect |
 |---|---|
@@ -320,17 +329,6 @@ structure value for reductions and the higher one for increases. Opposing adjust
 **Sky only** gives the sky mask priority. Sky tone remains independent. **Dilate motion** uses motion
 from the nearer surface at edges. Test this while panning past thin branches against the sky.
 
-#### HDR input
-
-This section is grey for display-encoded input. These settings control what the model sees.
-Use **Match game range** for extreme highlights added at the output.
-
-| Control | Effect |
-|---|---|
-| **White source** | Auto prefers the game's exposure texture, then the scene meter. Game exposure can also use a non-unit pre-exposure. With neither game data nor a meter, manual EV remains. The line below the selector shows the active source. |
-| **White point** | −4 to +4 EV. +1 hands the model a picture one stop darker. |
-| **Shoulder** | Starts compressing highlights at 0.50 to 0.95 of input white. Default 0.70. |
-
 ### Settings
 
 Click a shortcut and press a key to bind it. Esc cancels. **Default** restores End for the menu.
@@ -360,7 +358,7 @@ writes it for you; this is for people who like to open the back panel.
 | Key | Values | Default | In the menu |
 |---|---|---|---|
 | `Enabled` | 1 / 0 | 1 | NR on |
-| `MatchRange` | 1 / 0 | 1 | Match game range including extreme highlights. Requires Adaptive. |
+| `MatchRange` | 1 / 0 | 1 | Fit scene-linear HDR input, match the output and limit extreme highlights. Requires Adaptive. |
 | `ExposureStability` | `scene` or `off` | `scene` | Adaptive. Legacy enabled values including `game` and `nr` map to `scene`. |
 | `NRSky` | 0 / 1 | 1 | Keep NR sky. Requires Adaptive and sky depth. |
 | `DetailStrength` | 0 to 2 | 1 | Legacy zero bypasses the pass. Any positive setting uses full strength. |
@@ -386,9 +384,9 @@ writes it for you; this is for people who like to open the back panel.
 | `Preset` | 0 DLL default, 1 HT, 2 CC Small FP8 | not set (0) | Weights. 310.8 always selects HT. On 310.9.16.0, 0 and 2 share the same cached feature |
 | `MaskBlendMode` | `auto`, 0 to 3 | not set (Auto) | Mask blend. 0 sky only, 1 average, 2 keep the lower, 3 keep the higher. Requires model support. |
 | `InputType` | `auto` / `linear` / `tonemapped` | `auto` | File only. Auto uses the explicit DLSS HDR flag. If absent, linear HDR requires floating-point colour and exposure evidence. |
-| `WhiteSource` | `auto` / `exposure` / `scene` / `manual` | `auto` | White source |
-| `WhiteEV` | -4 to +4 | 0 | White point |
-| `Shoulder` | 0.5 to 0.95 | 0.70 | Shoulder |
+| `WhiteSource` | `auto` / `exposure` / `scene` / `manual` | `auto` | Legacy input fallback, file only |
+| `WhiteEV` | -4 to +4 | 0 | Legacy white point fallback, file only |
+| `Shoulder` | 0.5 to 0.95 | 0.70 | Legacy shoulder fallback, file only |
 | `Compare` | 1 / 0 | 0 | Split |
 | `CompareSplit` | 10 to 90 | 50 | DLSS share |
 | `Preview` | `off` / `input` / `output` | `off` | Preview |
@@ -597,8 +595,7 @@ Banana-Zero was built by one enthusiast and a lot of patience. Things we would l
 - **Vulkan support.** The obvious next step. The NGX calls look the same; the plumbing does not.
 - **Tuning.** Since v0.1.2 the model's knobs actually do something. What, exactly? Style, Local structure, Local tone
   and friends are undocumented, so screenshots with A/B pairs are gold.
-- **HDR know-how.** The white point and shoulder defaults come from two playtests in two games. `StatsLog` and
-  `DumpEvery` plus the two Python tools give you the numbers to argue with.
+- **HDR feedback.** Include the input format and the white point and shoulder reported by `StatsLog`.
 - **Frame time.** A proper measurement of this build, and ideas to make the non-model part cheaper without touching
   image quality.
 - **Gamepad users.** The menu does not block the gamepad yet.

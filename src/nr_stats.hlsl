@@ -3,9 +3,8 @@
 // group shared memory, merged into a small buffer (u1) that nr_dx12.cpp copies into a readback ring; the counts and
 // the layout are in nr_shared.h.
 //
-// Also the scene meter, which runs before the encode on the frames whose white point is the scene's: a histogram of
-// the frame's luminance into its own buffer (u1 then), and a one-group pass that works the scene white point out of
-// it into a 1x1 texture (u0) that the encode reads as its exposure texture. Nothing goes back to the CPU.
+// The legacy scene meter uses a histogram followed by a resolve. Automatic
+// fitting uses one group and the previous frame's output range summary.
 //
 // Each thread of the statistics looks at a 2x2 square of pixels, so a 16x16 group covers 32x32 and merges its
 // histogram once; each thread of the meter looks at one pixel of a NR_METER_STEP square (nr_shared.h).
@@ -848,9 +847,114 @@ void ResolveRange(uint gi)
     gStats.Store4(NR_RANGE_OFFSET, uint4(g.frame, g.flags, asuint(tail), 1u));
 }
 
+// One group, once before encode. Work in scene units so pre-exposure
+// changes rescale the curve exactly, without dragging history behind them.
+// Only the game's image is metered. Small emitters never set the peak.
+void FitInput(uint gi)
+{
+    for (uint i = gi; i < NR_METER_BINS; i += 256) sMeter[i] = 0;
+    if (gi == 0) sCount[0] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    uint valid = 0;
+    [loop] for (uint j = gi; j < NR_STABLE_SAMPLES; j += 256)
+    {
+        const uint2 cell = uint2(j & 63, j >> 6);
+        const uint2 q = (2 * MeterPixel(cell) + 1) * uint2(g.width, g.height) / (128 * NR_METER_STEP);
+        const float3 c = gFrame.Load(int3(q + uint2(g.baseX,g.baseY),0)).rgb;
+        const float peak = Max3(c);
+        if (peak > 0 && all(isfinite(c)))
+        {
+            const float ev = log2(peak / g.whiteScale);
+            const uint bin = uint(clamp(floor((ev - NR_METER_EV_MIN) * NR_METER_PER_EV), 0, NR_METER_BINS - 1));
+            InterlockedAdd(sMeter[bin], 1u);
+            ++valid;
+        }
+    }
+    InterlockedAdd(sCount[0], valid);
+    GroupMemoryBarrierWithGroupSync();
+    if (gi != 0) return;
+
+    // Trimmed bands keep a single histogram bin crossing a percentile
+    // from changing the full-screen curve abruptly.
+    const float n = max(1.0, float(sCount[0]));
+    const float3 lo = n * float3(0.40, 0.86, 0.965);
+    const float3 hi = n * float3(0.60, 0.94, 0.992);
+    float3 sum = 0;
+    float past = 0;
+    [loop] for (uint k = 0; k < NR_METER_BINS; ++k)
+    {
+        const float next = past + sMeter[k];
+        sum += max(0.0, min(hi, next) - max(lo, past)) * (NR_METER_EV_MIN + (k + 0.5) / NR_METER_PER_EV);
+        past = next;
+    }
+    const float3 levels = sum / (hi - lo);
+    const bool enough = sCount[0] >= NR_STABLE_SAMPLES / 8;
+    const float raw = (g.flags & NR_FLAG_EXPOSURE) ? gExposure.Load(int3(0,0,0)).x : 0;
+    const bool game = raw > 1e-8 && raw < 1e8;
+    const float old = gScene[uint2(4,0)];
+    const float knee = gScene[uint2(1,0)];
+    const float2 previous = float2(gScene[uint2(5,0)], gScene[uint2(6,0)]);
+    const bool history = !(g.flags & NR_FLAG_SCENE_RESET) && g.seconds > 0 && g.seconds <= 0.25 &&
+                         gScene[uint2(7,0)] == float((g.frame-1u) & 0xffffffu) &&
+                         abs(old) <= 24.0 && knee >= 0.5 && knee <= 0.95;
+    const float2 shift = levels.xy - previous;
+    const bool cut = enough && abs(shift.x) > 2.0 && abs(shift.y) > 1.5 && shift.x * shift.y > 0.0;
+    const bool follow = history && !cut;
+    // Calibrate the fallback's middle grey against the last valid game
+    // reference. Losing the texture alone must not move a static scene.
+    const float savedKey = gScene[uint2(8,0)];
+    float key = follow && abs(savedKey) <= 16.0 ? savedKey : -log2(kSceneKey);
+    const float base = game ? -log2(raw) : (enough ? levels.x + key : 0);
+    if (game && enough) key = clamp(base - levels.x, -16.0, 16.0);
+
+    // A sustained excess in the prior pre-grade NR bright band can only
+    // request a little extra headroom. No integration of output errors,
+    // no feedback from the player's grade, rare highlights or the HUD.
+    float reserve = 0;
+    if (follow && enough)
+    {
+        const uint4 stamp = gStats.Load4(NR_RANGE_OFFSET);
+        if (stamp.x == g.frame-1u && stamp.w == 1u && (stamp.y & NR_FLAG_AUTO_INPUT))
+        {
+            const float bias = asfloat(gStats.Load(NR_RANGE_OFFSET + 40));
+            if (abs(bias) <= 1.0)
+                reserve = 0.18 * smoothstep(0.12, 0.55, -bias) * smoothstep(-1.5, -0.2, levels.y - base);
+        }
+    }
+    const float request = max(levels.y + 0.93, min(levels.z, levels.y + 1.5)) + reserve;
+    const float room = enough ? clamp(min(request, levels.x + 5.25) - base, 0.0, 3.0) : 0;
+    float target = clamp(base + room, -24.0, 24.0);
+    float shoulder = enough ? lerp(0.72, 0.58, smoothstep(-0.7, 1.4, levels.z - target)) : 0.70;
+    if (follow)
+    {
+        // A swinging lamp (including a noisy game exposure texture) may
+        // change the goal, but cannot flash the next model input.
+        const float delta = target - old;
+        const float rate = delta > 0 ? 1.10 : 0.70;
+        const float dt = min(g.seconds, 0.05);
+        target = old + (enough && abs(delta) > 0.055 ?
+            clamp(delta * (1.0 - exp(-dt / 0.50)), -rate * dt, rate * dt) : 0);
+        shoulder = enough ? lerp(knee, shoulder, 1.0 - exp(-dt / 0.65)) : knee;
+    }
+    gScene[uint2(0,0)] = exp2(-target) / g.whiteScale;
+    gScene[uint2(1,0)] = shoulder;
+    gScene[uint2(2,0)] = target - base;
+    gScene[uint2(3,0)] = game ? raw : 0;
+    gScene[uint2(4,0)] = target;
+    gScene[uint2(5,0)] = !enough && history ? previous.x : levels.x;
+    gScene[uint2(6,0)] = !enough && history ? previous.y : levels.y;
+    gScene[uint2(7,0)] = enough || history ? float(g.frame & 0xffffffu) : -1.0;
+    gScene[uint2(8,0)] = key;
+}
+
 [numthreads(16, 16, 1)]
 void CSMain(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 {
+    if (g.mode == NR_STATS_INPUT_FIT)
+    {
+        FitInput(gi);
+        return;
+    }
     if (g.mode == NR_STATS_RANGE)
     {
         ResolveRange(gi);
@@ -970,7 +1074,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     if (g.mode == NR_STATS_INPUT)
     {
         const float white = linearHdr ? WhitePoint() : 1.0;
-        const float s = g.shoulder;
+        const float s = InputShoulder();
         const float heavyAt = s + kHeavyT * (1.0 - s);
         [unroll] for (uint n = 0; n < 4; ++n)
         {
@@ -1175,7 +1279,9 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     // The values the counts are relative to, once per dispatch.
     if (g.mode == NR_STATS_INPUT && all(id.xy == 0))
     {
-        const float exposure = (g.flags & NR_FLAG_EXPOSURE) != 0 ? gExposure.Load(int3(0, 0, 0)).x : 0.0;
+        const float exposure = InputExposure();
+        if (g.flags & NR_FLAG_AUTO_INPUT)
+            gStats.Store2(NR_S_INPUT_FIT * 4, asuint(float2(gExposure.Load(int3(2,0,0)).x, InputShoulder())));
         gStats.Store((NR_S_COUNTS + NR_C_EXPOSURE) * 4, asuint(exposure));
         gStats.Store((NR_S_COUNTS + NR_C_WHITE) * 4, asuint(linearHdr ? WhitePoint() : 1.0));
     }

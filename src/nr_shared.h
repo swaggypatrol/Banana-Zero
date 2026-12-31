@@ -9,19 +9,20 @@
 //
 //   pass              t0 frame   t1 model out  t2 proxy   t3 exposure   t4-t6 fit   u0             u1 buffer   u2
 //   meter             read       -             -          -             -           -              meter       -
+//   input fit         read       -             -          (game)        -           curve          lighting    -
 //   meter resolve     -          -             -          -             -           scene exposure meter       -
 //   encode            read       -             -          read          -           proxy          -           -
 //   fit               -          read          read       -             -           slope          value       raw
 //   lighting field    (depth)    read          read       -             -           -              cast        -
 //   composite         (depth)    read          read       read          (read)      game Output    (cast)      -
-//   preview           -          read          read       -             -           preview        -           -
+//   preview           -          read          read       read             -           preview        -           -
 //   dump (before)     read       read          read       read          -           -              dump        -
 //   dump (after)      read       -             -          -             -           -              dump        -
 //   stats clear       -          -             -          -             -           -              stats       -
 //   stats input       read       -             -          read          -           -              stats       -
-//   stats gain        -          read          read       -             -           -              stats       -
+//   stats gain        -          read          read       read             -           -              stats       -
 //   cast              -          read          read       -             -           -              cast        -
-//   spread            -          read          read       -             -           -              stats/cast  -
+//   spread            -          read          read       read             -           -              stats/cast  -
 //   dilate            depth      motion        -          -             -           dilated motion -           -
 //   sky               depth      -             -          -             -           control mask   -           -
 //
@@ -58,6 +59,8 @@
 #define NR_MODE_DUMP_AFTER 4  // frame dump, after the composite: the result
 #define NR_MODE_DILATE 5      // the game's motion vectors -> the same, dilated by depth (DilateMotion)
 #define NR_MODE_RANGE_SAMPLE 15 // sparse original and pre-guard NR luminance pairs
+#define NR_STATS_INPUT_FIT 12   // one group fits linear input before NR, sharing the prior range history
+#define NR_INPUT_TEXELS 9       // 1/W, shoulder, EV, game exposure, scene white EV, mid, bright, frame, key
 #define NR_STATS_RANGE 11       // match game shadows, shoulder and bright tail
 #define NR_MATCH_RANGE 4u       // composite-only bit in reserved
 #define NR_MODE_SKY 6         // the game's depth -> the control mask: the sky sliders on the sky, 1 elsewhere
@@ -98,6 +101,7 @@
                                     // already and the encode is a copy.
 #define NR_FLAG_EXPOSURE 0x02       // the white point is divided by the exposure texture's value (t3): the game's,
                                     // or ours from the scene meter
+#define NR_FLAG_AUTO_INPUT 0x04     // t3 contains the automatic input curve for this frame
 #define NR_FLAG_ZEBRA 0x10          // the preview marks the shoulder and heavy compression
 #define NR_FLAG_PREVIEW_OUTPUT 0x20 // the preview shows the model's output instead of its input
 #define NR_FLAG_SCENE_RESET 0x40    // the scene white point jumps to this frame's instead of easing towards it
@@ -356,7 +360,8 @@ inline float NrStatsScale(uint32_t width, uint32_t height)
 // squared, in units of their spread (d^2), at which the fit's slope counts half towards the white balance. Quake II RTX
 // frames lie at 2 to 20; a frame of one saturated colour at about 1700.
 #define NR_GREY_REACH 128.0
-#define NR_S_TAG_LAST (NR_S_GLOBAL + NR_GLOBALS)       // frame + 1 again
+#define NR_S_INPUT_FIT (NR_S_GLOBAL + NR_GLOBALS) // actual EV and shoulder
+#define NR_S_TAG_LAST (NR_S_INPUT_FIT + 2)       // frame + 1 again
 #define NR_S_WORDS (NR_S_TAG_LAST + 1)
 #ifdef __cplusplus
 static_assert(NR_STABILITY_BYTES >= NR_S_WORDS * 4);
@@ -374,6 +379,7 @@ static_assert(NR_STABILITY_BYTES >= NR_S_WORDS * 4);
 #define NR_DUMP_HEADER_BYTES 64
 #define NR_D_TAG 0      // frame + 1, written by the pass before the composite; the closing word is frame + 1 again,
                         // written by the pass after it, so both ends match only once the whole copy has landed
+#define NR_D_INPUT_FIT 3 // actual EV and shoulder when NR_FLAG_AUTO_INPUT is set
 #define NR_D_WHITE 1    // the white point used, as float bits
 #define NR_D_EXPOSURE 2 // the exposure texture's value, as float bits (0 when none)
 

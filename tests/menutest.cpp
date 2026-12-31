@@ -108,11 +108,6 @@ bool NrStatus(NrStatusState* out)
     *out = g_fakeStatus;
     return g_fakeStatus.observed;
 }
-bool NrInputEV(unsigned, float* ev)
-{
-    *ev = 1.5f;
-    return true;
-}
 bool NrPreview(NrPreviewState* out)
 {
     *out = g_fakePreview;
@@ -1291,13 +1286,9 @@ void TestPanel()
           "panel: resetting the Menu shortcut always leaves a way to reopen it");
     Check(Click("FreezeKey") && MenuPanelListening() && Click("TabModel") && !MenuPanelListening(),
           "panel: leaving Settings releases key capture");
-    Check(!Centre("WhiteEV", &x, &y) && Click("HdrInput") && Centre("WhiteSource", &x, &y) &&
-              Centre("WhiteEV", &x, &y) && Centre("Shoulder", &x, &y), "panel: HDR input is on the Model page");
-    g_fakeStatus.linear = false;
-    Check(Centre("HdrInput", &x, &y) && MenuItemDisabled("HdrInput") && !Centre("WhiteEV", &x, &y),
-          "panel: grey HDR input on a tone-mapped source");
-    g_fakeStatus.linear = true;
-    Check(Click("HdrInput") && !Centre("WhiteEV", &x, &y), "panel: close HDR input");
+    Check(!Centre("HdrInput", &x, &y) && !Centre("WhiteSource", &x, &y) &&
+          !Centre("WhiteEV", &x, &y) && !Centre("Shoulder", &x, &y) && !Centre("FitEV", &x, &y),
+          "panel: no separate HDR input section or one-shot fit");
 
     // New model controls: weights on the Model page; the sky + auto mask combination in its depth and sky part under
     // the sky sliders. Auto (the default) and modes 1..3 permit the automatic mask with sky; mode 0 by hand keeps the
@@ -1432,9 +1423,8 @@ void TestRangePanel()
           "panel: bypass range and peak limit together, leaving EV and Adaptive untouched");
     Check(Click("MatchRange", 0.5f, 1) && SettingsCurrent().matchRange && clean(),
           "panel: restore range and peak guard together");
-    Check(Click("TabModel") && Click("HdrInput") && Click("FitEV") &&
-          SettingsCurrent().whiteEV == 1.5f && SettingsCurrent().matchRange,
-          "panel: one-shot input fit remains independent of range matching");
+    Check(Click("TabModel") && !Centre("FitEV", &x, &y) && clean() && SettingsCurrent().matchRange,
+          "panel: automatic input fitting requires no edits on the Model page");
     MenuSetOpen(false);
     ImGui::DestroyContext();
 }
@@ -2270,17 +2260,9 @@ void TestAvailability()
     FullInputs();
     i.texture = false;
     st.white = WhiteSource::Scene;
-    Check(Click("HdrInput") && visible("Reduced") && Click("WhiteSource") &&
-          locked("WhiteSource/option/0") && usable("WhiteSource/option/2") &&
-          Click("WhiteSource/option/0"), "status: missing exposure greys just the game option");
-    ImGuiIO& io = ImGui::GetIO();
-    io.AddKeyEvent(ImGuiKey_Escape, true);
-    Frame();
-    io.AddKeyEvent(ImGuiKey_Escape, false);
-    Frame();
-    Frame();
+    Check(visible("Reduced") && !visible("WhiteSource"), "status: missing exposure uses scene metering");
     st.linear = false;
-    Check(locked("HdrInput") && !visible("WhiteEV") && Click("TabSettings") && Click("Diagnostics") &&
+    Check(!visible("HdrInput") && !visible("WhiteEV") && Click("TabSettings") && Click("Diagnostics") &&
           locked("Zebra") && usable("Preview"), "status: mapped input disables HDR-only controls");
     FullInputs();
     Check(usable("Zebra") && visible("Full"), "status: HDR controls recover without reopening");
@@ -2367,9 +2349,8 @@ void TestPanelScales()
                   "layout: %s %dp, preview and histogram fit beside the menu",
                   theme == MenuTheme::Paper ? "paper" : "dark", height);
             fits &= layout("pure", {"MatchRange", "Hue", "Warmth", "Colour", "Colour/value", "Close"});
-            fits &= Click("TabModel") && Click("DepthSky") && Click("HdrInput");
-            fits &= layout("model", {"Preset", "Style", "SkinStructure", "MaskBlendMode", "FitEV", "WhiteEV", "Shoulder",
-                                     "ModelDefaults", "Close"});
+            fits &= Click("TabModel") && Click("DepthSky");
+            fits &= layout("model", {"Preset", "Style", "SkinStructure", "MaskBlendMode", "ModelDefaults", "Close"});
             fits &= Click("TabSettings") && Click("Diagnostics");
             fits &= layout("settings", {"MenuKey", "MenuTheme", "Preview", "Defaults", "Close"});
             fits &= Click("TabPure") && layout("return", {"Colour", "Close"});
@@ -2427,7 +2408,7 @@ int Shots(const wchar_t* folder, MenuTheme theme)
     };
     // The pages, and each folded part of them unfolded.
     const char* const pages[] = { "TabPure", "TabModel", "TabSettings" };
-    const char* const folds[] = { "DepthSky", "HdrInput", "Diagnostics" };
+    const char* const folds[] = { "DepthSky", "Diagnostics" };
     for (const char* page : pages)
     {
         if (!Click(page))
@@ -2458,8 +2439,8 @@ int Shots(const wchar_t* folder, MenuTheme theme)
     g_fakeStatus.adaptive = false;
     shot("Missing");
     FullInputs();
-    // Tallest layout with both sections, split screen, auto mask and a sky override.
-    if (Click("Compare") && Click("TabModel") && Choose("AutoMask", 1) && Click("HdrInput"))
+    // Tallest layout with depth controls, split screen, auto mask and a sky override.
+    if (Click("Compare") && Click("TabModel") && Choose("AutoMask", 1))
     {
         float x, y;
         if (!Centre("SkyTone", &x, &y))

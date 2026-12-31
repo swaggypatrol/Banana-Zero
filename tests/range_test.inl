@@ -1,21 +1,94 @@
-// Unit tests for the fixed input suggestion and the independent output fit.
+// Exercise the actual single-group meter, including the game texture fallback,
+// stability across frames, and the encoder that consumes both fitted values.
 void TestInputFit()
 {
-    uint32_t hist[NR_HIST_BINS]{}, counts[NR_COUNTS]{};
-    float ev = 0;
-    Check(!NrWhite::FitInput(hist, counts, 0, .70f, ev), "Fit EV: empty input ignored");
-    const auto fit = [&](int current) {
-        std::fill_n(hist, NR_HIST_BINS, 0u);
-        counts[NR_C_PIXELS] = 10000;
-        hist[(0-current-NR_HIST_EV_MIN)*NR_HIST_PER_EV] = 8000;
-        hist[(1-current-NR_HIST_EV_MIN)*NR_HIST_PER_EV] = 1990;
-        hist[(6-current-NR_HIST_EV_MIN)*NR_HIST_PER_EV] = 10;
-        return NrWhite::FitInput(hist, counts, float(current), .70f, ev);
+    constexpr UINT w = 256, h = 128;
+    constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr UINT64 bytes = NR_STABILITY_BYTES + NR_RANGE_BYTES;
+    Scene s = MakeSceneOf(kHalf, w, h, 4, [](UINT, UINT) { return Pixel{}; });
+    auto* meter = MakeTexture(DXGI_FORMAT_R32_FLOAT, NR_INPUT_TEXELS, 1, uav);
+    auto* history = MakeBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT);
+    Barrier(history, D3D12_RESOURCE_STATE_COMMON, uav);
+    const View curve{meter, DXGI_FORMAT_R32_FLOAT};
+    Setup u;
+    u.linear = u.useExposure = true;
+    u.exposure = u.whiteScale = 1;
+    u.frame = 1;
+    const auto draw = [&](float level, UINT lamps, bool cut) {
+        ++u.frame;
+        for (UINT y = 0; y < h; ++y)
+            for (UINT x = 0; x < w; ++x)
+            {
+                const float v = level * u.whiteScale * (x >= w - lamps ? 32.f : x < 205 ? 1.f : 2.f);
+                Encode(kHalf, Pixel{v,v,v,1}, s.bytes.data() + 8 * ((s.baseY+y) * s.textureWidth+s.baseX+x));
+            }
+        Reset(s, u);
+        Barrier(s.output, uav, srv);
+        const auto table = Table(OutputView(s), {}, {}, ExposureView(s,u), curve, history, bytes);
+        auto c = Constants(s, u, NR_STATS_INPUT_FIT);
+        c.flags |= NR_FLAG_AUTO_INPUT;
+        if (cut) c.flags |= NR_FLAG_SCENE_RESET;
+        c.seconds = 1.f/60;
+        Dispatch(g.stats, table, c, 1, 1);
+        Barrier(meter, uav, srv);
+        c.mode = NR_MODE_ENCODE;
+        c.flags |= NR_FLAG_EXPOSURE;
+        c.whiteScale = 1;
+        c.shoulder = .95f; // stale INI value must be ignored
+        Dispatch(g.nr, Table(OutputView(s), {}, {}, curve, {s.proxy,kHalf.dxgi}), c, Groups(w,8), Groups(h,8));
+        Barrier(s.output, srv, uav);
+        Barrier(meter, srv, uav);
+        UavBarrier(s.proxy);
+        const auto raw = Read(meter, 4, uav);
+        std::array<float, NR_INPUT_TEXELS> a{};
+        std::memcpy(a.data(), raw.data(), sizeof(a));
+        return a;
     };
-    Check(fit(0) && ev == 2.0f && fit(2) && ev == 2.0f,
-          "Fit EV: broad bright scene -> +2 fixed, independent of starting EV or a small sun");
-    counts[NR_C_BLACK] = 9000;
-    Check(!NrWhite::FitInput(hist, counts, 0, .7f, ev), "Fit EV: dark transition rejected");
+    const auto high = draw(1, 0, true);
+    const auto stripe = draw(1, 1, false);
+    Check(high[2] > 1.85f && high[2] < 2.15f && high[0] == stripe[0] && high[1] == stripe[1],
+          "auto HDR: broad highlights %+.3f EV, single hot stripe ignored", high[2]);
+    std::vector<uint32_t> prior(bytes / 4);
+    constexpr unsigned at = NR_RANGE_OFFSET / 4;
+    prior[at] = u.frame;
+    prior[at+1] = NR_FLAG_AUTO_INPUT;
+    prior[at+3] = 1;
+    float excess = -.6f;
+    std::memcpy(&prior[at+10], &excess, 4);
+    UploadBuffer(history, prior, uav);
+    const auto feedback = draw(1, 0, false);
+    const auto stale = draw(1, 0, false);
+    Check(feedback[2] > high[2] && feedback[2] - high[2] < .01f && stale[2] == feedback[2],
+          "auto HDR: prior NR excess adds %.5f EV, stale feedback ignored", feedback[2]-high[2]);
+    const auto headroom = draw(1, 10, true);
+    const auto proxy = Read(s.proxy, 8, uav);
+    const float code = Decode(kHalf, proxy.data()+8*(w-1)).r;
+    const float expected = ref::SrgbEncode1(ref::Shoulder(32.f * headroom[0], headroom[1]));
+    Check(headroom[1] < high[1] - .08f && std::fabs(code-expected) < .001f,
+          "auto HDR: shoulder %.3f -> %.3f, encoded %.5f vs %.5f", high[1], headroom[1], code, expected);
+    const auto night = draw(.015625f, 0, true);
+    u.useExposure = false;
+    const auto gap = draw(.015625f, 0, false);
+    u.useExposure = true;
+    const auto resumed = draw(.015625f, 0, false);
+    Check(night[0] == gap[0] && resumed[0] == night[0] && gap[3] == 0,
+          "auto HDR: loss and recovery of game exposure do not move stationary white");
+    u.exposure = .125f;
+    const auto pulse = draw(.015625f, 1, false);
+    Check(night[2] == 0 && std::fabs(std::log2(pulse[0]/night[0])) <= .019f,
+          "auto HDR: dark cut, three-stop exposure pulse limited to %.4f EV", std::log2(pulse[0]/night[0]));
+    const auto blank = draw(0, 0, false);
+    Check(blank[0] == pulse[0] && blank[1] == pulse[1], "auto HDR: black transition holds curve");
+    u.exposure = 0;
+    const auto invalid = draw(.125f, 0, true);
+    u.useExposure = false;
+    u.whiteScale = 4;
+    const auto missing = draw(.125f, 0, false);
+    Check(invalid[0] > 0 && invalid[3] == 0 && invalid[0] == 4 * missing[0] && missing[1] == invalid[1],
+          "auto HDR: invalid and missing exposure fall back, pre-exposure follows exactly");
+    history->Release();
+    meter->Release();
+    Drop(s);
 }
 
 void TestMatchRange(const Format& format, bool linear)

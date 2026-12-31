@@ -160,6 +160,3 @@ struct NrPreviewState
 // command lists still in flight; the one exception is the game shutting NGX down, which frees it at once, so never
 // draw a picture the latest call did not return. Waits at most for the render thread to copy the state in; any thread.
 bool NrPreview(NrPreviewState* out);
-
-// Refresh only the input histogram while HDR input is open. No preview texture required.
-bool NrInputEV(unsigned generation, float* ev);

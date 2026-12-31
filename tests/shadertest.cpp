@@ -3085,6 +3085,16 @@ void DispatchLighting(const Scene& s, ID3D12Resource* history, unsigned table, N
         Dispatch(g.stats, table, c, c.lightCols, c.lightRows);
     }
     UavBarrier(history);
+    if (c.reserved & NR_MATCH_RANGE)
+    {
+        auto r = NrWhite::RangeProbe(c);
+        Dispatch(g.nr, table, r, Groups(2 * NrRangeCols(s.width), 8), Groups(NrRangeRows(s.height), 8));
+        UavBarrier(s.output);
+        UavBarrier(history);
+        r.mode = NR_STATS_RANGE;
+        Dispatch(g.stats, table, r, 1, 1);
+        UavBarrier(history);
+    }
     c.mode = NR_MODE_COMPOSITE;
     Dispatch(g.nr, table, c, Groups(s.width, 8), Groups(s.height, 8));
 }
@@ -3104,7 +3114,7 @@ void TestExposureStability(const Format& f)
     u.exposure = 16.0f;
     u.frame = 1;
     const float base = f.linear ? 0.016f : 0.085f;
-    const UINT64 size = NR_STABILITY_BYTES;
+    constexpr UINT64 size = NR_STABILITY_BYTES + NR_RANGE_BYTES;
     ID3D12Resource* history = MakeBuffer(size, D3D12_HEAP_TYPE_DEFAULT);
     const auto at = [&](UINT x, UINT y) { return (size_t(s.baseY + y) * s.textureWidth + s.baseX + x) * f.bytes; };
     auto value = [&](const std::vector<uint8_t>& bytes, UINT x) {
@@ -3115,6 +3125,7 @@ void TestExposureStability(const Format& f)
     bool block = false;
     bool skyPulse = false, inverted = true, fineDetail = false;
     float skyLevel = 0.0f;
+    bool rangeLamp = false;
     bool bands = false;
     bool rockBands = false;
     float rockEV = 0.0f;
@@ -3132,7 +3143,7 @@ void TestExposureStability(const Format& f)
                 const float cloud = bands && x < 92 ? 0.125f : 1.0f;
                 const float v = skyPulse && x >= 72 && x < 112 ? skyLevel * cloud :
                                 x < 112 ? base * input * region * ((x & 1) ? 1.25f : 1.0f)
-                                        : (bright ? (f.linear ? 4.0f : 1.0f) : 0.75f);
+                                        : (bright ? (f.linear ? 4.0f : 1.0f) : rangeLamp ? 0.075f : 0.75f);
                 const F3 c = skyPulse && x >= 72 && x < 112 ? F3 { 0.4f * v, 0.76f * v, v } :
                                                             F3 { v, 0.8f * v, 0.5f * v };
                 Encode(f, WithAlpha(f.linear ? c * WhiteOf(u) : ref::SrgbEncode(c), 0.75f), s.bytes.data() + at(x, y));
@@ -3189,6 +3200,7 @@ void TestExposureStability(const Format& f)
             c.stepY = -1;
         }
         c.seconds = restart ? 0.0f : frameTime;
+        if (rangeLamp) c.reserved |= NR_MATCH_RANGE;
         DispatchLighting(s, history, table, c);
         Barrier(history, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         Barrier(s.proxy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -3372,6 +3384,19 @@ void TestExposureStability(const Format& f)
     Check(skySwing(Mode::Scene) == 0.0f && skySwing(Mode::Game) == 0.0f,
           "sky: %s both paths handle standard depth and nonzero subrect", f.name);
     u.nrSky = true;
+    rangeLamp = true;
+    const float cloud = value(draw(Mode::Scene, 1.0f, 1.32f, false, true), 90);
+    const float keptCloud = cloud / value(s.bytes, 90);
+    float flicker = 0;
+    for (int i = 0; i < 12; ++i)
+    {
+        auto frame = draw(Mode::Scene, 1.0f, 1.32f, !(i & 1), false);
+        flicker = std::max(flicker, std::fabs(std::log2(value(frame, 90) / cloud)));
+    }
+    const auto matched = ReadBuffer(history, size, D3D12_RESOURCE_STATE_COMMON);
+    Check(matched[NR_RANGE_OFFSET/4] == u.frame && flicker < 0.012f && std::fabs(keptCloud - 1.32f) < .055f,
+          "sky range: %s swinging foreground lamp, cloud step %.4f EV, natural NR light %.3fx", f.name, flicker, keptCloud);
+    rangeLamp = false;
     for (const auto mode : { Mode::Game, Mode::Scene })
     {
         const char* label = mode == Mode::Game ? "game" : "adaptive";

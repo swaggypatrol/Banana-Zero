@@ -8,7 +8,7 @@ ConstantBuffer<NrConstants> g : register(b0);
 Texture2D<float4> gFrame : register(t0);    // the game's Output (see nr_shared.h)
 Texture2D<float4> gModel : register(t1);    // the model's output
 Texture2D<float4> gProxy : register(t2);    // the model's input
-Texture2D<float4> gExposure : register(t3); // the game's exposure texture, 1x1
+Texture2D<float4> gExposure : register(t3); // game exposure or the GPU input curve
 
 static const float3 kLuma = float3(0.2126, 0.7152, 0.0722); // luminance of linear Rec. 709 RGB
 
@@ -111,9 +111,20 @@ float3 SrgbEncode(float3 v) { return float3(SrgbEncode1(v.r), SrgbEncode1(v.g), 
 float SrgbDecode1(float e) { return e <= 0.04045 ? e / 12.92 : pow((e + 0.055) / 1.055, 2.4); }
 float3 SrgbDecode(float3 e) { return float3(SrgbDecode1(e.r), SrgbDecode1(e.g), SrgbDecode1(e.b)); }
 
-// The white point in the frame's own units: what the encode maps to 1 before the shoulder. g.whiteScale carries the
-// pre-exposure (when the white point comes from the game) and 2^WhiteEV; the exposure texture, when the game gives
-// one, divides it here on the GPU, so its value never has to come back to the CPU.
+// The fitted curve lives beside 1/W so every pass sees the same values.
+float InputShoulder()
+{
+    return (g.flags & NR_FLAG_AUTO_INPUT) ? gExposure.Load(int3(1,0,0)).x : g.shoulder;
+}
+
+float InputExposure()
+{
+    if (!(g.flags & NR_FLAG_EXPOSURE)) return 0.0;
+    return gExposure.Load(int3((g.flags & NR_FLAG_AUTO_INPUT) ? 3 : 0,0,0)).x;
+}
+
+// Legacy settings supply pre-exposure times 2^EV. Automatic fitting
+// supplies 1 and folds the entire scale into the first exposure texel.
 float WhitePoint()
 {
     float white = g.whiteScale;
@@ -163,7 +174,7 @@ float SkyDeltaEV(float3 p, float3 o, float yp, float yo)
     float delta = log2(max(yo, 1.0e-6)) - log2(max(yp, 1.0e-6));
     if (g.flags & NR_FLAG_LINEAR_HDR)
     {
-        const float extra = log2(InverseScale(Max3(o), g.shoulder) / InverseScale(Max3(p), g.shoulder));
+        const float extra = log2(InverseScale(Max3(o), InputShoulder()) / InverseScale(Max3(p), InputShoulder()));
         delta += (1.0 - smoothstep(0.90, 1.0, Max3(p))) * extra / (1.0 + abs(extra));
     }
     return clamp(delta, -3.0, 3.0);
@@ -218,7 +229,7 @@ float Greyness(float3 p, float3 o)
 {
     const float lo = min(p.r, min(p.g, p.b));
     const float hi = Max3(p);
-    if (!(lo > kTintFloor) || !(min(o.r, min(o.g, o.b)) > kTintFloor) || hi >= g.shoulder)
+    if (!(lo > kTintFloor) || !(min(o.r, min(o.g, o.b)) > kTintFloor) || hi >= InputShoulder())
         return 0.0;
     const float share = lo / hi;
     return share * share;

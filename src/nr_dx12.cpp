@@ -419,7 +419,6 @@ struct Nr
 
     // Set by the menu (NrPreview): LogClock() of its last call.
     std::atomic<double> previewAskedAt { -1.0e9 };
-    std::atomic<double> evAskedAt { -1.0e9 };
     // The rest is under g_lock.
     bool settingsLoaded = false;
     bool wasDisabled = false; // skipping the pass left the model's history stale: reset when NR is back
@@ -550,7 +549,6 @@ struct Nr
     NrSchedule previewSchedule;
     unsigned previewKind = 0; // requested content; a change restarts both schedules
     bool statsForLog = false; // the copy in flight was asked for by the log; else by the preview alone
-    double statsAt = -1.0e9;
     FrameInfo statsInfo;
 
     // The preview picture: made the first frame the menu asks for it, dropped when it stops asking.
@@ -560,7 +558,7 @@ struct Nr
     bool previewFailed = false;
 
     // The scene meter: made the first frame whose white point is the scene's, kept for the rest of the process.
-    Texture scene;           // 1x1 R32_FLOAT: the scene white point as an exposure (1 / W); rests in UAV
+    Texture scene;           // R32_FLOAT curve and history. First texel always holds 1/W. Rests in UAV.
     Buffer meter;            // its histogram (nr_shared.h); rests in COMMON
     bool meterFailed = false;
     bool meterFresh = true;  // the next resolve starts afresh rather than easing from the last value: the first,
@@ -590,13 +588,6 @@ NrObserverGate observers;
 // round); the menu holds the lock only to copy it out, so the render thread never waits longer than that copy.
 SRWLOCK g_previewLock = SRWLOCK_INIT;
 NrPreviewState g_preview = {};
-struct InputSuggestion
-{
-    unsigned generation{};
-    double captured = -1.0e9;
-    float value{};
-};
-InputSuggestion g_inputSuggestion; // guarded by g_previewLock
 
 void Off(const char* reason)
 {
@@ -1614,7 +1605,7 @@ bool EnsureMeter()
         return true;
     if (g_nr.meterFailed)
         return false;
-    if (MakeTexture(&g_nr.scene, DXGI_FORMAT_R32_FLOAT, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    if (MakeTexture(&g_nr.scene, DXGI_FORMAT_R32_FLOAT, NR_INPUT_TEXELS, 1, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "scene white point") &&
         MakeBuffer(&g_nr.meter, D3D12_HEAP_TYPE_DEFAULT, NR_METER_WORDS * 4, "scene meter"))
     {
@@ -1703,23 +1694,17 @@ void CollectStats(bool previewing)
         return;
     }
     g_nr.statsPending = false;
+    if (g_nr.statsInfo.flags & NR_FLAG_AUTO_INPUT)
+    {
+        auto& info = g_nr.statsInfo;
+        memcpy(&info.whiteEV, slot + NR_S_INPUT_FIT * 4, 4);
+        memcpy(&info.shoulder, slot + (NR_S_INPUT_FIT + 1) * 4, 4);
+        float game;
+        memcpy(&game, slot + (NR_S_COUNTS + NR_C_EXPOSURE) * 4, 4);
+        if (!(game > 0)) info.whiteSource = WhiteSource::Scene;
+    }
     if (previewing)
         PublishStats(g_nr.statsInfo, slot);
-    if (LogClock() - g_nr.evAskedAt.load(std::memory_order_relaxed) < 0.3)
-    {
-        const auto& f = g_nr.statsInfo;
-        InputSuggestion next;
-        const auto* words = reinterpret_cast<const uint32_t*>(slot);
-        if (f.modelRan && (f.flags & NR_FLAG_LINEAR_HDR) && !(f.flags & NR_FLAG_LATE_HDR) &&
-            NrWhite::FitInput(words + NR_S_MAX_HIST, words + NR_S_COUNTS, f.whiteEV, f.shoulder, next.value))
-        {
-            next.generation = f.generation;
-            next.captured = g_nr.statsAt;
-        }
-        AcquireSRWLockExclusive(&g_previewLock);
-        g_inputSuggestion = next;
-        ReleaseSRWLockExclusive(&g_previewLock);
-    }
     if (g_nr.statsForLog)
     {
         memcpy(g_sample.words, slot, sizeof g_sample.words);
@@ -2378,17 +2363,27 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     }
     NoteModelSize(f, modelWidth, modelHeight, frameIndex);
 
-    // The scene meter runs only on the frames whose white point is its own. After a frame without it, it starts
-    // afresh: a switch to it restarts the model's history anyway (the encode key below).
-    const WhiteSource source = Source(f, s);
-    const bool meter = source == WhiteSource::Scene;
+    const bool linear = LinearHdr(f, s);
+    const bool stabilize = s.adaptive && s.detailStrength != 0.0f && EnsureLighting();
+    const bool match = stabilize && s.matchRange && !scaled && f.width >= 32 && f.height >= 16;
+    // Feed only early, scene-linear inputs to the adaptive encoder. Display
+    // paths have a defined white already, including HDR10 and scRGB.
+    const bool autoInput = match && linear && !f.displayFlags && !ui && EnsureMeter();
+    const bool gameMeter = autoInput && f.inputs.texture && f.exposure && f.exposureView != DXGI_FORMAT_UNKNOWN;
+    const WhiteSource source = autoInput ? (gameMeter ? WhiteSource::Exposure : WhiteSource::Scene) : Source(f, s);
+    const bool meter = autoInput || source == WhiteSource::Scene;
     if (!meter)
         g_nr.meterFresh = true;
     NrConstants constants = FrameConstants(f, s, source, frameIndex, modelWidth, modelHeight);
     if(ui)constants.flags|=NR_FLAG_UI_NATIVE|(ui->red?NR_FLAG_UI_RED:0u);
-    const bool stabilize = s.adaptive && constants.detail > 0.0f && EnsureLighting();
     if (stabilize)
         constants.flags |= NR_FLAG_STABILIZE | NR_FLAG_STABLE_SCENE;
+    if (autoInput)
+    {
+        constants.whiteScale = 1.0f;
+        constants.shoulder = 0.70f;
+        constants.flags |= NR_FLAG_EXPOSURE | NR_FLAG_AUTO_INPUT;
+    }
     ID3D12Resource* exposure = nullptr;
     DXGI_FORMAT exposureView = DXGI_FORMAT_UNKNOWN;
     if (meter)
@@ -2403,10 +2398,11 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     }
 
     // What the model sees changes all at once when the encode's settings do.
-    const bool linear = LinearHdr(f, s);
-    const EncodeKey key = { s.inputType, source, linear ? s.whiteEV : 0.0f, linear ? s.shoulder : 0.0f,
+    // A smoothly changing curve (or a missing game texture) must not reset NR.
+    const EncodeKey key = { s.inputType, autoInput ? WhiteSource::Auto : source,
+                            linear && !autoInput ? s.whiteEV : 0.0f, linear && !autoInput ? s.shoulder : 0.0f,
                             linear, f.depthInverted, f.lowResMotion, f.inputs.depth,
-                            source == WhiteSource::Exposure && f.inputs.texture };
+                            !autoInput && source == WhiteSource::Exposure && f.inputs.texture };
     if (g_nr.haveEncodeKey && !(key == g_nr.encodeKey))
         NoteReset(kResetEncode);
     g_nr.encodeKey = key;
@@ -2424,9 +2420,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     }
     const bool preview = previewing && g_nr.previewSchedule.Due(now) && EnsurePreview(f);
     const bool logStats = g_nr.statsWanted.load(std::memory_order_relaxed);
-    const bool inputStats = linear && !f.displayFlags &&
-                            now - g_nr.evAskedAt.load(std::memory_order_relaxed) < 0.3;
-    const bool panelStats = (previewing || inputStats) && g_nr.panelStatsSchedule.Due(now);
+    const bool panelStats = previewing && g_nr.panelStatsSchedule.Due(now);
     const bool stats = !g_nr.statsPending && (logStats || panelStats) && EnsureStats();
     if (stats && logStats)
         g_nr.statsWanted.store(false, std::memory_order_relaxed);
@@ -2473,7 +2467,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     const Buffer* const lightingBuffer = stabilize ? &g_nr.lighting : nullptr;
     WriteTable(encodeTable, { frameView, none, none, exposureV, none, none, none }, proxyV, statsBuffer);
     if (stats)
-        WriteTable(gainTable, { none, modelV, proxyV, none, none, none, none }, none, statsBuffer);
+        WriteTable(gainTable, { none, modelV, proxyV, exposureV, none, none, none }, none, statsBuffer);
     if (scaled)
     {
         const View slopeV = { g_nr.slope.resource, g_nr.slope.format };
@@ -2511,11 +2505,15 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     if (dumpDue)
         WriteTable(dumpTable, { frameView, modelV, proxyV, exposureV, none, none, none }, none, &g_nr.dump);
     if (preview)
-        WriteTable(previewTable, { none, modelV, proxyV, none, none, none, none },
+        WriteTable(previewTable, { none, modelV, proxyV, exposureV, none, none, none },
                    { g_nr.preview.resource, g_nr.preview.format }, nullptr);
+    const Buffer& meterBuffer = autoInput ? g_nr.lighting : g_nr.meter;
     if (meter)
-        WriteTable(meterTable, { frameView, none, none, none, none, none, none },
-                   { g_nr.scene.resource, DXGI_FORMAT_R32_FLOAT }, &g_nr.meter);
+    {
+        const View game = gameMeter ? View{ f.exposure, f.exposureView, true } : none;
+        WriteTable(meterTable, { frameView, none, none, game, none, none, none },
+                   { g_nr.scene.resource, DXGI_FORMAT_R32_FLOAT }, &meterBuffer);
+    }
     if (dilate)
         WriteTable(dilateTable, { depthV, { f.motion, motionView, true }, none, none, none, none, none },
                    { g_nr.dilated.resource, g_nr.dilated.format }, nullptr);
@@ -2538,31 +2536,38 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         Transition(&barriers[count++], g_nr.stats.resource, D3D12_RESOURCE_STATE_COMMON,
                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     if (meter)
-        Transition(&barriers[count++], g_nr.meter.resource, D3D12_RESOURCE_STATE_COMMON,
+        Transition(&barriers[count++], meterBuffer.resource, D3D12_RESOURCE_STATE_COMMON,
                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     list->ResourceBarrier(count, barriers);
     if (meter)
     {
-        constants.mode = NR_STATS_METER; // 16x16 threads, one pixel of a NR_METER_STEP square each
-        Dispatch(list, g_nr.statsPipeline, meterTable, constants, Groups(f.width, 16 * NR_METER_STEP),
-                 Groups(f.height, 16 * NR_METER_STEP));
-        UavBarrier(&barriers[0], g_nr.meter.resource);
-        list->ResourceBarrier(1, barriers);
-        // The resolve eases the white point towards this frame's by the time since the last metered frame; it jumps
-        // there on the first frame and when the game says Reset (a cut).
-        const double now = LogClock();
         const double since = now - g_nr.meterClock;
         NrConstants resolve = constants;
-        resolve.mode = NR_STATS_RESOLVE;
+        if (autoInput)
+        {
+            resolve.mode = NR_STATS_INPUT_FIT;
+            if (!gameMeter) resolve.flags &= ~NR_FLAG_EXPOSURE;
+            if (f.havePreExposure && f.preExposure > 1e-8f && f.preExposure < 1e8f)
+                resolve.whiteScale = f.preExposure;
+        }
+        else
+        {
+            constants.mode = NR_STATS_METER;
+            Dispatch(list, g_nr.statsPipeline, meterTable, constants, Groups(f.width, 16 * NR_METER_STEP),
+                     Groups(f.height, 16 * NR_METER_STEP));
+            UavBarrier(&barriers[0], meterBuffer.resource);
+            list->ResourceBarrier(1, barriers);
+            resolve.mode = NR_STATS_RESOLVE;
+        }
         resolve.seconds = since > 0.0 ? float(since < 60.0 ? since : 60.0) : 0.0f;
-        if (g_nr.meterFresh || f.reset != 0)
+        if (g_nr.meterFresh || f.reset != 0 || g_nr.resetNext)
             resolve.flags |= NR_FLAG_SCENE_RESET;
         g_nr.meterFresh = false;
         g_nr.meterClock = now;
         Dispatch(list, g_nr.statsPipeline, meterTable, resolve, 1, 1);
         Transition(&barriers[0], g_nr.scene.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        Transition(&barriers[1], g_nr.meter.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        Transition(&barriers[1], meterBuffer.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                    D3D12_RESOURCE_STATE_COMMON);
         list->ResourceBarrier(2, barriers);
     }
@@ -2852,7 +2857,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
             LayerBarrier(list,proof.lighting.resource,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
         }
 #endif
-        if (stabilize && s.matchRange && !scaled && f.width >= 32 && f.height >= 16)
+        if (match)
         {
             // Measure the same scene as the composite, including pass weights,
             // without the split, grade or any writes to the companion image.
@@ -2942,7 +2947,6 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     if (stats)
     {
         CopyOut(list, g_nr.stats, g_nr.statsReadback, (frameIndex % kStatsSlots) * kStatsSlotBytes);
-        g_nr.statsAt = now;
         g_nr.statsInfo = Info(f, s, source, constants, frameIndex, feature);
         g_nr.statsInfo.modelRan = delivered;
         g_nr.statsForLog = logStats;
@@ -3110,8 +3114,11 @@ void LogSample(const Sample& sample)
         p[0], p[1], p[2], p[3], p[4], p[5], largest > 0.0f && white > 0.0f ? std::log2(double(largest / white)) : -99.0,
         double(largest), lum[0], lum[1]);
     if (linear)
+    {
+        if (info.flags & NR_FLAG_AUTO_INPUT) add(" [auto HDR input]");
         add("; Shoulder %.2f: in it %.2f%%, compressed >3 EV %.2f%%", double(info.shoulder),
             Share(c[NR_C_SHOULDER], pixels), Share(c[NR_C_HEAVY], pixels));
+    }
     add("; 0 in 8 bits %.2f%%, black %.2f%%, negative %.2f%%, not finite %u", Share(c[NR_C_DARK], pixels),
         Share(c[NR_C_BLACK], pixels), Share(c[NR_C_NEGATIVE], pixels), c[NR_C_NONFINITE]);
     const bool pure = (info.flags & NR_FLAG_PURE) != 0;
@@ -3265,7 +3272,18 @@ void ExeName(wchar_t* out, size_t size)
 
 void WriteDump(unsigned index)
 {
-    const FrameInfo& info = g_nr.dumpInfo;
+    FrameInfo info = g_nr.dumpInfo;
+    if (info.flags & NR_FLAG_AUTO_INPUT)
+    {
+        const auto* data = g_nr.dumpReadback.mapped;
+        memcpy(&info.whiteEV, data + NR_D_INPUT_FIT * 4, 4);
+        memcpy(&info.shoulder, data + (NR_D_INPUT_FIT + 1) * 4, 4);
+        float w, game;
+        memcpy(&w, data + NR_D_WHITE * 4, 4);
+        memcpy(&game, data + NR_D_EXPOSURE * 4, 4);
+        info.whiteScale = w * (game > 0 ? game : 1.0f);
+        if (!(game > 0)) info.whiteSource = WhiteSource::Scene;
+    }
     const DumpLayout layout = Layout(info.width, info.height);
     wchar_t folder[MAX_PATH];
     if (!LocalFolder(L"dumps", folder, MAX_PATH))
@@ -3472,7 +3490,8 @@ void PublishStatus(const Evaluation& current, unsigned feature, Skip skip)
     inputs.lightingFailed = g_nr.lightingFailed;
     inputs.previewFailed = g_nr.previewFailed;
     const bool linear = LinearHdr(f, s);
-    const auto white = linear ? inputs.White(s.whiteSource) : WhiteSource::Manual;
+    const bool autoInput = s.adaptive && s.matchRange && !f.displayFlags && !inputs.meterFailed && !inputs.lightingFailed;
+    const auto white = linear ? inputs.White(autoInput ? WhiteSource::Auto : s.whiteSource) : WhiteSource::Manual;
     const bool live = skip == kSkipNone && block == NrBlock::None;
 
     // Rate-limit changes (e.g. a game alternates exposure textures in two views).
@@ -4127,18 +4146,6 @@ bool NrStatus(NrStatusState* out)
     return out->observed;
 }
 
-bool NrInputEV(unsigned generation, float* ev)
-{
-    const double now = LogClock();
-    const double last = g_nr.evAskedAt.exchange(now, std::memory_order_relaxed);
-    AcquireSRWLockShared(&g_previewLock);
-    const auto fit = g_inputSuggestion;
-    ReleaseSRWLockShared(&g_previewLock);
-    if (fit.generation != generation || now - fit.captured > 0.6 || now - last > 0.3)
-        return false;
-    *ev = fit.value;
-    return true;
-}
 
 bool NrPreview(NrPreviewState* out)
 {
