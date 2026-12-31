@@ -44,6 +44,10 @@
 #include <vector>
 
 #include "nvsdk_ngx.h"
+#include <sl.h>
+#include <sl_dlss.h>
+#include <d3dcompiler.h>
+#pragma comment(lib,"d3dcompiler.lib")
 
 namespace
 {
@@ -494,6 +498,9 @@ void NVSDK_CONV OnNgxLog(const char* message, NVSDK_NGX_Logging_Level, NVSDK_NGX
     Say("    ngx[f%d] %.*s", int(feature), int(length), message);
 }
 
+#include "live_sl.inl"
+#include "late_test.inl"
+
 struct Shown
 {
     std::wstring path;
@@ -674,38 +681,49 @@ int wmain(int argc, wchar_t** argv)
     Say("frames: %u in all, %ux%u %s, %zu pictures, %zu captured%s", total, w, h, o.sdr ? "SDR RGBA8" : "HDR RGBA16F",
         pictures.size(), captures.size(), o.fps > 0.0 ? "" : ", unpaced");
 
+    if (!sdk.load(exeFolder)) return Fail("Streamline loader init failed");
     if (!CreateGpu())
         return Fail("no D3D12 device on an NVIDIA adapter");
-    const std::wstring corePath = FindCore();
-    const HMODULE core = corePath.empty() ? nullptr : LoadLibraryW(corePath.c_str());
-    if (core == nullptr)
-        return Fail("the driver's _nvngx.dll was not found or did not load");
-    const auto init = Proc<CoreInitExt>(core, "NVSDK_NGX_D3D12_Init_Ext");
-    const auto allocate = Proc<AllocateParameters>(core, "NVSDK_NGX_D3D12_AllocateParameters");
-    const auto create = Proc<CreateFeature>(core, "NVSDK_NGX_D3D12_CreateFeature");
-    const auto evaluate = Proc<EvaluateFeature>(core, "NVSDK_NGX_D3D12_EvaluateFeature");
-    const auto release = Proc<ReleaseFeature>(core, "NVSDK_NGX_D3D12_ReleaseFeature");
-    const auto shutdown = Proc<Shutdown1>(core, "NVSDK_NGX_D3D12_Shutdown1");
-    if (init == nullptr || allocate == nullptr || create == nullptr || evaluate == nullptr || release == nullptr ||
-        shutdown == nullptr)
-        return Fail("the core lacks an export this needs");
+    if (!sdk.start()) return Fail("Streamline device init failed");
+    AllocateParameters allocate{};
+    CreateFeature create{};
+    EvaluateFeature evaluate{};
+    ReleaseFeature release{};
+    Shutdown1 shutdown{};
+    NVSDK_NGX_Result result{};
+    if (!sdk.enabled)
+    {
+        const std::wstring corePath = FindCore();
+        const HMODULE core = corePath.empty() ? nullptr : LoadLibraryW(corePath.c_str());
+        if (core == nullptr)
+            return Fail("the driver's _nvngx.dll was not found or did not load");
+        const auto init = Proc<CoreInitExt>(core, "NVSDK_NGX_D3D12_Init_Ext");
+        allocate = Proc<AllocateParameters>(core, "NVSDK_NGX_D3D12_AllocateParameters");
+        create = Proc<CreateFeature>(core, "NVSDK_NGX_D3D12_CreateFeature");
+        evaluate = Proc<EvaluateFeature>(core, "NVSDK_NGX_D3D12_EvaluateFeature");
+        release = Proc<ReleaseFeature>(core, "NVSDK_NGX_D3D12_ReleaseFeature");
+        shutdown = Proc<Shutdown1>(core, "NVSDK_NGX_D3D12_Shutdown1");
+        if (init == nullptr || allocate == nullptr || create == nullptr || evaluate == nullptr || release == nullptr ||
+            shutdown == nullptr)
+            return Fail("the core lacks an export this needs");
 
-    wchar_t local[MAX_PATH] = L"";
-    GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
-    const std::wstring data = std::wstring(local) + L"\\Banana-Zero\\nrhost";
-    CreateDirectoryW((std::wstring(local) + L"\\Banana-Zero").c_str(), nullptr);
-    CreateDirectoryW(data.c_str(), nullptr);
-    const wchar_t* paths[] = { o.snippets.c_str() };
-    static NVSDK_NGX_FeatureCommonInfo info = {};
-    info.PathListInfo.Path = paths;
-    info.PathListInfo.Length = 1;
-    info.LoggingInfo.LoggingCallback = &OnNgxLog;
-    info.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
-    info.LoggingInfo.DisableOtherLoggingSinks = true;
-    NVSDK_NGX_Result result = init(0x42414E41ull, data.c_str(), g.device, NVSDK_NGX_Version_API, &info);
-    if (result != NVSDK_NGX_Result_Success)
-        return Fail("core Init_Ext -> 0x%08X", unsigned(result));
-    Say("core: %s, DLSS from %s", Utf8(corePath).c_str(), Utf8(o.snippets).c_str());
+        wchar_t local[MAX_PATH] = L"";
+        GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+        const std::wstring data = std::wstring(local) + L"\\Banana-Zero\\nrhost";
+        CreateDirectoryW((std::wstring(local) + L"\\Banana-Zero").c_str(), nullptr);
+        CreateDirectoryW(data.c_str(), nullptr);
+        const wchar_t* paths[] = { o.snippets.c_str() };
+        static NVSDK_NGX_FeatureCommonInfo info = {};
+        info.PathListInfo.Path = paths;
+        info.PathListInfo.Length = 1;
+        info.LoggingInfo.LoggingCallback = &OnNgxLog;
+        info.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
+        info.LoggingInfo.DisableOtherLoggingSinks = true;
+        result = init(0x42414E41ull, data.c_str(), g.device, NVSDK_NGX_Version_API, &info);
+        if (result != NVSDK_NGX_Result_Success)
+            return Fail("core Init_Ext -> 0x%08X", unsigned(result));
+        Say("core: %s, DLSS from %s", Utf8(corePath).c_str(), Utf8(o.snippets).c_str());
+    }
 
     // The textures.
     const DXGI_FORMAT format = o.sdr ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -738,6 +756,7 @@ int wmain(int argc, wchar_t** argv)
         }
         s.buffer->Unmap(0, nullptr);
     };
+    if(!sdk.prepareHint(w,h))return Fail("SR hint setup");
     fill(depthUpload, h, w * 4, 0.5f);
     fill(motionUpload, h, w * 4, uint32_t(0));
     CopyBetween(depth, depthUpload, true);
@@ -762,8 +781,9 @@ int wmain(int argc, wchar_t** argv)
         s.output = MakeTexture(format, w, h, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (s.output == nullptr || !MakeStaging(s.output, D3D12_HEAP_TYPE_READBACK, &s.readback) ||
-            allocate(&s.params) != NVSDK_NGX_Result_Success)
+            (!sdk.enabled && allocate(&s.params) != NVSDK_NGX_Result_Success))
             return Fail("could not make an SR feature's output or parameters");
+        if (sdk.enabled) continue;
         NVSDK_NGX_Parameter* p = s.params;
         p->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
         p->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
@@ -799,6 +819,8 @@ int wmain(int argc, wchar_t** argv)
             return Fail("no GPU timestamps");
     }
 
+    if (!testLate.init(exeFolder, w, h, sr[0].output))
+        return Fail("Late test setup");
     // The frames.
     LARGE_INTEGER frequency, start, now;
     QueryPerformanceFrequency(&frequency);
@@ -824,6 +846,13 @@ int wmain(int argc, wchar_t** argv)
         const bool gap = o.exposureGap && frame >= total / 3 && frame < total - total / 3;
         for (Sr& s : sr)
         {
+            if (sdk.enabled)
+            {
+                const float pre = o.preExposure > 0.f ? o.preExposure : 1.f;
+                if (!sdk.sr(frame,&s != &sr[0],w,h,reset!=0,pre,colour,s.output,depth,motion,gap ? nullptr : exposure))
+                    return Fail("Streamline SR failed at %u",frame);
+                continue;
+            }
             NVSDK_NGX_Parameter* p = s.params;
             p->Set(NVSDK_NGX_Parameter_Color, colour);
             p->Set(NVSDK_NGX_Parameter_Output, s.output);
@@ -842,7 +871,10 @@ int wmain(int argc, wchar_t** argv)
                 p->Set(NVSDK_NGX_Parameter_ExposureTexture, gap ? nullptr : exposure);
             if (timer && &s == &sr[0])
                 g.list->EndQuery(timer, D3D12_QUERY_TYPE_TIMESTAMP, 0);
-            result = evaluate(g.list, s.handle, p, nullptr);
+            if (testLate.active && &s == &sr[0])
+                result = testLate.sr(frame, evaluate, s.handle, p);
+            else
+                result = evaluate(g.list, s.handle, p, nullptr);
             if (timer && &s == &sr[0])
             {
                 g.list->EndQuery(timer, D3D12_QUERY_TYPE_TIMESTAMP, 1);
@@ -855,6 +887,7 @@ int wmain(int argc, wchar_t** argv)
             }
         }
         const bool capture = captures.count(frame) != 0;
+        if (testLate.active) testLate.render(frame, capture);
         if (capture)
             for (Sr& s : sr)
             {
@@ -864,6 +897,10 @@ int wmain(int argc, wchar_t** argv)
             }
         if (!Submit("frame"))
             return Fail("frame %u did not run", frame);
+        if (sdk.failed) return Fail("late display tag or frame acquire failed");
+        if (testLate.flip && FAILED(testLate.flip->Present(0,0))) return Fail("headless present failed");
+        if (testLate.active && capture && !testLate.dump(o.out, frame))
+            return Fail("late readback failed");
         if (timer && frame >= 32)
         {
             void* clockData = nullptr;
@@ -920,6 +957,7 @@ int wmain(int argc, wchar_t** argv)
         }
     }
 
+    if (sdk.enabled) return sdk.stop() && failures==0 ? 0 : 1;
     // As a game ends: the features released, then the core shut down (dxgi.dll shuts the model down first).
     for (Sr& s : sr)
         if (Guarded(release, s.handle) != int(NVSDK_NGX_Result_Success))

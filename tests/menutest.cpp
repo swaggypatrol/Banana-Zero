@@ -56,6 +56,8 @@
 #include "imgui.h"
 #include "imgui_internal.h" // the input queue, to see what the menu told ImGui
 #include "keys.h"
+#include "late_tags.h"
+#include "late_pair.h"
 #include "log.h"
 #include "menu.h"
 #include "menu_input.h"
@@ -330,6 +332,7 @@ void TestWrite()
     full.model.skinStructure = { true, -1.0f };
     full.model.autoMask = { true, 0 };
     full.model.maskBlendMode = { true, 3 };
+    full.lateNR = 2;
     full.inputType = InputType::LinearHdr;
     full.whiteSource = WhiteSource::Manual;
     full.shoulder = 0.85f;
@@ -350,6 +353,7 @@ void TestWrite()
     Check(SettingsWriteIni(g_ini, full, &error), "write: SettingsWriteIni (error %lu)", error);
     loaded = SettingsLoad(g_ini);
     Check(loaded.model == full.model, "write: the model parameters read back the same");
+    Check(loaded.lateNR == 2 && Settings{}.lateNR == 0, "write: explicit scRGB round trips, default remains probe");
     Check(loaded.ModelInputPercent() == 100.0f && loaded.modelScale == full.modelScale,
           "write: Pure NR+ uses full input without overwriting old ModelScale");
     Check(loaded.inputType == full.inputType && loaded.whiteSource == full.whiteSource &&
@@ -443,6 +447,30 @@ void TestOutputSettings()
     s.grade.enabled = false;
     NrSetOutput(c, s);
     Check(c.flags == (NR_FLAG_PURE | NR_FLAG_PROTECT | NR_FLAG_NR_SKY), "output: no grading when disabled");
+}
+
+void TestPassSettings()
+{
+    Check(WriteAll(g_ini, "Intensity=1\nExposureStability=scene\n"), "passes: legacy file");
+    Settings v=SettingsLoad(g_ini);
+    Check(v.materialMask && !v.secondPass && v.preFG && !v.lateNR && v.passLight==0 && v.passDetail==1 && v.adaptive,
+          "passes: upgrading retains single pass, safe probe and adaptive lighting");
+    Check(WriteAll(g_ini,"LateNR=hdr10\nPreFG=0\nMaterialMask=0\nSecondPass=1\nPassDetail=1.45\nPassLight=0.65\n"
+                         "PassTone=0.61\nPassStructure=1.08\nPassIntensity=0.93\nHighlightProtection=70\n"
+                         "ExposureStability=scene\n"), "passes: comparison profile");
+    v=SettingsLoad(g_ini);
+    DWORD error=0;
+    Check(SettingsWriteIni(g_ini,v,&error), "passes: save comparison profile");
+    v=SettingsLoad(g_ini);
+    Check(!v.materialMask && v.secondPass && !v.preFG && v.lateNR==1 && v.adaptive &&
+          Near(v.passLight,.65f,1e-5f) && Near(v.passDetail,1.45f,1e-5f) && Near(v.passTone,.61f,1e-5f) &&
+          Near(v.passStructure,1.08f,1e-5f) && Near(v.passIntensity,.93f,1e-5f),
+          "passes: independent controls survive round trip");
+    v.materialMask=true;v.secondPass=false;v.preFG=true;v.lateNR=0;
+    Check(SettingsWriteIni(g_ini,v,&error), "passes: return to probe");
+    v=SettingsLoad(g_ini);
+    Check(v.materialMask && !v.secondPass && v.preFG && v.lateNR==0 && Near(v.passDetail,1.45f,1e-5f),
+          "passes: disabling preserves the mix");
 }
 
 void TestExposureStability()
@@ -2171,6 +2199,10 @@ void TestAvailability()
           Click("SkyTone", 0.9f) && Click("SkyStructure", 0.5f, 1) && Click("DilateMotion"),
           "status: linear depth disables sky edits, mask blend and dilation, including right-click reset");
     FullInputs();
+    Check(locked("MaterialMask"),"material UI: no guides, checkbox disabled");
+    st.materialAvailable=NR_MAT_DIFFUSE;
+    Check(usable("MaterialMask"),"material UI: partial input is sufficient");
+    st.materialAvailable=0;
     Check(usable("SkyTone") && usable("SkyStructure") && usable("MaskBlendMode") && usable("DilateMotion") &&
           usable("ShowSky"), "status: sky, blend and dilation return immediately");
     i.motion = NrMotion::NoScale;
@@ -2393,10 +2425,80 @@ int Shots(const wchar_t* folder, MenuTheme theme)
     ImGui::DestroyContext();
     return written == 13 ? 0 : 1;
 }
+void PairInputTests()
+{
+    using namespace LatePair;
+    Camera camera{};
+    camera.frame=85100; camera.view=7; camera.present=true; camera.inverted=1;
+    Store(camera);
+    Check(Find(85100,7).present && Find(85100,7).inverted==1,"pair: same-frame camera matches");
+    Check(!Find(85101,7).present && !Find(85100,8).present,"pair: frame and viewport cannot cross");
+    camera.frame+=64;
+    Store(camera);
+    Check(!Find(85100,7).present && Find(85164,7).present,"pair: overwritten camera cannot qualify stale tag");
+    Hint h{51,2048,1152};
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width=h.width; d.Height=h.height; d.MipLevels=1; d.SampleDesc.Count=1; d.DepthOrArraySize=1;
+    d.Format=DXGI_FORMAT_R10G10B10A2_UNORM;
+    Check(Matching(d,h),"pair: HDR10 layout");
+    d.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
+    Check(Matching(d,h),"pair: scRGB layout");
+    d.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+    Check(Matching(d,h),"pair: SDR layout");
+    d.SampleDesc.Count=2;
+    Check(!Matching(d,h),"pair: MSAA rejected");
+    d.SampleDesc.Count=1;
+    d.Width++;
+    Check(!Matching(d,h),"pair: wrong width rejected");
+    d.Width--;
+    d.Format=DXGI_FORMAT_R11G11B10_FLOAT;
+    Check(!Matching(d,h),"pair: scene-linear-only layout not display evidence");
+    int ids[4]{};
+    sl::Resource r0(sl::ResourceType::eTex2d,&ids[0],2272);
+    sl::Resource r1(sl::ResourceType::eTex2d,&ids[1],2048);
+    sl::Resource r2(sl::ResourceType::eTex2d,&ids[2],2048);
+    sl::Resource r3(sl::ResourceType::eTex2d,&ids[3],2048);
+    sl::Extent e{};
+    e.width=1024; e.height=576;
+    sl::ResourceTag tags[]={{&r0,sl::kBufferTypeDepth,sl::eOnlyValidNow,&e},
+        {&r1,sl::kBufferTypeMotionVectors,sl::eOnlyValidNow,&e},
+        {&r2,sl::kBufferTypeHUDLessColor,sl::eOnlyValidNow,&e},
+        {&r3,sl::kBufferTypeUIAlpha,sl::eOnlyValidNow,&e}};
+    SlInputSample sample{};
+    auto accepted=[&](unsigned n=3){ sample={}; return DirectSample(tags,n,sample); };
+    Check(accepted() && sample.ds.state==2272 && sample.mv.state==2048 &&
+        sample.ds.width==1024 && sample.hud==r2.native,"pair: parse three canonical tags and preserve extents");
+    Check(!accepted(4),"pair: mixed UI rejected");
+    tags[2].lifecycle=sl::eValidUntilPresent;
+    Check(!accepted(),"pair: stable HUD-less reference rejected");
+    tags[2].lifecycle=sl::eOnlyValidNow;
+    tags[1].type=sl::kBufferTypeDepth;
+    Check(!accepted(),"pair: duplicate depth rejected");
+    tags[1].type=sl::kBufferTypeMotionVectors;
+    tags[2].extent.top=1;
+    Check(!accepted(),"pair: subrect offset rejected");
+    tags[2].extent.top=0;
+    r1.state=~0u;
+    Check(!accepted(),"pair: unspecified state rejected");
+    r1.state=2048;
+    r2.structVersion=0;
+    Check(!accepted(),"pair: partial wrapper header rejected");
+    r2.structType={};
+    Check(accepted(),"pair: zero resource wrapper is only a candidate");
+    r2.native=nullptr;
+    Check(!accepted(),"pair: empty wrapper rejected");
+    tags[3].type=sl::kBufferTypeBackbuffer;
+    sample={};
+    Check(DirectSample(tags+3,1,sample) && sample.back==r3.native,"pair: explicit display tag");
+    sample={};
+    Check(!DirectSample(nullptr,0,sample) && !DirectSample(tags,129,sample),"pair: bad counts");
+}
 } // namespace
 
 int main(int argc, char** argv)
 {
+    PairInputTests();
     const bool noInput = argc == 2 && strcmp(argv[1], "--no-input") == 0;
     const bool shots = argc == 4 && strcmp(argv[1], "--shots") == 0;
     if (argc != 1 && !noInput && !shots)
@@ -2439,6 +2541,7 @@ int main(int argc, char** argv)
     TestKeys();
     TestWrite();
     TestOutputSettings();
+    TestPassSettings();
     TestExposureStability();
     TestFilterMigration();
     TestHighlightSettings();

@@ -13,10 +13,12 @@
 // Precompiled: the build turns this file into nr_stats_shader.h (array nr_stats_cso).
 
 #include "nr_common.hlsli"
+#include "late_colour.hlsli"
 
 RWTexture2D<float> gScene : register(u0); // meter resolve: the scene white point, stored as an exposure (1 / W)
 RWByteAddressBuffer gStats : register(u1); // the statistics buffer, or for the meter its histogram
 Texture2D<float4> gStableMotion : register(t4); // optional game motion vectors for the stability pass
+Texture2D<float4> gUICoverage : register(t6);
 groupshared float2 sCameraMotion;
 groupshared uint sDepthHint; // packed votes in Stabilize, layer orientation in Regions
 
@@ -223,6 +225,7 @@ void LightField(uint2 cell, uint gi)
             if (SkyAtPixel(q))
                 continue;
         }
+        if ((g.flags & NR_FLAG_UI_NATIVE) && gUICoverage.Load(int3(q,0)).a > 0.001) continue;
         const float3 p = gProxy.Load(int3(q, 0)).rgb;
         const float3 o = gModel.Load(int3(q, 0)).rgb;
         if (!all(isfinite(p)) || !all(isfinite(o)))
@@ -390,6 +393,7 @@ void Stabilize(uint gi)
             ++skyPixels;
         else if ((g.flags & NR_FLAG_GAME_LIGHT) && g.nrContrast == 0.0)
             continue;
+        if ((g.flags & NR_FLAG_UI_NATIVE) && gUICoverage.Load(int3(q,0)).a > 0.001) continue;
         const float3 p = gProxy.Load(int3(q, 0)).rgb;
         const float3 o = gModel.Load(int3(q, 0)).rgb;
         if (!all(isfinite(p)) || !all(isfinite(o)))
@@ -703,6 +707,7 @@ void Regions(uint2 cell, uint gi)
                 continue;
             depth = SurfaceLogDepth(d, sDepthHint);
         }
+        if ((g.flags & NR_FLAG_UI_NATIVE) && gUICoverage.Load(int3(q,0)).a > 0.001) continue;
         const float3 p = gProxy.Load(int3(q, 0)).rgb;
         const float3 o = gModel.Load(int3(q, 0)).rgb;
         if (!all(isfinite(p)) || !all(isfinite(o)))
@@ -782,7 +787,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         const uint2 q = MeterPixel(id.xy);
         if (q.x < g.width && q.y < g.height)
         {
-            const float3 c = gFrame.Load(int3(q + uint2(g.baseX, g.baseY), 0)).rgb;
+            const float3 c = LateDecode(gFrame.Load(int3(q + uint2(g.baseX, g.baseY), 0)).rgb);
             const float y = dot(Clean(c), kLuma);
             if (all(isfinite(c)) && y > 0.0)
             {
@@ -881,7 +886,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
             if (q.x >= g.width || q.y >= g.height)
                 continue;
             ++count[NR_C_PIXELS];
-            const float3 c = gFrame.Load(int3(q + uint2(g.baseX, g.baseY), 0)).rgb;
+            const float3 c = LateDecode(gFrame.Load(int3(q + uint2(g.baseX, g.baseY), 0)).rgb);
             if (!all(isfinite(c)))
             {
                 ++count[NR_C_NONFINITE];

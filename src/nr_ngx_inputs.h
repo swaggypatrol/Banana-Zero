@@ -174,17 +174,37 @@ inline DXGI_FORMAT ExposureFormat(DXGI_FORMAT format)
 
 // The format our passes read the game's depth with: its depth plane alone, as one channel, so that a depth-stencil
 // texture reads as the depth it holds. UNKNOWN: a format we do not know; DilateMotion and the sky then do nothing.
-inline DXGI_FORMAT DepthView(DXGI_FORMAT format)
+// A fully typed depth/stencil resource needs device support for relaxed format
+// casting and a readable SRV of *that* depth plane. Never assume this from a title.
+inline unsigned DepthBit(DXGI_FORMAT format)
 {
     switch (format)
     {
+    case DXGI_FORMAT_D32_FLOAT: return 1u;
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return 2u;
+    case DXGI_FORMAT_D24_UNORM_S8_UINT: return 4u;
+    case DXGI_FORMAT_D16_UNORM: return 8u;
+    default: return 0;
+    }
+}
+
+inline DXGI_FORMAT DepthView(DXGI_FORMAT format, unsigned supported = 0)
+{
+    if (DepthBit(format) & ~supported)
+        return DXGI_FORMAT_UNKNOWN;
+    switch (format)
+    {
+    case DXGI_FORMAT_D32_FLOAT:
     case DXGI_FORMAT_R32_TYPELESS:
     case DXGI_FORMAT_R32_FLOAT: return DXGI_FORMAT_R32_FLOAT;
     case DXGI_FORMAT_R16_FLOAT: return DXGI_FORMAT_R16_FLOAT;
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
     case DXGI_FORMAT_R32G8X24_TYPELESS:
         return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
     case DXGI_FORMAT_R24G8_TYPELESS:
         return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    case DXGI_FORMAT_D16_UNORM:
     case DXGI_FORMAT_R16_TYPELESS:
     case DXGI_FORMAT_R16_UNORM:
         return DXGI_FORMAT_R16_UNORM;
@@ -256,7 +276,7 @@ inline void ReadLight(const auto* p, const auto& describe, int flags, Frame& f)
     }
 }
 
-inline void ReadDepth(const auto* p, const NrSource& s, int flags, Frame& f)
+inline void ReadDepth(const auto* p, const NrSource& s, int flags, Frame& f, unsigned supported)
 {
     NrInputs& i = f.inputs;
     const bool rr = s.feature == NVSDK_NGX_Feature_RayReconstruction;
@@ -274,7 +294,7 @@ inline void ReadDepth(const auto* p, const NrSource& s, int flags, Frame& f)
             i.projection = ProjectionDirection(matrix, f.depthInverted);
     }
     i.inverted = f.depthInverted;
-    if (!Readable(f.depthDesc) || DepthView(fmt) == DXGI_FORMAT_UNKNOWN)
+    if (!Readable(f.depthDesc) || DepthView(fmt, supported) == DXGI_FORMAT_UNKNOWN)
         i.depth = NrDepth::None;
     else if (linear)
         i.depth = NrDepth::Linear;
@@ -348,7 +368,7 @@ inline void ReadMotion(const auto* p, int flags, unsigned width, unsigned height
 
 // Describe is the only boundary with the graphics driver. Tests supply real
 // D3D12_RESOURCE_DESC values without constructing a device or submitting work.
-inline NrBlock Read(const auto* p, const NrSource& s, Frame& f, const auto& describe)
+inline NrBlock Read(const auto* p, const NrSource& s, Frame& f, const auto& describe, unsigned supported = 0)
 {
     f = {};
     if (!p)
@@ -404,7 +424,7 @@ inline NrBlock Read(const auto* p, const NrSource& s, Frame& f, const auto& desc
     if (i.highResDepth)
     {
         if (f.depthDesc.Width != f.width || f.depthDesc.Height != f.height ||
-            !Readable(f.depthDesc) || DepthView(f.depthDesc.Format) == DXGI_FORMAT_UNKNOWN)
+            !Readable(f.depthDesc) || DepthView(f.depthDesc.Format, supported) == DXGI_FORMAT_UNKNOWN)
             return NrBlock::Depth;
     }
     else
@@ -439,7 +459,7 @@ inline NrBlock Read(const auto* p, const NrSource& s, Frame& f, const auto& desc
     }
     f.guideWidth = i.depthWidth = i.highResDepth ? dw : i.renderWidth;
     f.guideHeight = i.depthHeight = i.highResDepth ? dh : i.renderHeight;
-    ReadDepth(p, s, flags, f);
+    ReadDepth(p, s, flags, f, supported);
 
     f.motion = Resource(p, NVSDK_NGX_Parameter_MotionVectors, "DLSSD.MotionVectors");
     if (!f.motion)

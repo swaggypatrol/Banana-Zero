@@ -55,6 +55,10 @@
 #include "nr_shared.h"
 #include "nr_stats_shader.h"
 
+// list_state is linked by itself here. No NR session or Streamline tags.
+void NrUIBarrier(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*) {}
+void NrUIClose(ID3D12GraphicsCommandList*) {}
+
 namespace
 {
 int g_checks = 0;
@@ -4871,6 +4875,57 @@ void CheckClone(ID3D12Resource* depth, const DepthCase& d, bool inverted, const 
     clone->Release();
 }
 
+void TestMaterial()
+{
+    constexpr unsigned w=20,h=10;
+    constexpr auto srv=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr auto uav=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    auto make=[&](Pixel left,Pixel right) {
+        auto* tex=MakeTexture(kHalf.dxgi,w,h,srv);
+        std::vector<uint8_t> pixels(w*h*8);
+        for(unsigned i=0;i<w*h;++i) Encode(kHalf,(i%w)<w/2?left:right,pixels.data()+i*8);
+        Upload(tex,pixels,8,srv);
+        return tex;
+    };
+    auto* diffuse=make({.35f,.24f,.18f,1},{.06f,.04f,.03f,1});
+    auto* spec=make({.04f,.04f,.04f,1},{.65f,.6f,.61f,1});
+    auto* normals=make({0,0,1,.90f},{0,0,1,.05f});
+    auto* rough=make({.90f,0,0,1},{.05f,0,0,1});
+    auto* depth=make({0,0,0,0},{.76f,0,0,1});
+    auto* bad=make({NAN,NAN,NAN,NAN},{0,0,0,0});
+    auto* mask=MakeTexture(kHalf.dxgi,w,h,uav);
+    auto run=[&](unsigned bits,bool invalid=false) {
+        NrConstants c{};
+        c.mode=NR_MODE_MATERIAL;c.reserved=bits;
+        c.flags=NR_FLAG_DEPTH_INVERTED;
+        c.skyTone=.75f;c.skyStructure=1.25f;
+        c.width=c.outWidth=w;c.height=c.outHeight=h;
+        auto* d=invalid?bad:diffuse;
+        unsigned table=Table({depth},{d},{invalid?bad:spec},{invalid?bad:rough},{mask},
+                             nullptr,0,{invalid?bad:normals},{},{});
+        Dispatch(g.nr,table,c,Groups(w,8),Groups(h,8));
+        return DecodeAll(kHalf,Read(mask,8,uav));
+    };
+    auto neutral=[](const Pixel& p){return p.r==1 && p.g==1 && p.b==1 && p.a==1;};
+    auto packed=run(NR_MAT_PRIMARY|NR_MAT_PACKED);
+    auto separate=run(NR_MAT_PRIMARY);
+    Check(packed[3].b>1.25f && packed[3].g>1.f && packed[15].b<.8f && packed[15].g<1.f,
+          "material: matte relief rises and glossy control falls");
+    Check(packed[3].b==separate[3].b && packed[15].b==separate[15].b && separate[3].r==1.f && separate[15].r==1.f,
+          "material: packed equals separate, global intensity unchanged");
+    auto sky=run(NR_MAT_PRIMARY|NR_MAT_DEPTH);
+    Check(sky[2].g==.75f && sky[2].b==1.25f && sky[15].b==separate[15].b,
+          "material: sky overrides surface with user controls");
+    auto empty=run(0);
+    auto invalid=run(NR_MAT_PRIMARY,true);
+    Check(std::all_of(empty.begin(),empty.end(),neutral) && std::all_of(invalid.begin(),invalid.end(),neutral),
+          "material: missing guides, NaN and cleared inputs return neutral factors");
+    auto single=run(NR_MAT_ROUGHNESS);
+    Check(single[2].b>1.f && single[2].b<packed[2].b && single[15].b<1.f && single[15].b>packed[15].b,
+          "material: partial inputs reduce effect");
+    for(auto* r:{diffuse,spec,normals,rough,depth,bad,mask})r->Release();
+}
+
 void TestDepth()
 {
     D3D12_FEATURE_DATA_D3D12_OPTIONS3 options = {};
@@ -5368,6 +5423,7 @@ void TestMarker()
     markers->Release();
 }
 
+#include "adaptive_gpu.inl"
 int main(int argc, char** argv)
 {
     const bool dawnOnly = argc == 2 && std::strcmp(argv[1], "--warp-dawn") == 0;
@@ -5375,6 +5431,8 @@ int main(int argc, char** argv)
     if (argc != 1 && !software)
         return 1;
     Init(software);
+    TestAdaptive();
+    TestMaterial();
     if (software)
     {
         TestDawn();

@@ -1,0 +1,98 @@
+// The guides in this file are sampled for classification only. No history
+// colour or neighbours' colour are added to the current pixel.
+// u2 is bound only for a validated, same-frame pre-FG scene.
+RWTexture2D<float4> gCompanion : register(u2);
+float3 Uncover(uint2 p, float3 a)
+{
+    float4 b = gRaw.Load(int3(p,0));
+    float3 original = gProxy.Load(int3(p,0)).rgb;
+    // Bound half-float cancellation around near-opaque UI silhouettes.
+    return saturate(original + (a - b.rgb) * smoothstep(.02,.20,1-b.a)/max(1-b.a,.02));
+}
+
+// t0 depth, t1 clean P1, t2 original, t3 P2, t4 motion, t6 packed back+coverage.
+// One coalesced halo per group. x log reference, y additional EV in proxy
+// space, z guide log depth, w visible coverage. Suppress non-finite sources.
+groupshared float4 nrTile[20*20];
+float4 LayerTap(uint2 p)
+{
+    float3 a = gModel.Load(int3(p,0)).rgb;
+    float3 b = gExposure.Load(int3(p,0)).rgb;
+    float d = 0, v = 1;
+    if (g.flags & NR_FLAG_UI_NATIVE) v = saturate(1-gRaw.Load(int3(p,0)).a);
+    if (g.flags & NR_FLAG_STABLE_DEPTH)
+    {
+        float z = SurfaceDepthAt(p);
+        if (!isfinite(z) || IsSky(z)) v=0;
+        else d = SurfaceLogDepth(z,0);
+    }
+    if (!all(isfinite(a)) || !all(isfinite(b)) || v < .05) return 0;
+    float x = log2(.018 + dot(saturate(a),kLuma));
+    float e = log2(.018 + dot(saturate(b),kLuma)) - x;
+    return float4(x, clamp(e,-.7,.7),d,v);
+}
+float4 RingMean(int center, float4 c, int r)
+{
+    float4 moments=0;
+    [unroll] for (int k=0;k<8;k++)
+    {
+        int dx=(k==0||k==4) ? 0 : (k<4 ? 1 : -1);
+        int dy=(k==2||k==6) ? 0 : (k>2&&k<6 ? 1 : -1);
+        float4 q = nrTile[center + r*(dx+20*dy)];
+        float edge=abs(q.x-c.x);
+        float w = q.w * exp2(-abs(q.z-c.z)*7.0 - 2.6*edge*edge);
+        moments += w*float4(q.y,1,min(edge,.35),min(abs(q.y-c.y),.25));
+    }
+    return moments;
+}
+void ExtractLayers(uint2 id, uint2 local, uint lane)
+{
+    [loop] for(uint j=lane;j<400;j+=64)
+    {
+        int2 p=int2(id)-int2(local)+int2(j%20,j/20)-6;
+        nrTile[j]=LayerTap(clamp(p,0,int2(g.width,g.height)-1));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (id.x>=g.width || id.y>=g.height) return;
+    int center=126+int(local.y)*20+int(local.x);
+    float4 c=nrTile[center];
+    if (c.w<=0) { gTarget[id]=0;return; }
+    int r=g.height>=1440 ? 3 : 2;
+    float4 small=RingMean(center,c,1);
+    float4 wide=RingMean(center,c,r) + .72*RingMean(center,c,r*2);
+    float localMean=(small.x + c.y*1.5)/(small.y+1.5);
+    float base=(wide.x + .35*small.x + c.y)/(wide.y+.35*small.y+1);
+    // Remove the DC term. A uniform exposure edit cannot create a detail signal.
+    float detail=(c.y-localMean) + .86*(localMean-base);
+    float texture=small.z/max(small.y,.1)+.35*wide.z/max(wide.y,.1);
+    float confidence=smoothstep(.003,.053,texture)*smoothstep(1.4,5.2,small.y);
+    float3 original=gProxy.Load(int3(id,0)).rgb;
+    float3 a=gModel.Load(int3(id,0)).rgb;
+    float y=dot(a,kLuma);
+    float room=smoothstep(.025,.105,y)*(1-smoothstep(.68,.965,max(Max3(a),Max3(original))));
+    room*=smoothstep(.10,.88,c.w);
+    if(g.flags&NR_FLAG_STABLE_MOTION)
+    {
+        uint2 size=uint2(g.outWidth,g.outHeight);
+        uint2 q=min((2*id+1)*size/(2*uint2(g.width,g.height)),size-1);
+        float2 flow=gSlope.Load(int3(q+uint2(g.motionBaseX,g.motionBaseY),0)).xy*float2(g.stepX,g.stepY);
+        if(all(isfinite(flow))) room*=1-.68*smoothstep(.006,.065,length(flow));
+    }
+    // Winsorise isolated outliers relative to nearby second-pass structure.
+    float knee=clamp(.026 + 2.4*small.w/max(.2,small.y),.035,.19);
+    float fine=clamp(detail,-knee,knee)*confidence;
+    float broad=clamp(base,-.21,.16);
+    float2 bands=room*float2(fine,broad);
+    gTarget[id]=all(isfinite(bands)) ? float4(bands,0,1) : 0;
+}
+float3 ApplyLayers(uint2 p, float3 first, bool nativeUI)
+{
+    // Late UI works at a fixed reference white, leaving t3 available.
+    // The ordinary full-resolution route has a spare t6.
+    float2 ev = nativeUI ? gExposure.Load(int3(p,0)).xy : gRaw.Load(int3(p,0)).xy;
+    float gain=clamp(dot(ev,float2(g.outWidth,g.outHeight)*.001),-.23,.20);
+    if (!isfinite(gain) || abs(gain)<1e-6) return first;
+    // Keep hue even if one channel would clip.
+    float scale=min(exp2(gain),1/max(Max3(first),1e-4));
+    return first*scale;
+}

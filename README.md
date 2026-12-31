@@ -12,6 +12,11 @@ gets one more go at that same frame, at display resolution, and the result goes 
 
 This is a hobby project and it would love some company. See [Help wanted](#help-wanted).
 
+**Upgrading to v0.4.0** · Close the game and replace both Banana-Zero DLLs together. Keep your own model
+and `dlssnr.ini`. Pure NR+ replaces the earlier composite modes. Old composite controls no longer shape the
+picture. Start with one pass and adjust **Protect whites**, **Adaptive** and the three manual colour sliders.
+See the [中文调整指南](docs/Manual-Colour-zh.md) or [adaptive mask guide](#adaptive-material-mask).
+
 ## What's in the box
 
 The release zip ([Releases](https://github.com/swaggypatrol/Banana-Zero/releases)) contains:
@@ -20,6 +25,7 @@ The release zip ([Releases](https://github.com/swaggypatrol/Banana-Zero/releases
 |---|---|
 | `dxgi.dll` | The main unit. Stands in for Windows' own `dxgi.dll`, passes everything through, and runs the NR pass and the menu |
 | `banana.nvngx.dll` | The crossover. A tiny bridge the NR model is called through (more on why [below](#how-it-works)) |
+| `dlssnr.hdr10.example.ini` | Optional HDR10 settings. Only `dlssnr.ini` is read by the game plug-in |
 | `README.md`, `LICENSE.txt`, `THIRD_PARTY_NOTICES.txt` | The paperwork. Please read the paperwork |
 
 **Not in the box:** `nvngx_dlssnr.dll`, the NR model itself (about 166 MB for 310.8.0.0 or 266 MB for 310.9.16.0;
@@ -34,10 +40,10 @@ It is NVIDIA's and not ours to hand out, so you bring your own, the way you brin
 | API | DirectX 12 |
 | Game must have | DLSS Super Resolution or Ray Reconstruction switched on |
 | Model | `nvngx_dlssnr.dll`, supplied by you |
-| Game tests | RTX 5090, driver 32.0.16.1742, Windows 11, model file 310.8 |
+| v0.4.0 game checks | RTX 5090, HT 310.9.16.0, HDR10, single pass. See the scope below |
 | New-model standalone tests | RTX 5090, driver 621.01, model 310.9.16.0, presets 1 and 2; see [compatibility notes](docs/DLSSNR_COMPATIBILITY.md) |
 | Frequency response | One frame in, the same frame out |
-| Crossover point | Right after DLSS, before tone mapping, the HUD and frame generation |
+| NR stage | After SR/RR by default. Optional verified Streamline scene before UI, or native UI correction |
 | Output | Full-resolution Pure NR+ with optional adaptive lighting and highlight protection |
 
 ### Tested games
@@ -45,12 +51,16 @@ It is NVIDIA's and not ours to hand out, so you bring your own, the way you brin
 | Game | Put the files in | DLSS the game uses |
 |---|---|---|
 | The Witcher 3 (Epic, DX12) | `<game folder>\bin\x64_dx12\`, next to `witcher3.exe` | Ray Reconstruction + Frame Generation, through Streamline |
+| PRAGMATA | Next to the game executable | Streamline, HDR10 |
 | The Last of Us Part II Remastered | The game's root folder, next to `tlou-ii.exe` | Super Resolution + Frame Generation, through Streamline |
 | Resident Evil Requiem (Steam) | The game's root folder, next to `re9.exe`, with [REFramework](#re-engine-games-and-reframework) | Ray Reconstruction + Frame Generation, through Streamline |
 | Gears of War E-Day | `<game folder>\FairlightConcept\Binaries\Win64\`, next to `GoWEDay-Steam.exe`. Ships EasyAntiCheat: see [Anti-cheat](#anti-cheat) | Super Resolution, plus Frame Generation through Streamline |
 | Grand Theft Auto V Enhanced | The game's root folder, next to `GTA5_Enhanced.exe`. Ships BattlEye: see [Anti-cheat](#anti-cheat) | Super Resolution + Frame Generation, through Streamline |
 
-This table records earlier game tests. For a new title or build, see [Checking a different game](#checking-a-different-game).
+For v0.4.0 we compared paired frames from The Witcher 3 (DX12) and PRAGMATA with an instrumented build
+at 2560 × 1440 input and 3840 × 2160 output. The other entries and feature combinations include earlier
+tests. Detection depends on the buffers available in the current game build and scene.
+See [Checking a different game](#checking-a-different-game).
 
 ## Installation
 
@@ -63,6 +73,12 @@ Like any good sub, placement matters.
 4. Copy in `dxgi.dll` and `banana.nvngx.dll` from the same zip, plus your own `nvngx_dlssnr.dll`.
 5. Start the game with DLSS on. A small **green square** in the bottom-right corner for a few seconds means NR is
    running. That is the power LED. Enjoy the power LED.
+
+**Optional HDR10 example** · Only use this with HDR10 output and the 310.9.16.0 model. Back up your
+`dlssnr.ini` first. Copy `dlssnr.hdr10.example.ini` to `dlssnr.ini` to try HT, one pass, adaptive lighting,
+material guidance and 70% highlight protection. This example requests the late HDR10 stage and disables
+the startup square. Press `End` to check the active path. Leave the example alone for SDR or scRGB.
+A fresh installation uses the model's own preset, 50% highlight protection and the SR/RR stage.
 
 ### RE Engine games and REFramework
 
@@ -248,6 +264,41 @@ and the Pure NR+ settings.
 | **Auto mask** | Enables the model's skin adjustments where supported. |
 | **Skin structure** | Appears with Auto mask. Type −1 to follow Local structure or pick 0 to 1.5. |
 
+#### Adaptive material mask
+
+Open **Model** and hover over **Adaptive mask** to inspect the guides in use. The switch defaults to on.
+**Adaptive (part)** uses a subset of material inputs. **Effects only** can protect effects without material
+guides. **Adaptive (n/a)** is disabled when there is no usable input or the mask cannot be applied. Ordinary
+NR still works. **Auto mask** is a separate model control for skin. **Adaptive** under Pure NR+ stabilises
+lighting independently.
+
+- Only valid guides from the current NGX evaluation or matching Streamline tags contribute. Where possible,
+  motion, depth, jitter and camera transforms align mask history. Newly exposed surfaces reject stale guidance.
+  With less information the filter can use camera motion or just the current frame. History stores mask data,
+  never a previous frame's RGB for blending into the current picture.
+- Scene and albedo gradients, normals and roughness help distinguish surface detail from lighting edges.
+  A partial set can still influence the estimate.
+- Where the game identifies them, reflections, refraction, transparency, particles, emission, subsurface
+  scattering, fog and out-of-focus regions can receive gentler adjustments. This does not identify objects.
+- HT preset 1 on 310.9.16.0 uses a [measured response table](docs/ht-response.json). Twelve static crops
+  informed the table and twelve were held out. These are proxy measurements, with no quality ground truth.
+  Other supported models use analytic rules. The plug-in does not train or ship model weights.
+
+#### Display stage and second pass
+
+**Settings → Preview and diagnostics → NR stage (lab)** defaults to **SR/RR (probe)**. To try processing
+after tone mapping, select **Late HDR10**, **Late scRGB** or **Late SDR** to match the game's actual output.
+A 10-bit texture alone cannot establish HDR10. With a matching scene and UI, the model's native
+`UICorrection` can protect the HUD. Otherwise the plug-in looks for a verified pre-UI render target
+and falls back to SR/RR if needed. After losing an active pairing it waits at least 90 rendered frames
+before reuse. A path change can briefly change lighting. **Pre-FG** only shares the corrected scene
+when a matching DLSS-G input is available. A successful native game NR evaluation takes precedence.
+
+**Model → Pass 2** is optional. It needs additional GPU time and a second history at full resolution.
+It uses the selected weights again. **Fine detail** controls the extra texture, while **Broad lighting**
+defaults to zero so the first pass controls overall lighting. If pass 2 is unavailable, pass 1 stays active.
+Highlight protection and manual grading are applied once.
+
 #### Depth and sky
 
 **Sky tone** and **Sky structure** multiply their respective local settings by 0 to 2. At 1 they match
@@ -308,6 +359,15 @@ writes it for you; this is for people who like to open the back panel.
 | `LocalStructure` | 0 to 2 | not set (1) | Local structure |
 | `LocalTone` | 0 to 2 | not set (1) | Local tone |
 | `SkinStructure` | 0 to 2, -1 follows local structure; only with `AutoMask = 1` | not set (-1) | Skin structure |
+| `MaterialMask` | 1 / 0 | 1 | Adaptive mask |
+| `LateNR` | `probe`, `hdr10`, `scrgb`, `sdr` | `probe` | NR stage (lab) |
+| `PreFG` | 1 / 0 | 1 | Pre-FG, when eligible |
+| `SecondPass` | 1 / 0 | 0 | Pass 2 |
+| `PassDetail` | 0 to 1.6 | 1 | Fine detail |
+| `PassLight` | 0 to 1 | 0 | Broad lighting |
+| `PassTone` | 0 to 1.5 | 0.7 | Pass 2 tone |
+| `PassStructure` | 0 to 1.5 | 1.1 | Pass 2 structure |
+| `PassIntensity` | 0 to 1 | 1 | Pass 2 strength |
 | `AutoMask` | 1 / 0 | not set (0) | Auto mask |
 | `Preset` | 0 DLL default, 1 HT, 2 CC Small FP8 | not set (0) | Weights. 310.8 always selects HT. On 310.9.16.0, 0 and 2 share the same cached feature |
 | `MaskBlendMode` | `auto`, 0 to 3 | not set (Auto) | Mask blend. 0 sky only, 1 average, 2 keep the lower, 3 keep the higher. Requires model support. |
@@ -377,6 +437,7 @@ file next to the game (that one is not picked up then, and the menu's next save 
 
 | Version | What changed |
 |---|---|
+| v0.4.0 | Pure NR+, regional lighting stability, highlight protection and manual colour. Adds adaptive material and effect masks, optional display stages with native UI correction, pre-FG sharing and an optional second pass. |
 | v0.3.5 | Switching between HT and CC Small FP8 on 310.9.16.0 reuses the two features at the current output size. Freeze stays on the selected DLSS handle. Shutdown finishes pending menu saves in order. Zero Strength skips idle model work, and zero Colour skips the separate white balance passes. Defaults and shaders are unchanged. Tested with the real model on an RTX 5090 outside games. |
 | v0.3.4 | A menu change made while a DLSS evaluation waits for the menu lock keeps its pending save and temporary A/B state. The settings concurrency test starts from a valid snapshot, so an early reader no longer reports a false failure. Preview and readout deadlines keep their 30 Hz / 10 Hz cadence across different frame rates, instead of shortening every interval. White-balance sums use a precision chosen for the model's actual size, retaining the 4K precision and avoiding signed integer overflow at 8K; when the grey weight is below its rounding uncertainty, the correction uses the mean tint without fitting a slope. Defaults are unchanged. Built and checked on GitHub's Windows runner; this release has not been tested on an RTX GPU, with the real NR model, or in a game. |
 | v0.3.3 | Less work around the model, a simpler menu, the same picture. A frame with statistics (StatsLog, or the preview) no longer sums the white balance twice; the white balance's sums now come out the same every run (with Model white balance on, the same frame could differ by the smallest step from run to run). The NR pass binds its own state once a run of passes, writes a descriptor only when its view changed (4 a frame instead of 20) and, with NR off, leaves the game's command list alone. The menu draws its picture over the game's only where the panel is, renders the preview at 30 Hz and its readouts at 10 Hz, and a mouse that only moves no longer contends with the frame. Settings are copied whole instead of kept as snapshots freed five seconds later (a table that, full, kept the rest for ever). The menu has four pages: **Picture**, **Model** (Depth and sky folded at its end), **Compare** (with Diagnostics) and **Settings**; sliders show their value; the head says what NR's own processing costs on the GPU beside the model. Measured at 4K on an RTX 5090: 0.005 ms less on the GPU, most of the gain is on the CPU. The picture is the same as v0.3.2's, to the smallest step in a tenth of a percent of pixels with Model white balance on |
@@ -402,11 +463,11 @@ file next to the game (that one is not picked up then, and the menu's next save 
 - When the game loads the driver's NGX runtime (`_nvngx.dll`), Banana-Zero patches five of its exports: Create,
   Evaluate, Release, Shutdown and Shutdown1. The game's own DLSS calls go through unchanged, byte for byte, return
   values included.
-- After a successful SR or RR evaluate, on the same command list, the NR pass encodes the stand-in picture, runs the
-  model 1:1 at display size (no upscaling, it does not replace DLSS), and composites the result back.
+- After a successful SR or RR evaluation, the default path runs NR at display size on the same command list.
+  An eligible late stage can instead process the tone-mapped scene using matching frame and viewport data.
 - Pure NR+ decodes the full-resolution output, optionally applies the Adaptive corrections,
   protects new highlights and applies manual colour once. Only the NR side of a split is changed.
-- The model only uses what the game already gives DLSS: colour, depth and motion vectors. No per-game patching.
+- The adaptive path derives per-pixel controls from the guides the game supplies to NGX and Streamline.
 - The NR pass binds descriptor heaps, a compute root signature and pipelines of its own on the game's command list.
   Banana-Zero follows what the game has bound (through the command list's function table, or each list's own where
   every list carries one) and binds it again when the pass is done, because some games set it once and expect it to
@@ -421,7 +482,7 @@ file next to the game (that one is not picked up then, and the menu's next save 
   runtime refuses to load the model itself because of its signature. So `dxgi.dll` calls it through
   `banana.nvngx.dll`, which knows no parameter names and just passes calls along.
 - Teardown order matters: the model shuts down first, then the NGX runtime.
-- Banana-Zero does not touch ray tracing, path tracing, sharpening, frame generation or Reflex.
+- Ray tracing, path tracing, sharpening, frame generation and Reflex settings stay under game control.
 
 ## Building
 
@@ -460,6 +521,12 @@ withdraws exposure for the middle 32 frames. Check `NR inputs` in `dlssnr.log` f
 | `build\Release\nrprobe.exe --tuning` | the same | Also measures what the model does with its knobs: that each one acts when written every frame, the model's own defaults and clamps, which motion-vector scale it wants, whether motion vectors dilated by depth help it along moving edges and thin bars, whether a control mask sets it per pixel, and, given Witcher 3 frame dumps (`DumpEvery`), how each setting moves the colours |
 | `python tools\nrloop.py identity` (also `bright`, `night`, `frames`) | RTX 50, the model and a DLSS DLL (`python tools\nrloop.py prepare --model <path> --dlss <path>` copies them into `build\Release`), Python with numpy | Runs `build\Release\nrhost.exe`, a game with no window: DLSS Super Resolution at DLAA through the driver's NGX runtime, `dxgi.dll`'s NR pass after it with the real model, and a second DLSS feature on the same input that NR does not follow, so every frame comes out with NR and without. `identity`: NR off and DetailStrength 0 leave DLSS's picture bit for bit. The others measure from the pictures themselves what NR does to greys and colours, on synthetic scenes or on frames from `tools\q2capture.py` (Quake II RTX's demo, path traced, in HDR; it needs the display in Windows' HDR mode). One run at a time: each writes `dlssnr.ini` beside `nrhost.exe` |
 | `build\Release\nrprobe.exe --subrects` | the same | Runs the model on smaller pictures inside a feature made for the full one, as Model input size does: that the result matches a feature made at the smaller size, that nothing outside the smaller picture is written, how long each size takes, and which motion-vector scale it wants then |
+
+For Streamline integration checks, run each of `tests/replay_ui.py`, `tests/replay_late.py`,
+`tests/replay_adaptive.py` and `tests/replay_adaptive.py --cut` from its own empty `validation-live`
+directory after copying the eight files listed at the top of the script. These use synthetic scenes and
+tags with real DLSS and NR runtimes. No NVIDIA runtime DLL is distributed in this repository.
+The offline table tools take local captures and write measurement data under `lab/`.
 
 ### Regenerating the export stubs
 

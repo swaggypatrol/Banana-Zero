@@ -28,6 +28,7 @@ struct NrSource
     unsigned renderHeight;
     int createFlags = -1; // -1 absent. An explicit 0 is meaningful.
     int depthType = -1;   // RR DLSS.Use.HW.Depth, -1 absent, 0 linear, 1 device
+    int roughnessMode = -1; // DLSS.Roughness.Mode: separate or normal.w
 };
 
 // The evaluate path. `params` is the game's block: read, never written. Returns without doing anything when NR is
@@ -36,6 +37,10 @@ void NrAfterEvaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* param
 
 // A DLSS handle was released: if NR followed it, the next SR/RR handle takes over.
 void NrSourceReleased(unsigned id);
+// A nonempty token borrows one prepared clean frame strictly for the duration of a DLSS-G evaluation.
+struct NrFGToken { ID3D12Resource* original{}; unsigned slot{}; uint64_t serial{}; };
+NrFGToken NrBeforeFG(ID3D12GraphicsCommandList*, NVSDK_NGX_Parameter*);
+void NrAfterFG(ID3D12GraphicsCommandList*, NVSDK_NGX_Parameter*, NrFGToken, bool ok);
 
 // The game is shutting the core down (Shutdown or Shutdown1), before the core does: releases the model's features and
 // our GPU objects and calls the model's own Shutdown1, while the core, NvAPI and the device are all still there. Left
@@ -49,6 +54,11 @@ void NrCoreGone();
 struct NrStatusState
 {
     bool observed;         // includes incomplete input and a bypassed pass
+    unsigned lateStage{}, lateCandidate{}; // actual display pass vs a format that the user may confirm
+    unsigned materialAvailable{}, materialUsed{}, adaptiveFlags{}, adaptiveFX{};
+    bool secondActive{}, secondFailed{}, preFGSeen{}, preFGUsed{};
+    unsigned uiRole{}; // verified SL coverage channel, zero when not using native UICorrection
+    const char* stageNote{};
     NrInputs inputs;
     NrBlock block;         // hard input failures and persistent dispatch failures
     WhiteSource white;     // effective source for the current linear input

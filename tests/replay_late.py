@@ -1,0 +1,42 @@
+"""Real Streamline regression. Use an empty, dedicated validation-live directory as described in the report."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import numpy as np
+
+root=Path.cwd().resolve()
+required={"dxgi.dll","banana.nvngx.dll","nrhost.exe","sl.interposer.dll","sl.common.dll",
+          "sl.dlss.dll","nvngx_dlss.dll","nvngx_dlssnr.dll"}
+if root.name!="validation-live" or {x.name for x in root.iterdir()}!=required:
+    sys.exit("Use a fresh validation-live with only the eight test files. Never run inside a game directory.")
+(root/"local").mkdir()
+env=os.environ.copy()
+env.update(BZ_REAL_SL="1",LOCALAPPDATA=str(root/"local"),OPENBLAS_NUM_THREADS="1")
+w,h=1280,720
+y,x=np.indices((h,w),dtype='f4')
+p=.35+.17*np.sin(x/14)+.11*np.cos(y/8)+.1*np.sin((x+y)*1.05)
+a=p[:,:,None]*np.array([1.0,.8,.55],dtype='f4')
+a[y>h*.5,:]*=np.array([.24,.85,1.22],dtype='f4')
+a[(x-660)**2+(y-500)**2<50**2]=[4.2,3,1.3]
+with open('lamp.pfm','xb') as f:
+    f.write(b'PF\n1280 720\n-1.0\n')
+    f.write(a.astype('<f4').tobytes())
+modes="hdr10 scrgb sdr implicit copy stable notag mismatch probe".split()
+for mode in modes:
+    env["BZ_TEST_DISPLAY"]=mode
+    space={"sdr":"sdr","scrgb":"scrgb","mismatch":"scrgb","probe":"probe"}.get(mode,"hdr10")
+    cmd=[str(root/"nrhost.exe"),"--snippets",str(root),"--out",str(root/mode),"--frames","40","--fps","45",
+         "--set","Preset=1","--set","StatsLog=1","--set","LateNR="+space,"--set","Warmth=0.07",
+         "--set","HighlightProtection=70","--exposure","1.2","--pre-exposure","1.05","--capture","39",str(root/"lamp.pfm")]
+    if os.environ.get("BZ_VERIFY_DUAL")=="1":
+        cmd[1:1]=["--set","SecondPass=1","--set","PassDetail=1.0","--set","PassLight=0"]
+    subprocess.run(cmd,env=env,check=True)
+    log=(root/"dlssnr.log").read_bytes()
+    (root/(mode+".log")).write_bytes(log)
+    if os.environ.get("BZ_VERIFY_DUAL")=="1":
+        if b"Pass2: delivered=" not in log or b"Pass2: evaluation failed" in log:
+            sys.exit("Second pass check failed in "+mode)
+    if (b"Late NR: applied 1;" in log) != (mode in ("hdr10","scrgb","sdr","implicit")):
+        sys.exit("Unexpected stage in "+mode)
+subprocess.run([sys.executable,"-B",str(Path(__file__).with_name("check_late.py")),*modes],check=True)

@@ -76,6 +76,16 @@ struct Settings
 {
     unsigned generation = 0; // 0 for the built-in defaults, then 1, 2, ... for each read of the file
 
+    bool materialMask = true; // Use available material and effect guides, neutral without them
+    bool secondPass = false;
+    bool preFG = true;
+    float passDetail = 1.0f;
+    float passLight = 0.0f;
+    float passTone = 0.70f;
+    float passStructure = 1.10f;
+    float passIntensity = 1.0f;
+    unsigned lateNR = 0; // research build: probe only, HDR10, scRGB or SDR
+    // An offscreen copy may never be promoted to a write point with an INI override.
     bool enabled = true;       // Enabled: the whole NR pass. 0 = the game runs as if dxgi.dll only forwarded.
     float badgeSeconds = 3.0f; // Badge: the corner square for this many seconds after NR starts; 0 = never.
 

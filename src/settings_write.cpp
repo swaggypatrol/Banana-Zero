@@ -53,6 +53,7 @@ template <typename T> void Tunable(Key* key, const char* name, const ::Tunable<T
 }
 
 const char* const kInputText[] = { "auto", "linear", "tonemapped" };
+const char* const kLateText[] = { "probe", "hdr10", "scrgb", "sdr" };
 const char* const kWhiteText[] = { "exposure", "manual", "scene", "auto" };
 const char* const kPreviewText[] = { "off", "input", "output" };
 const char* const kMenuColourText[] = { "auto", "sdr", "hdr" };
@@ -60,7 +61,7 @@ const char* const kMenuThemeText[] = { "dark", "paper" };
 
 // The keys in the order new lines are added. `wanted` is set for a key whose line should exist: a value away from
 // the default, or a model parameter that is set. Leave room for the colour controls and a few more.
-constexpr unsigned kMaxKeys = 64;
+constexpr unsigned kMaxKeys = 80;
 struct Plan
 {
     Key keys[kMaxKeys];
@@ -133,6 +134,15 @@ Plan MakePlan(const Settings& s)
     AddTunable(&plan, "SkinStructure", s.model.skinStructure);
     AddTunable(&plan, "AutoMask", s.model.autoMask);
     AddTunable(&plan, "MaskBlendMode", s.model.maskBlendMode);
+    AddBool(&plan, "MaterialMask", s.materialMask, d.materialMask);
+    AddBool(&plan, "SecondPass", s.secondPass, d.secondPass);
+    AddBool(&plan, "PreFG", s.preFG, d.preFG);
+    AddFloat(&plan, "PassDetail", s.passDetail, d.passDetail);
+    AddFloat(&plan, "PassLight", s.passLight, d.passLight);
+    AddFloat(&plan, "PassTone", s.passTone, d.passTone);
+    AddFloat(&plan, "PassStructure", s.passStructure, d.passStructure);
+    AddFloat(&plan, "PassIntensity", s.passIntensity, d.passIntensity);
+    AddChoice(&plan, "LateNR", nullptr, s.lateNR, d.lateNR, kLateText, 4);
     AddChoice(&plan, "InputType", nullptr, unsigned(s.inputType), unsigned(d.inputType), kInputText, 3);
     AddChoice(&plan, "WhiteSource", nullptr, unsigned(s.whiteSource), unsigned(d.whiteSource), kWhiteText, 4);
     AddFloat(&plan, "WhiteEV", s.whiteEV, d.whiteEV);

@@ -46,6 +46,7 @@ struct ListStateConstant
 // Everything compute the game has bound on one list since its last Reset.
 struct ListState
 {
+    uint64_t epoch; // a distinct command recording, including resets reusing the same pointer
     bool known;     // seen since a Reset or ClearState, and every call fitted
     ID3D12DescriptorHeap* heaps[2];
     UINT heapCount; // 0: none bound
@@ -74,6 +75,7 @@ struct ListStateCounts
     uint64_t made;   // lists the device made on a table we follow, known from their birth
 };
 void ListStateCount(ListStateCounts* out);
+uint64_t ListStateEpochIfTracked(ID3D12GraphicsCommandList* list);
 
 // Binds `state` on `list` again, after the NR pass bound its own: heaps, then the graphics descriptor tables (the heap
 // change left them undefined), then the compute root signature, its arguments (each run of constants at consecutive offsets in one call) and the

@@ -11,6 +11,7 @@
 // game's ResizeBuffers needs nothing from us: the next present sees the new size and format.
 
 #include "overlay_dx12.h"
+#include "late_sl.h"
 
 #include <windows.h>
 
@@ -1087,6 +1088,7 @@ HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* chain, UINT sync, UINT fla
         return reinterpret_cast<PresentFn>(g.dxgiPresent)(chain, sync, flags);
     }
     ++t_presentDepth;
+    ObservePresentation(chain, flags);
     Draw(chain, flags);
     const HRESULT result = reinterpret_cast<PresentFn>(g.realPresent)(chain, sync, flags);
     --t_presentDepth;
@@ -1102,6 +1104,7 @@ HRESULT STDMETHODCALLTYPE HookPresent1(IDXGISwapChain1* chain, UINT sync, UINT f
         return reinterpret_cast<Present1Fn>(g.dxgiPresent1)(chain, sync, flags, parameters);
     }
     ++t_presentDepth;
+    ObservePresentation(chain, flags);
     Draw(chain, flags);
     const HRESULT result = reinterpret_cast<Present1Fn>(g.realPresent1)(chain, sync, flags, parameters);
     --t_presentDepth;

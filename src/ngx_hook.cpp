@@ -22,6 +22,8 @@
 #include "nr_dx12.h"
 #include "nvsdk_ngx.h"
 #include "nr_ngx_inputs.h"
+#include "late_tags.h"
+#include "late_pair.h"
 
 namespace
 {
@@ -72,6 +74,30 @@ bool StartsWith(const wchar_t* text, size_t length, const wchar_t* prefix)
 bool Equals(const wchar_t* text, size_t length, const wchar_t* name)
 {
     return wcslen(name) == length && StartsWith(text, length, name);
+}
+
+// NVIDIA Streamline's OTA directory uses the same DLL basename for unrelated
+// features. Match only the two SL common model paths, never a filename alone.
+// The loader hands us counted UTF-16 strings. No file I/O or SDK calls here.
+bool StreamlineCommonFromCache(const LdrString& path, const LdrString& name)
+{
+    const size_t n = name.Length / sizeof(wchar_t);
+    if (n < 9 || !StartsWith(name.Buffer,n,L"1B0_") || !Equals(name.Buffer+n-4,4,L".dll")) return false;
+    const auto* s = path.Buffer;
+    const size_t size = path.Length / sizeof(wchar_t);
+    if (!s || size <= n + 2 || s[1] != L':') return false;
+    size_t offset = 2;
+    auto consume = [&](const wchar_t* component) {
+        if (!StartsWith(s+offset,size-offset,component)) return false;
+        offset += wcslen(component);
+        return true;
+    };
+    if (!consume(L"\\ProgramData\\NVIDIA\\NGX\\models\\") ||
+        (!consume(L"sl_common_0\\versions\\") && !consume(L"sl_common_override_0\\versions\\")))
+        return false;
+    const size_t first = offset;
+    while (offset < size && s[offset] >= L'0' && s[offset] <= L'9') ++offset;
+    return first != offset && consume(L"\\files\\") && size-offset == n;
 }
 
 // UTF-8 for the log; paths can hold any character.
@@ -171,14 +197,14 @@ struct Tracked
     std::atomic<unsigned> renderWidth { 0 };
     std::atomic<unsigned> renderHeight { 0 };
     std::atomic<int> createFlags { -1 };
-    std::atomic<int> depthType { -1 };
+    std::atomic<int> depthType { -1 }, roughnessMode { -1 };
 };
 
 // What CreateFeature(SR/RR) was given, as far as we read it.
 struct CreateInfo
 {
     unsigned width = 0, height = 0, outWidth = 0, outHeight = 0;
-    int quality = -1, flags = -1, depthType = -1;
+    int quality = -1, flags = -1, depthType = -1, roughnessMode = -1;
     bool haveSize = false, haveOut = false, haveQuality = false, haveFlags = false;
 };
 
@@ -229,6 +255,7 @@ bool Track(const NVSDK_NGX_Handle* handle, unsigned feature, unsigned id, const 
         slot->renderHeight.store(info.height, std::memory_order_relaxed);
         slot->createFlags.store(info.flags, std::memory_order_relaxed);
         slot->depthType.store(info.depthType, std::memory_order_relaxed);
+        slot->roughnessMode.store(info.roughnessMode, std::memory_order_relaxed);
         slot->handle.store(handle, std::memory_order_release);
         if (slot == &g_tracked[end])
             g_trackedEnd.store(end + 1, std::memory_order_release);
@@ -422,7 +449,10 @@ CreateInfo ReadCreateParameters(const NVSDK_NGX_Parameter* params, bool rr)
     info.flags = NrNgx::Option(params, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags);
     info.haveFlags = info.flags >= 0;
     if (rr)
+    {
         info.depthType = NrNgx::DepthType(params);
+        info.roughnessMode = NrNgx::Option(params, "DLSS.Roughness.Mode");
+    }
     if (!info.haveSize)
         info.width = info.height = 0;
     if (!info.haveOut)
@@ -598,13 +628,19 @@ NVSDK_NGX_Result NVSDK_CONV HookCreateFeature(ID3D12GraphicsCommandList* list, N
     return result;
 }
 
+void ObserveUpscale(unsigned n, void* list);
+
 NVSDK_NGX_Result NVSDK_CONV HookEvaluateFeature(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
                                                 NVSDK_NGX_Parameter* params, PFN_NVSDK_NGX_ProgressCallback callback)
 {
     const auto real = reinterpret_cast<EvaluateFeature>(g_realEvaluate.load(std::memory_order_acquire));
     if (real == nullptr)
         return NVSDK_NGX_Result_FAIL_NotInitialized;
+    const auto* slot = Find(handle);
+    const NrFGToken pending = slot && slot->feature.load(std::memory_order_relaxed)==kFeatureFG
+        ? NrBeforeFG(list,params) : NrFGToken{};
     const NVSDK_NGX_Result result = real(list, handle, params, callback);
+    if (pending.original) NrAfterFG(list,params,pending,result==NVSDK_NGX_Result_Success);
     const Tracked* tracked = OnEvaluate(handle, result, _ReturnAddress());
     // The NR pass: only after the core succeeded, only for the upscalers, on the same command list.
     // Whatever it does, the game gets the core's own result.
@@ -620,7 +656,13 @@ NVSDK_NGX_Result NVSDK_CONV HookEvaluateFeature(ID3D12GraphicsCommandList* list,
                                       tracked->renderWidth.load(std::memory_order_relaxed),
                                       tracked->renderHeight.load(std::memory_order_relaxed),
                                       tracked->createFlags.load(std::memory_order_relaxed),
-                                      tracked->depthType.load(std::memory_order_relaxed) };
+                                      tracked->depthType.load(std::memory_order_relaxed),
+                                      tracked->roughnessMode.load(std::memory_order_relaxed) };
+            static std::atomic<unsigned> seenSr{};
+            const auto no=++seenSr;
+            ObserveUpscale(no,list);
+            if (no <= 3)
+                Log("Late NR: NGX inside matching Streamline scope %d, same command %d", currentSL.valid, currentSL.command == list);
             MenuOnEvaluate(list);
             NrAfterEvaluate(list, params, source);
         }
@@ -683,6 +725,266 @@ struct Intercepted
     const char* name;
     void* hook;
     std::atomic<void*>* real;
+};
+
+// The same graphics adapter handles only Streamline's public render notifications.
+// Always forward the call and result unmodified. No SDK objects survive a notification.
+std::atomic<void*> g_slEval{}, g_slTag{}, g_slFrameTag{};
+
+// Observe even null/cleared bindings and tags embedded in slEvaluateFeature.
+// Keep counters only. Do not retain or dereference an opaque graphics handle here.
+struct SlSurvey
+{
+    std::atomic<unsigned> seen[96]{}, cleared[96]{};
+    std::atomic<unsigned> calls{}, inlineTags{}, bad{}, firstView{};
+    std::atomic<unsigned> reported[96]{}, emptyHud{}, untypedHud{}, unknownHud{};
+    std::atomic<uintptr_t> sampleIdentity{};
+    void Add(const sl::ResourceTag& t, bool cmd, bool local)
+    {
+        if (t.type >= std::size(seen)) { ++bad; return; }
+        const auto* r = t.resource;
+        const bool typed = r && r->structType == sl::Resource::s_structType;
+        const bool known = typed && r->structVersion == 1;
+        const bool zero = r && !r->structVersion && r->structType == sl::StructType{};
+        // Some integrations zero-initialize the SL Resource wrapper. Count this
+        // separately. Never promote a noncanonical record to a writable tag.
+        const unsigned kind = !r ? 0u : known ? (r->native ? 1u : 2u) : zero ? (r->native ? 3u : 4u) : 5u;
+        const bool present = kind == 1;
+        if (local) ++inlineTags;
+        const auto n = ++(present ? seen : cleared)[t.type];
+        if (!(reported[t.type].load(std::memory_order_relaxed) & (1u << kind)) &&
+            !(reported[t.type].fetch_or(1u << kind) & (1u << kind)))
+        {
+            static constexpr const char* labels[] = { "noResource", "valid", "noNative", "zeroHeaderNative",
+                                                      "zeroHeaderEmpty", "unknownHeader" };
+            Log("SL survey: type=%u populated=%u lifecycle=%u cmd=%u inline=%u resourceType=%u state=%u extent=%ux%u binding=%s v=%u idMatch=%u extension=%u",
+                unsigned(t.type), unsigned(present), unsigned(t.lifecycle), unsigned(cmd), unsigned(local),
+                (known || zero) ? unsigned(r->type) : ~0u, (known || zero) ? r->state : ~0u, t.extent.width, t.extent.height,
+                labels[kind], r ? unsigned(r->structVersion) : 0u, unsigned(typed), unsigned(t.next || (r && r->next)));
+        }
+        if (t.type == sl::kBufferTypeHUDLessColor)
+        {
+            if (kind == 3) ++untypedHud;
+            else if (kind == 5) ++unknownHud;
+            else if (!present) ++emptyHud;
+            else if (t.lifecycle == sl::eValidUntilPresent && !local && (n <= 3 || n % 600 == 0))
+                sampleIdentity.store(reinterpret_cast<uintptr_t>(r->native), std::memory_order_release);
+        }
+    }
+    void Batch(const sl::ResourceTag* tags, unsigned count, bool cmd)
+    {
+        ++calls;
+        if (!tags || count > 128) { if (count) ++bad; return; }
+        for (unsigned i = 0; i < count; ++i)
+        {
+            auto& t = tags[i];
+            if (!(t.structType == sl::ResourceTag::s_structType) || t.structVersion != 1) { ++bad; break; }
+            Add(t, cmd, false);
+        }
+    }
+    void Eval(const sl::BaseStructure** inputs, unsigned count, bool cmd, unsigned f)
+    {
+        if (inputs && count <= 128)
+            for (unsigned i = 0; i < count; ++i)
+            {
+                const auto* input = inputs[i];
+                if (input && input->structType == sl::ResourceTag::s_structType && input->structVersion == 1)
+                    Add(*static_cast<const sl::ResourceTag*>(input), cmd, true);
+            }
+        if (f != sl::kFeatureDLSS && f != sl::kFeatureDLSS_RR) return;
+        auto n = ++firstView;
+        if (n != 5 && n % 600) return;
+        Log("SL survey: eval=%u calls=%u inline=%u bad=%u depth=%u MV=%u out=%u hudless=%u clearedHudless=%u uiRGB=%u uiA=%u back=%u",
+            n,calls.load(),inlineTags.load(),bad.load(),seen[sl::kBufferTypeDepth].load(),
+            seen[sl::kBufferTypeMotionVectors].load(),seen[sl::kBufferTypeScalingOutputColor].load(),
+            seen[sl::kBufferTypeHUDLessColor].load(),cleared[sl::kBufferTypeHUDLessColor].load(),
+            seen[sl::kBufferTypeUIColorAndAlpha].load(),seen[sl::kBufferTypeUIAlpha].load(),seen[sl::kBufferTypeBackbuffer].load());
+    }
+};
+SlSurvey survey{};
+void ObserveUpscale(unsigned n, void* list)
+{
+    static std::atomic<unsigned> scoped{}, same{};
+    if(currentSL.valid) { ++scoped; if(currentSL.command == list) ++same; }
+    if(n != 5 && n % 600) return;
+    Log("SL evidence: upscale=%u scoped=%u sameList=%u calls=%u inline=%u invalid=%u depth=%u motion=%u out=%u hudless=%u noncanonicalOrEmpty=%u uiRGB=%u uiA=%u back=%u",
+        n,scoped.load(),same.load(),survey.calls.load(),survey.inlineTags.load(),survey.bad.load(),
+        survey.seen[sl::kBufferTypeDepth].load(),survey.seen[sl::kBufferTypeMotionVectors].load(),
+        survey.seen[sl::kBufferTypeScalingOutputColor].load(),survey.seen[sl::kBufferTypeHUDLessColor].load(),
+        survey.cleared[sl::kBufferTypeHUDLessColor].load(),survey.seen[sl::kBufferTypeUIColorAndAlpha].load(),
+        survey.seen[sl::kBufferTypeUIAlpha].load(),survey.seen[sl::kBufferTypeBackbuffer].load());
+    Log("SL HUD details: valid=%u empty=%u nativeWithoutHeader=%u unrecognized=%u",
+        survey.seen[sl::kBufferTypeHUDLessColor].load(), survey.emptyHud.load(),
+        survey.untypedHud.load(), survey.unknownHud.load());
+}
+void DisplayInfo(IDXGISwapChain* chain, UINT flags)
+{
+    if (!chain || (flags & DXGI_PRESENT_TEST)) return;
+    static std::atomic<unsigned> ticks{};
+    // For a sampled eValidUntilPresent tag compare its opaque value with
+    // each DXGI buffer. The number is never converted back to a pointer,
+    // retained past this event, logged, or used for a rendering decision.
+    auto expected = survey.sampleIdentity.exchange(0, std::memory_order_acq_rel);
+    if (expected)
+    {
+        DXGI_SWAP_CHAIN_DESC d{};
+        if (SUCCEEDED(chain->GetDesc(&d)) && d.BufferCount && d.BufferCount <= 16)
+        {
+            unsigned tested{};
+            bool matched{};
+            for (UINT i = 0; i < d.BufferCount; ++i)
+            {
+                ID3D12Resource* image{};
+                if (SUCCEEDED(chain->GetBuffer(i, IID_PPV_ARGS(&image))) && image)
+                {
+                    ++tested;
+                    matched |= expected == reinterpret_cast<uintptr_t>(image);
+                    image->Release();
+                }
+            }
+            Log("SL swapchain sample: stable HUDLessColor matches=%u checked=%u count=%u format=%u",
+                unsigned(matched), tested, d.BufferCount, unsigned(d.BufferDesc.Format));
+        }
+    }
+    auto n=++ticks;
+    if (n != 1 && n % 1200) return;
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (SUCCEEDED(chain->GetDesc(&desc)))
+        Log("SL screen: present=%u extent=%ux%u DXGI=%u count=%u", n, desc.BufferDesc.Width, desc.BufferDesc.Height,
+            unsigned(desc.BufferDesc.Format), desc.BufferCount);
+}
+
+sl::Result OnSlEvaluate(sl::Feature f, const sl::FrameToken& frame, const sl::BaseStructure** inputs,
+                        uint32_t count, sl::CommandBuffer* cmd)
+{
+    auto real = reinterpret_cast<PFun_slEvaluateFeature*>(g_slEval.load(std::memory_order_acquire));
+    if (!real) return sl::Result::eErrorNotInitialized;
+    survey.Eval(inputs, count, cmd != nullptr, unsigned(f));
+    const auto saved = currentSL;
+    currentSL = ScopeFor(f, frame, inputs, count, cmd);
+    BorrowedSL borrowed{};
+    const auto* parentGuides=inlineGuides;
+    inlineGuides=nullptr;
+    if(currentSL.valid) { InlineGuides(borrowed,inputs,count);inlineGuides=&borrowed; }
+    static std::atomic<unsigned> evaluations{};
+    if (++evaluations <= 4) Log("Late NR: SL eval %u viewport parsed %d frame %u", unsigned(f), currentSL.valid, currentSL.frame);
+    auto result = real(f, frame, inputs, count, cmd);
+    inlineGuides=parentGuides;
+    currentSL = saved;
+    if (f == sl::kFeatureDLSS_NR && result == sl::Result::eOk)
+        NrNativeRendering();
+    return result;
+}
+
+std::atomic<void*> g_slConstants{};
+sl::Result OnSlConstants(const sl::Constants& c, const sl::FrameToken& frame, const sl::ViewportHandle& viewport)
+{
+    auto real = reinterpret_cast<PFun_slSetConstants*>(g_slConstants.load(std::memory_order_acquire));
+    if (!real) return sl::Result::eErrorNotInitialized;
+    auto result=real(c,frame,viewport);
+    static std::atomic<unsigned> logged{};
+    if (++logged<=3)
+        Log("SL constants: type=%u version=%u current=%u frame=%u vp=%u result=%d", unsigned(c.structType==sl::Constants::s_structType),
+            unsigned(c.structVersion),unsigned(c.structType==sl::StructType{}),unsigned(frame),unsigned(viewport),int(result));
+    if (result==sl::Result::eOk && c.structType==sl::Constants::s_structType && c.structVersion>=1 && c.structVersion<=2)
+    {
+        LatePair::Camera cam{unsigned(frame),unsigned(viewport),unsigned(c.structVersion),c.mvecScale.x,c.mvecScale.y,
+                        int(c.depthInverted),int(c.reset),int(c.motionVectorsJittered),int(c.cameraMotionIncluded),
+                        int(c.motionVectors3D),int(c.orthographicProjection),int(c.motionVectorsDilated),true};
+        cam.jitterX=c.jitterOffset.x;cam.jitterY=c.jitterOffset.y;
+        cam.invalidMV=c.motionVectorsInvalidValue;
+        static_assert(sizeof(cam.clip)==sizeof(c.clipToPrevClip));
+        memcpy(cam.clip,&c.clipToPrevClip,sizeof(cam.clip));
+        memcpy(cam.inverse,&c.prevClipToClip,sizeof(cam.inverse));
+        LatePair::Store(cam);
+    }
+    return result;
+}
+
+sl::Result OnSlFrameTag(const sl::FrameToken& frame, const sl::ViewportHandle& viewport,
+                        const sl::ResourceTag* tags, uint32_t count, sl::CommandBuffer* cmd)
+{
+    static std::atomic<unsigned> noted{};
+    if (!noted.exchange(1)) Log("Late NR: frame-based SL tags observed");
+    auto real = reinterpret_cast<PFun_slSetTagForFrame*>(g_slFrameTag.load(std::memory_order_acquire));
+    if (!real) return sl::Result::eErrorNotInitialized;
+    survey.Batch(tags, count, cmd != nullptr);
+    if(cmd)ObserveUIBatch(tags,count,cmd,uint32_t(frame),uint32_t(viewport));
+    SlInputSample sample{};
+    if (cmd && DirectSample(tags, count, sample))
+    {
+        sample.command = cmd;
+        sample.frame = uint32_t(frame);
+        sample.viewport = uint32_t(viewport);
+        NrSampleDirect(sample);
+    }
+    LateTag tag{};
+    if (InspectHudless(tags, count, tag))
+    {
+        tag.command = cmd;
+        tag.frame = uint32_t(frame);
+        tag.viewport = uint32_t(viewport);
+        tag.numbered = true;
+        NrBeforeHudless(tag);
+    }
+    const sl::Result result=real(frame, viewport, tags, count, cmd);
+    if(cmd && result!=sl::Result::eOk)
+        NrUITag({cmd,nullptr,uint32_t(frame),uint32_t(viewport),0,0,0,0,true});
+    return result;
+}
+
+sl::Result OnSlTag(const sl::ViewportHandle& viewport, const sl::ResourceTag* tags, uint32_t count,
+                   sl::CommandBuffer* cmd)
+{
+    static std::atomic<unsigned> noted{};
+    if (!noted.exchange(1)) Log("Late NR: legacy SL tags observed");
+    auto real = reinterpret_cast<decltype(&OnSlTag)>(g_slTag.load(std::memory_order_acquire));
+    if (!real) return sl::Result::eErrorNotInitialized;
+    survey.Batch(tags, count, cmd != nullptr);
+    LateTag tag{};
+    if (InspectHudless(tags, count, tag))
+    {
+        tag.command = cmd;
+        tag.viewport = uint32_t(viewport);
+        NrBeforeHudless(tag);
+    }
+    return real(viewport, tags, count, cmd);
+}
+// The public SL common plugin's DXGI notifications provide identity evidence
+// even when the title does not use the optional overlay. Only forward the calls.
+std::atomic<void*> g_slBeforePresent{}, g_slBeforePresent1{};
+HRESULT SlBeforePresent(IDXGISwapChain* chain, UINT sync, UINT flags, bool& skip)
+{
+    const auto real=reinterpret_cast<decltype(&SlBeforePresent)>(g_slBeforePresent.load());
+    DisplayInfo(chain,flags);
+    if (ObservePresentation(chain, flags)) Log("Late NR: recognized DXGI backbuffer through Streamline Present");
+    return real(chain,sync,flags,skip);
+}
+HRESULT SlBeforePresent1(IDXGISwapChain* chain, UINT sync, UINT flags, DXGI_PRESENT_PARAMETERS* params, bool& skip)
+{
+    const auto real=reinterpret_cast<decltype(&SlBeforePresent1)>(g_slBeforePresent1.load());
+    DisplayInfo(chain,flags);
+    if (ObservePresentation(chain, flags)) Log("Late NR: recognized DXGI backbuffer through Streamline Present1");
+    return real(chain,sync,flags,params,skip);
+}
+std::atomic<void*> g_slLookup{};
+void* SlGraphicsCall(const char* name)
+{
+    using Lookup = void*(*)(const char*);
+    auto get = reinterpret_cast<Lookup>(g_slLookup.load(std::memory_order_acquire));
+    if (!get) return nullptr;
+    auto fn = get(name);
+    if (!fn || !name) return fn;
+    if (!strcmp(name, "slHookPresent")) { g_slBeforePresent.store(fn); return reinterpret_cast<void*>(&SlBeforePresent); }
+    if (!strcmp(name, "slHookPresent1")) { g_slBeforePresent1.store(fn); return reinterpret_cast<void*>(&SlBeforePresent1); }
+    if (!strcmp(name, "slEvaluateFeature")) { g_slEval.store(fn); return reinterpret_cast<void*>(&OnSlEvaluate); }
+    if (!strcmp(name, "slSetConstants")) { g_slConstants.store(fn); return reinterpret_cast<void*>(&OnSlConstants); }
+    if (!strcmp(name, "slSetTagForFrame")) { g_slFrameTag.store(fn); return reinterpret_cast<void*>(&OnSlFrameTag); }
+    if (!strcmp(name, "slSetTag")) { g_slTag.store(fn); return reinterpret_cast<void*>(&OnSlTag); }
+    return fn;
+}
+const Intercepted kSlGraphics[] = {
+    { "slGetPluginFunction", reinterpret_cast<void*>(&SlGraphicsCall), &g_slLookup }
 };
 
 const Intercepted kIntercepted[] = {
@@ -760,20 +1062,24 @@ bool WriteEntry(DWORD* entry, DWORD value)
 // Points the five entries of the core at us. All or nothing: if any step fails the core is left as it was and the
 // game runs without interception. Runs under the loader lock (from the notification or DllMain): only memory calls
 // and the log.
-void PatchCore(BYTE* base, const char* path)
+const BYTE* g_slImage = nullptr;
+void PatchCore(BYTE* base, const char* path, bool slGraphics = false)
 {
+    const auto* entriesToFollow = slGraphics ? kSlGraphics : kIntercepted;
+    const auto count = slGraphics ? std::size(kSlGraphics) : kInterceptedCount;
+    const BYTE*& image = slGraphics ? g_slImage : g_patchedCore;
     AcquireSRWLockExclusive(&g_patchLock);
-    if (g_patchedCore == base)
+    if (image == base)
     {
         ReleaseSRWLockExclusive(&g_patchLock);
         return;
     }
-    if (g_patchedCore != nullptr)
+    if (image != nullptr)
     {
         // Our functions call one core; a second one loaded beside it (from another folder) is left alone.
-        const void* patched = g_patchedCore;
+        const void* patched = image;
         ReleaseSRWLockExclusive(&g_patchLock);
-        Log("not patching %s: another _nvngx.dll is already patched at %p", path, patched);
+        Log("not patching %s: another graphics module is already patched at %p", path, patched);
         return;
     }
 
@@ -793,10 +1099,10 @@ void PatchCore(BYTE* base, const char* path)
             problem = "it has no export table";
     }
     const SIZE_T imageSize = problem == nullptr ? nt->OptionalHeader.SizeOfImage : 0;
-    for (size_t i = 0; i < kInterceptedCount && problem == nullptr; ++i)
+    for (size_t i = 0; i < count && problem == nullptr; ++i)
     {
         const auto* exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + directory->VirtualAddress);
-        entries[i] = FindExport(base, exports, kIntercepted[i].name);
+        entries[i] = FindExport(base, exports, entriesToFollow[i].name);
         original[i] = entries[i] != nullptr ? *entries[i] : 0;
         if (entries[i] == nullptr || original[i] == 0)
             problem = "an export is missing";
@@ -809,12 +1115,12 @@ void PatchCore(BYTE* base, const char* path)
         problem = "no free memory within 2 GB above it";
     if (problem == nullptr)
     {
-        for (size_t i = 0; i < kInterceptedCount; ++i)
+        for (size_t i = 0; i < count; ++i)
         {
             BYTE* trampoline = trampolines + i * kTrampolineSize;
             const BYTE jump[6] = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
             memcpy(trampoline, jump, sizeof jump);
-            memcpy(trampoline + sizeof jump, &kIntercepted[i].hook, sizeof(void*));
+            memcpy(trampoline + sizeof jump, &entriesToFollow[i].hook, sizeof(void*));
             memset(trampoline + sizeof jump + sizeof(void*), 0xCC, kTrampolineSize - sizeof jump - sizeof(void*));
         }
         SYSTEM_INFO system;
@@ -829,12 +1135,12 @@ void PatchCore(BYTE* base, const char* path)
     // The core's own functions, before anything can reach ours.
     if (problem == nullptr)
     {
-        for (size_t i = 0; i < kInterceptedCount; ++i)
-            kIntercepted[i].real->store(base + original[i], std::memory_order_release);
+        for (size_t i = 0; i < count; ++i)
+            entriesToFollow[i].real->store(base + original[i], std::memory_order_release);
     }
 
     size_t written = 0;
-    while (problem == nullptr && written < kInterceptedCount)
+    while (problem == nullptr && written < count)
     {
         if (WriteEntry(entries[written], DWORD(trampolines + written * kTrampolineSize - base)))
             ++written;
@@ -850,17 +1156,22 @@ void PatchCore(BYTE* base, const char* path)
         Log("could not patch %s: %s; the game runs without interception", path, problem);
         return;
     }
-    g_patchedCore = base;
-    g_coreModule.store(base, std::memory_order_release);
+    image = base;
+    if (!slGraphics) g_coreModule.store(base, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_patchLock);
 
-    for (size_t i = 0; i < kInterceptedCount; ++i)
+    for (size_t i = 0; i < count; ++i)
     {
         // Someone else (an overlay, another mod) may have pointed the entry elsewhere before us; we call on to that.
         const bool outside = original[i] >= imageSize;
-        Log("  %s: core+0x%lX -> trampoline %p -> dxgi.dll%s", kIntercepted[i].name, original[i],
+        Log("  %s: core+0x%lX -> trampoline %p -> dxgi.dll%s", entriesToFollow[i].name, original[i],
             static_cast<void*>(trampolines + i * kTrampolineSize),
             outside ? " (the entry already led outside the core; we call on to where it led)" : "");
+    }
+    if (slGraphics)
+    {
+        Log("Late NR: observing public Streamline calls. Already-resolved imports may bypass this path.");
+        return;
     }
     Log("patched _nvngx.dll at %p: its CreateFeature, EvaluateFeature, ReleaseFeature, Shutdown1 and Shutdown now lead "
         "here",
@@ -892,13 +1203,34 @@ VOID CALLBACK OnDllNotification(ULONG reason, const LdrNotification* data, PVOID
     const LdrString& name = *data->BaseDllName;
     const size_t nameLength = name.Length / sizeof(wchar_t);
     const bool core = Equals(name.Buffer, nameLength, kCoreName);
-    if (!core && !StartsWith(name.Buffer, nameLength, L"nvngx") && !StartsWith(name.Buffer, nameLength, L"sl."))
+    const bool common = Equals(name.Buffer, nameLength, L"sl.common.dll") ||
+                        (data->FullDllName && StreamlineCommonFromCache(*data->FullDllName, name));
+    if (!core && !common && !StartsWith(name.Buffer, nameLength, L"nvngx") && !StartsWith(name.Buffer, nameLength, L"sl."))
         return;
 
     char path[MAX_PATH * 3];
     Utf8(data->FullDllName->Buffer, data->FullDllName->Length / sizeof(wchar_t), path, int(std::size(path)));
     if (!core)
     {
+        if (common)
+        {
+            if (reason == kDllLoaded)
+                PatchCore(static_cast<BYTE*>(data->DllBase), path, true);
+            else
+            {
+                AcquireSRWLockExclusive(&g_patchLock);
+                if (g_slImage == data->DllBase)
+                {
+                    g_slImage = nullptr;
+                    g_slEval.store(nullptr);
+                    g_slTag.store(nullptr);
+                    g_slFrameTag.store(nullptr);
+                    for (auto& call : kSlGraphics)
+                        call.real->store(nullptr, std::memory_order_release);
+                }
+                ReleaseSRWLockExclusive(&g_patchLock);
+            }
+        }
         // The DLSS snippets, Streamline's modules: when they come and go shows the game's DLSS set-up.
         Log("%s %s", reason == kDllLoaded ? "loaded" : "unloaded", path);
         return;
@@ -937,6 +1269,8 @@ bool NgxHookStart()
                             reinterpret_cast<LPCWSTR>(&NgxHookStart), &self))
         Log("could not pin dxgi.dll in the process (%lu)", GetLastError());
     Log("watching for %ls", kCoreName);
+    if (const auto sl = GetModuleHandleW(L"sl.common.dll"))
+        PatchCore(reinterpret_cast<BYTE*>(sl), "sl.common.dll", true);
 
     // Normally the game loads the core long after us. If it is already here, anything that took its addresses before
     // now keeps calling the core directly; the log says so, and the calls it still makes through us show how much.

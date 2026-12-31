@@ -52,6 +52,7 @@
 #include <vector>
 
 #include "nvsdk_ngx.h"
+#include "../src/native_ui.h"
 #include "model_config.h"
 
 namespace
@@ -478,7 +479,9 @@ struct Options
     bool tuning = false;
     bool subrects = false;
     bool maskTests = false;
+    bool uiTests = false;
     bool presetTests = false;
+    std::wstring responseDir; // optional static, local HT response sweep
     unsigned preset = 0;
     unsigned maskBlendMode = 0;
     std::wstring dumps; // --tuning's T6: where the frame dumps are; empty: %LOCALAPPDATA%\Banana-Zero\dumps
@@ -518,6 +521,10 @@ bool ParseOptions(int argc, wchar_t** argv, Options* options)
             options->subrects = true;
         else if (arg == L"--mask-tests")
             options->maskTests = true;
+        else if (arg == L"--ui-tests")
+            options->uiTests = true;
+        else if (arg == L"--response-dir" && hasValue)
+            options->responseDir = argv[++i];
         else if (arg == L"--preset-tests")
             options->presetTests = true;
         else if ((arg == L"--preset" || arg == L"--mask-blend") && hasValue)
@@ -1790,6 +1797,8 @@ void MaskTests11(const Model& m, void* handle, NVSDK_NGX_Parameter* p, const Inp
     mask->Release();
 }
 
+#include "native_ui_test.inl"
+#include "response.inl"
 // T12 (--preset-tests): that the preset request reaches the model through the creation block. A feature of its own
 // per request 0, 1 and 2, all at the basic run's size and from the same inputs, against the main feature: requests the
 // version profile resolves to the main feature's weights must give its picture, the others must not.
@@ -2403,7 +2412,7 @@ int wmain(int argc, wchar_t** argv)
         return Fail("usage: nrprobe [--model <path>] [--size WxH] [--evaluates N] [--init N] [--capability]\n"
                     "               [--no-model-shutdown] [--no-core-shutdown] [--nvapi-first] [--tuning]\n"
                     "               [--dumps <folder>] [--subrects] [--preset N] [--mask-blend 0..3] [--mask-tests]\n"
-                    "               [--preset-tests]");
+                    "               [--preset-tests] [--ui-tests]");
     if (options.model.empty())
     {
         const wchar_t* const known[] = { L"D:\\Program Files\\Epic Games\\TheWitcher3\\bin\\x64_dx12\\nvngx_dlssnr.dll",
@@ -2589,6 +2598,12 @@ int wmain(int argc, wchar_t** argv)
             depth[size_t(y) * w + x] = 0.3f + 0.6f * float(y) / float(h);
         }
     }
+    if(!options.responseDir.empty()) {
+        if(options.preset!=1 || options.tuning || options.maskTests || options.subrects ||
+           options.uiTests || options.presetTests || !ResponseFrame(options.responseDir,w,h,colour))
+            return Fail("response: expected independent HT run and an exact RGBA16F input");
+        std::fill(depth.begin(),depth.end(),.5f);
+    }
     ID3D12Resource* colourTexture = MakeTexture(DXGI_FORMAT_R16G16B16A16_FLOAT, w, h, D3D12_RESOURCE_FLAG_NONE,
                                                 D3D12_RESOURCE_STATE_COPY_DEST);
     ID3D12Resource* depthTexture =
@@ -2727,7 +2742,7 @@ int wmain(int argc, wchar_t** argv)
         ++failures;
     }
 
-    if ((options.tuning || options.subrects || options.maskTests || options.presetTests) && failures == 0)
+    if ((!options.responseDir.empty() || options.tuning || options.subrects || options.maskTests || options.presetTests || options.uiTests) && failures == 0)
     {
         Model model;
         model.populate = bzPopulate;
@@ -2742,6 +2757,8 @@ int wmain(int argc, wchar_t** argv)
         basic.depth = depthTexture;
         basic.motion = motionTexture;
         basic.output = outputTexture;
+        if(!options.responseDir.empty() && !ResponseSweep(model,handle,evalBlock,basic,options.responseDir))
+            ++failures;
         if (options.tuning)
         {
             Tuning(model, handle, evalBlock, basic, options.dumps);
@@ -2751,6 +2768,8 @@ int wmain(int argc, wchar_t** argv)
             MaskTests11(model, handle, evalBlock, basic);
         if (options.presetTests)
             PresetTests12(model, handle, evalBlock, basic);
+        if (options.uiTests)
+            NativeTests13(model, handle, evalBlock, basic);
         if (options.subrects)
         {
             if (model.allocate == nullptr)

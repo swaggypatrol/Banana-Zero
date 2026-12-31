@@ -1,5 +1,11 @@
 # Banana-Zero · Pure NR+ 调整指南
 
+**v0.4.0 升级**　关闭游戏后一起替换两个 DLL，保留自己的模型和 `dlssnr.ini`。默认在 SR/RR 之后运行，采用模型默认权重、单遍、50% 高光保护。只在游戏实际输出 HDR10 且模型为 310.9.16.0 时，才建议备份原配置并把 `dlssnr.hdr10.example.ini` 复制为 `dlssnr.ini`。示例选择 HT 单遍、70% 高光保护、区域防闪和后段 HDR10，关闭了启动绿点。
+
+在 **Model** 里把鼠标放到 **Adaptive mask** 上可以查看本帧实际使用的材质和特效信息。**Adaptive (part)** 表示只有部分材质信息，**Effects only** 表示只能保护特效，**Adaptive (n/a)** 灰显时沿用普通 NR。**Auto mask** 单独控制模型的皮肤处理。**Pure NR+ → Adaptive** 单独控制区域防闪。**Pass 2** 默认关闭，打开后可分别控制第二遍的细节和大范围明暗。
+
+**Settings → Preview and diagnostics → NR stage (lab)** 需要与游戏实际输出的 HDR10、scRGB 或 SDR 一致。后段模式优先用通过验证的场景和 UI 数据进行原生 UI 校正，其次使用验证过的 UI 前画面，都不可用时退回 SR/RR。丢失已生效的配对后要等待至少 90 个渲染帧再恢复，切换期间亮度可能有短暂变化。**Pre-FG** 只在匹配到 DLSS-G 输入时共享校正后的画面。
+
 游戏运行 DLSS 时按 **End** 打开菜单。三个选项卡下方都有 **NR on**、**Freeze**、**Split** 和 **A/B original**。先用 **Freeze** 定住画面，再用 **Split** 左右对比。**DLSS share** 调整左侧原画的宽度。点 **A/B original** 可临时查看全屏原画，再点 **Back to NR** 恢复。关闭菜单会解除冻结。
 
 | 选项卡 | 在这里调什么 |

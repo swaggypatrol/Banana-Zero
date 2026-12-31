@@ -32,6 +32,7 @@
 #include "nr_dx12.h"
 
 #include <atomic>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -42,6 +43,9 @@
 #include "build_hash.h"
 #include "freeze.h"
 #include "list_state.h"
+#include "late_sl.h"
+#include "late_pair.h"
+thread_local LateScope currentSL{};
 #include "log.h"
 #include "ngx_hook.h"
 #include "nr_fit_shader.h"
@@ -53,6 +57,11 @@
 #include "nr_stats_shader.h"
 #include "nvsdk_ngx.h"
 #include "nr_ngx_inputs.h"
+#include "material_inputs.h"
+#include "adaptive_inputs.h"
+#include "adaptive_pipeline.h"
+#include "native_ui.h"
+#include "ui_pixels.h"
 #include "settings.h"
 
 namespace
@@ -66,8 +75,12 @@ constexpr unsigned kUav0 = kSrvs;
 constexpr unsigned kUav1 = kSrvs + 1;
 constexpr unsigned kUav2 = kSrvs + 2;
 constexpr unsigned kTable = kSrvs + 3;
-constexpr unsigned kTablesPerFrame = 9;       // encode, composite, dump, preview, meter, dilate, sky, fit, gain
-constexpr unsigned kDescriptorsPerFrame = kTable * kTablesPerFrame;
+#ifdef BZ_CAPTURE
+constexpr unsigned kTablesPerFrame = 20;
+#else
+constexpr unsigned kTablesPerFrame = 17;
+#endif      // + UI pack, live check, guarded display composite
+constexpr unsigned kDescriptorsPerFrame = kTable * kTablesPerFrame + AD_DESCRIPTORS;
 constexpr uint64_t kEvaluatesBetweenCreates = 30; // the driver's feature slots
 constexpr unsigned kMaxCreates = 64;
 constexpr uint64_t kFailuresBeforeOff = 600;  // consecutive model failures before NR stops trying
@@ -443,6 +456,8 @@ struct Nr
     EncodeKey encodeKey;
     DXGI_FORMAT checkedFormat = DXGI_FORMAT_UNKNOWN; // the Output format whose typed UAV loads were checked
     bool typedLoad = false;
+    bool checkedDepth = false;
+    unsigned typedDepth = 0;
 
     Texture proxy;
     Texture modelOutput;
@@ -1021,6 +1036,32 @@ bool Initialise(ID3D12GraphicsCommandList* list)
     return true;
 }
 
+// Query once on the D3D12 device already owned by this renderer. No probes on
+// the game's textures. Drivers without OPTIONS3 stay on the conservative path.
+unsigned SupportedDepthViews()
+{
+    if (!g_nr.device || g_nr.checkedDepth)
+        return g_nr.typedDepth;
+    g_nr.checkedDepth = true;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS3 options{};
+    if (SUCCEEDED(g_nr.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &options, sizeof options)) &&
+        options.CastingFullyTypedFormatSupported)
+    {
+        for (DXGI_FORMAT d : { DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                               DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D16_UNORM })
+        {
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT s{};
+            s.Format = DepthView(d, NrNgx::DepthBit(d));
+            constexpr unsigned required = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD;
+            if (SUCCEEDED(g_nr.device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &s, sizeof s)) &&
+                (unsigned(s.Support1) & required) == required)
+                g_nr.typedDepth |= NrNgx::DepthBit(d);
+        }
+    }
+    Log("NR: typed depth support mask 0x%x (D32=1 D32S8=2 D24S8=4 D16=8)", g_nr.typedDepth);
+    return g_nr.typedDepth;
+}
+
 // Whether the GPU can load the Output's format through a UAV, as the in-place composite does. The formats DLSS
 // outputs are all in D3D12's optional typed-UAV-load set or queried one by one; the answer is logged once per format.
 bool TypedLoadSupported(DXGI_FORMAT view)
@@ -1088,10 +1129,11 @@ bool MakeBuffer(Buffer* buffer, D3D12_HEAP_TYPE type, uint64_t size, const char*
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     const bool readback = type == D3D12_HEAP_TYPE_READBACK;
-    desc.Flags = readback ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const bool upload = type == D3D12_HEAP_TYPE_UPLOAD;
+    desc.Flags = (readback || upload) ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     ID3D12Resource* resource = nullptr;
     HRESULT hr = g_nr.device->CreateCommittedResource(
-        &heap, D3D12_HEAP_FLAG_NONE, &desc, readback ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COMMON,
+        &heap, D3D12_HEAP_FLAG_NONE, &desc, readback ? D3D12_RESOURCE_STATE_COPY_DEST : upload ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COMMON,
         nullptr, IID_PPV_ARGS(&resource));
     if (FAILED(hr))
     {
@@ -1100,9 +1142,9 @@ bool MakeBuffer(Buffer* buffer, D3D12_HEAP_TYPE type, uint64_t size, const char*
         return false;
     }
     void* mapped = nullptr;
-    if (readback)
+    if (readback || upload)
     {
-        const D3D12_RANGE all = { 0, SIZE_T(size) };
+        const D3D12_RANGE all = { 0, upload?0:SIZE_T(size) };
         hr = resource->Map(0, &all, &mapped);
         if (FAILED(hr))
         {
@@ -1768,7 +1810,7 @@ bool EnsureTiming(ID3D12GraphicsCommandList* list)
     }
     D3D12_QUERY_HEAP_DESC heap = {};
     heap.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-    heap.Count = kRing * kTimestamps;
+    heap.Count = kRing * (kTimestamps+2);
     const HRESULT hr = g_nr.device->CreateQueryHeap(&heap, IID_PPV_ARGS(&g_nr.queries));
     if (FAILED(hr))
     {
@@ -1777,7 +1819,7 @@ bool EnsureTiming(ID3D12GraphicsCommandList* list)
             static_cast<unsigned long>(hr));
         return false;
     }
-    if (!MakeBuffer(&g_nr.timingReadback, D3D12_HEAP_TYPE_READBACK, uint64_t(kRing) * kTimestamps * 8,
+    if (!MakeBuffer(&g_nr.timingReadback, D3D12_HEAP_TYPE_READBACK, uint64_t(kRing) * (kTimestamps+2) * 8,
                     "timing readback"))
     {
         g_nr.queries->Release();
@@ -2168,7 +2210,7 @@ NrConstants FrameConstants(const Frame& f, const Settings& s, WhiteSource source
         c.flags |= NR_FLAG_SHOW_SKY;
     if (!LinearHdr(f, s))
         return c; // display-encoded already: the encode is a copy, no white point or shoulder
-    c.flags |= NR_FLAG_LINEAR_HDR;
+    c.flags |= NR_FLAG_LINEAR_HDR | f.displayFlags;
     // The white point, times 2^WhiteEV: the game's pre-exposure over its exposure value, or the
     // scene meter's, which comes as an exposure texture of our own. Either texture divides on the GPU
     // (nr_common.hlsli), so its value never comes back to the CPU.
@@ -2224,7 +2266,18 @@ __declspec(noinline) void LogModelRecovered(uint64_t failures)
     Log("NR: the model evaluates again after %llu failures", static_cast<unsigned long long>(failures));
 }
 
-void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, unsigned feature, bool previewing)
+struct UIWork
+{
+    Texture original{}, coverage{}, packed{}, check{};
+    bool red{};
+    Texture* companion{};
+};
+#include "material.inl"
+#include "second_pass.inl"
+#include "prefg_slots.inl"
+#include "comparison.inl"
+void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, unsigned feature, bool previewing,
+         const UIWork* ui=nullptr)
 {
     const uint64_t frameIndex = g_nr.frame++;
     g_bound = {};
@@ -2239,6 +2292,9 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     const unsigned skyTable = base + 6 * kTable;
     const unsigned fitTable = base + 7 * kTable;
     const unsigned gainTable = base + 8 * kTable;
+    const unsigned uiTable = base + 9 * kTable;
+    const unsigned checkTable = base + 10 * kTable;
+    const unsigned uiOutputTable = base + 11 * kTable;
     const DXGI_FORMAT outputView = ViewFormat(f.outputDesc.Format);
 
     // The GPU time: this frame's timestamps go where the frame kRing back left its own, which are looked at first.
@@ -2255,6 +2311,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     // ModelScale: the model's picture this frame, and a new history when its size changes.
     unsigned modelWidth = f.width, modelHeight = f.height;
     ModelSize(f, s, &modelWidth, &modelHeight);
+    if(ui){modelWidth=f.width;modelHeight=f.height;}
     bool scaled = modelWidth != f.width || modelHeight != f.height;
     if (scaled && !EnsureFit(modelWidth, modelHeight))
     {
@@ -2271,6 +2328,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     if (!meter)
         g_nr.meterFresh = true;
     NrConstants constants = FrameConstants(f, s, source, frameIndex, modelWidth, modelHeight);
+    if(ui)constants.flags|=NR_FLAG_UI_NATIVE|(ui->red?NR_FLAG_UI_RED:0u);
     const bool stabilize = s.adaptive && constants.detail > 0.0f && EnsureLighting();
     if (stabilize)
         constants.flags |= NR_FLAG_STABILIZE | NR_FLAG_STABLE_SCENE;
@@ -2322,7 +2380,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     // What the game's depth adds: the motion vectors dilated by it (DilateMotion), the control mask that sets the sky
     // apart (the sky sliders), the stripes over the sky (ShowSky, in the constants already). Each needs the depth in
     // a format our passes read, the dilation the motion vectors too.
-    const DXGI_FORMAT depthView = DepthView(f.depthDesc.Format);
+    const DXGI_FORMAT depthView = DepthView(f.depthDesc.Format, g_nr.typedDepth);
     const DXGI_FORMAT motionView = MotionView(f.motionDesc.Format);
     if (!g_nr.saidDepth && (s.dilateMotion || SkyWanted(s) || s.showSky))
     {
@@ -2332,9 +2390,10 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     const bool dilate = s.dilateMotion && f.inputs.CanDilate() &&
                         EnsureGuide(&g_nr.dilated, motionView, f.motionWidth, f.motionHeight, &g_nr.dilatedFailed,
                                     "dilated motion vector");
-    const bool sky = SkyWanted(s) && f.inputs.Mask() &&
+    const bool material = MaterialCurrent(f);
+    const bool sky = material || (SkyWanted(s) && f.inputs.Mask() &&
                      EnsureGuide(&g_nr.mask, DXGI_FORMAT_R16G16B16A16_FLOAT, f.guideWidth, f.guideHeight,
-                                 &g_nr.maskFailed, "control mask");
+                                 &g_nr.maskFailed, "control mask"));
     const bool showSky = (constants.flags & NR_FLAG_SHOW_SKY) != 0;
     const bool stableDepth = stabilize && f.inputs.depth != NrDepth::None;
     const bool stableMotion = stabilize && f.inputs.motion == NrMotion::Scaled;
@@ -2375,8 +2434,19 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     else
     {
         const View motionV = stableMotion ? View { f.motion, motionView, true } : none;
+        const View shown = ui ? View{ui->original.resource,ui->original.format} : none;
+        const View packed = ui ? View{ui->packed.resource,ui->packed.format} : none;
+        if(ui)
+        {
+            const View check{ui->check.resource,ui->check.format};
+            const View coverage{ui->coverage.resource,ui->coverage.format};
+            WriteTable(uiTable,{shown,coverage,none,exposureV,none,none,none},packed,nullptr);
+            WriteTable(checkTable,{shown,coverage,frameView,none,none,none,none},check,nullptr);
+            WriteTable(uiOutputTable,{(showSky||stableDepth)?depthV:none,modelV,proxyV,exposureV,check,shown,packed},
+                       frameView,lightingBuffer);
+        }
         WriteTable(compositeTable, { (showSky || stableDepth) ? depthV : none, modelV, proxyV, exposureV,
-                                     motionV, none, none }, frameView, lightingBuffer);
+                                     motionV, shown, packed }, frameView, lightingBuffer);
     }
     if (dumpDue)
         WriteTable(dumpTable, { frameView, modelV, proxyV, exposureV, none, none, none }, none, &g_nr.dump);
@@ -2389,7 +2459,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     if (dilate)
         WriteTable(dilateTable, { depthV, { f.motion, motionView, true }, none, none, none, none, none },
                    { g_nr.dilated.resource, g_nr.dilated.format }, nullptr);
-    if (sky)
+    if (sky && !material)
         WriteTable(skyTable, { depthV, none, none, none, none, none, none }, { g_nr.mask.resource, g_nr.mask.format },
                    nullptr);
     const unsigned groupsX = Groups(f.width, 8);
@@ -2445,6 +2515,19 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     }
     constants.mode = NR_MODE_ENCODE;
     Dispatch(list, g_nr.pipeline, encodeTable, constants, modelX, modelY);
+    if(ui)
+    {
+        NrConstants c=constants;
+        c.mode=NR_MODE_UI_CHECK;
+        Dispatch(list,g_nr.pipeline,checkTable,c,1,1);
+        c.mode=NR_MODE_UI_PACK;
+        Dispatch(list,g_nr.pipeline,uiTable,c,groupsX,groupsY);
+        Transition(&barriers[0],ui->packed.resource,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        Transition(&barriers[1],ui->check.resource,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(2,barriers);
+    }
     if (stats)
     {
         constants.mode = NR_STATS_INPUT;
@@ -2461,7 +2544,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         c.outHeight = f.motionHeight;
         Dispatch(list, g_nr.pipeline, dilateTable, c, Groups(f.motionWidth, 8), Groups(f.motionHeight, 8));
     }
-    if (sky)
+    if (sky && !material)
     {
         NrConstants c = constants;
         c.mode = NR_MODE_SKY;
@@ -2501,6 +2584,13 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         motionBaseX = motionBaseY = 0;
     }
 
+    // 4: do not disturb pass 1 on a pass 2 allocation or capability failure.
+    second.active=false;
+    const bool runTwo=!scaled && EnsureSecond(list,f,s,ui!=nullptr);
+#ifdef BZ_CAPTURE
+    proof.paired=false;
+    const bool matchHT=ui && stabilize && material && adaptiveState.compareReady && !scaled && !runTwo && WantPair(list,f,frameIndex,s);
+#endif
     // 4: the model.
     if (f.reset != 0)
         NoteGameReset(frameIndex);
@@ -2511,6 +2601,16 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     FillEvaluate(g_nr.evalParams, f, modelWidth, modelHeight, depth, depthBaseX, depthBaseY, motion, motionBaseX,
                  motionBaseY, reset);
     FillMask(g_nr.evalParams, sky ? &g_nr.mask : nullptr);
+    // T13 verifies both direct inputs. For other supported mask formats,
+    // supply normalized FP16 alpha in our packed, read-only backbuffer proxy.
+    if(ui)
+    {
+        const auto fmt=ui->coverage.format;
+        const bool channel=ui->red && (fmt==DXGI_FORMAT_R8_UNORM || fmt==DXGI_FORMAT_R16_FLOAT);
+        const bool rgba=!ui->red && (fmt==DXGI_FORMAT_R8G8B8A8_UNORM || fmt==DXGI_FORMAT_R16G16B16A16_FLOAT);
+        ModelSetUI(g_nr.evalParams,{ui->packed.resource,channel?ui->coverage.resource:nullptr,
+                   channel?nullptr:rgba?ui->coverage.resource:ui->packed.resource,modelWidth,modelHeight,true});
+    }
     const ModelSkyMask skyMask { sky, s.skyStructure };
     ModelFillTunables(g_nr.evalParams, g_nr.model, s.model, skyMask);
     if (g_nr.model.MaskBlend())
@@ -2526,6 +2626,27 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     if (timing)
         list->EndQuery(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps + 1);
     const int result = g_nr.bridge.evaluate(list, g_nr.handle, g_nr.evalParams, nullptr);
+#ifdef BZ_CAPTURE
+    if(matchHT && result==NVSDK_NGX_Result_Success)
+    {
+        auto* ep=g_nr.evalParams;
+        ep->Set("DLSSNR.Output",proof.ht.resource);
+        if(!proof.control)
+        {
+            LegacyView(list,true);
+            FillMask(ep,&adaptiveState.legacy);
+        }
+        const int htResult=g_nr.bridge.evaluate(list,proof.handle,ep,nullptr);
+        if(!proof.control)LegacyView(list,false);
+        ep->Set("DLSSNR.Output",g_nr.modelOutput.resource);
+        FillMask(ep,&g_nr.mask);
+        ModelFillTunables(ep,g_nr.model,s.model,skyMask);
+        proof.paired=htResult==NVSDK_NGX_Result_Success;
+        if(!proof.paired){proof.failed=true;Log("Review: HT failed 0x%08X",unsigned(htResult));}
+        else proof.warm=reset?1u:proof.warm+1;
+    }
+#endif
+    if(ui) ModelSetUI(g_nr.evalParams,{});
     g_bound = {}; // the model bound its own
     if (timing)
         list->EndQuery(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps + 2);
@@ -2543,6 +2664,8 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         Transition(&barriers[count++], g_nr.dump.resource, D3D12_RESOURCE_STATE_COMMON,
                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     list->ResourceBarrier(count, barriers);
+    const bool layered=delivered && runTwo &&
+        SecondRun(list,f,s,ui,constants,base,reset!=0,sky,frameIndex);
     if (fit)
     {
         Dispatch(list, g_nr.fitPipeline, fitTable, constants, modelX, modelY);
@@ -2600,6 +2723,33 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
             g_nr.adaptiveDepth = stableDepth;
             g_nr.adaptiveMotion = stableMotion;
             g_nr.renderScale = f.inputs.renderScale;
+#ifdef BZ_CAPTURE
+            if(proof.paired)
+            {
+                constexpr auto uavHT=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                constexpr auto srvHT=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                LayerBarrier(list,proof.ht.resource,uavHT,srvHT);
+                LayerBarrier(list,proof.lighting.resource,D3D12_RESOURCE_STATE_COMMON,uavHT);
+                const View mvHT=stableMotion?View{f.motion,motionView,true}:none;
+                const View shownHT{ui->original.resource,ui->original.format};
+                const View packedHT{ui->packed.resource,ui->packed.format};
+                const View checkHT{ui->check.resource,ui->check.format};
+                const View outHT{proof.ht.resource,proof.ht.format};
+                const View depthHT=(showSky||stableDepth)?depthV:none;
+                const unsigned statsHT=base+17*kTable;
+                proof.altTable=base+18*kTable;
+                proof.maskTable=base+19*kTable;
+                WriteTable(statsHT,{depthHT,outHT,proxyV,exposureV,mvHT,shownHT,packedHT},frameView,&proof.lighting);
+                WriteTable(proof.altTable,{depthHT,outHT,proxyV,exposureV,checkHT,shownHT,packedHT},frameView,&proof.lighting);
+                NrConstants ch=c;
+                Dispatch(list,g_nr.statsPipeline,statsHT,ch,1,1);
+                UavBarrier(&barriers[0],proof.lighting.resource);
+                list->ResourceBarrier(1,barriers);
+                ch.mode=NR_STATS_REGIONS;
+                Dispatch(list,g_nr.statsPipeline,statsHT,ch,ch.lightCols,ch.lightRows);
+                list->ResourceBarrier(1,barriers);
+            }
+#endif
             Dispatch(list, g_nr.statsPipeline, compositeTable, c, 1, 1);
             UavBarrier(&barriers[0], g_nr.lighting.resource);
             list->ResourceBarrier(1, barriers);
@@ -2615,7 +2765,35 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         }
         constants.mode = NR_MODE_COMPOSITE;
         constants.badgeSize = LogClock() < g_nr.badgeUntil ? g_nr.badgeSize : 0;
-        Dispatch(list, g_nr.pipeline, compositeTable, constants, groupsX, groupsY);
+        unsigned finalTable=ui ? uiOutputTable : compositeTable;
+        if (layered)
+        {
+            finalTable=base+14*kTable;
+            const View bands={second.layers.resource,second.layers.format};
+            const View check=ui ? View{ui->check.resource,ui->check.format}:none;
+            const View shown=ui ? View{ui->original.resource,ui->original.format}:none;
+            const View packed=ui ? View{ui->packed.resource,ui->packed.format}:none;
+            WriteTable(finalTable,{(showSky||stableDepth)?depthV:none,modelV,proxyV,ui?bands:exposureV,
+                check,shown,ui?packed:bands},frameView,lightingBuffer);
+            SetLayerMix(constants,s.passDetail,s.passLight);
+        }
+        if (ui && ui->companion)
+        {
+            constants.reserved|=NR_SHARE_SCENE;
+            WriteTextureUav(finalTable+kUav2,ui->companion->resource,ui->companion->format);
+        }
+        RenderComparisons(list,ui,f,constants,finalTable,groupsX,groupsY);
+#ifdef BZ_CAPTURE
+        if(proof.paired)
+        {
+            LayerBarrier(list,proof.ht.resource,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            LayerBarrier(list,proof.lighting.resource,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
+        }
+#endif
+        Dispatch(list, g_nr.pipeline, finalTable, constants, groupsX, groupsY);
+        if (layered)
+            LayerBarrier(list,second.layers.resource,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         constants.badgeSize = 0;
         if (stabilize && stats && logStats)
         {
@@ -2702,6 +2880,12 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
 
     // 7: back to how they arrived (Output already is).
     count = 0;
+    if(ui)
+        Transition(&barriers[count++],ui->check.resource,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if(ui)
+        Transition(&barriers[count++],ui->packed.resource,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Transition(&barriers[count++], g_nr.proxy.resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Transition(&barriers[count++], g_nr.modelOutput.resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -3153,11 +3337,21 @@ void StartWorker()
 // way round); the menu holds the lock only to copy it out.
 SRWLOCK g_statusLock = SRWLOCK_INIT;
 NrStatusState g_status = {};
+// Written only under g_lock. These are observations, never authority to write.
+struct LateObservation
+{
+    double when{-10};
+    unsigned candidate{};
+    uint64_t owner{};
+    const char* reason{};
+} lateInfo;
 
 struct Evaluation
 {
     Frame frame;
     NrBlock block = NrBlock::None;
+    unsigned lateStage{};
+    unsigned uiRole{};
     Settings settings;
 };
 
@@ -3216,6 +3410,19 @@ void PublishStatus(const Evaluation& current, unsigned feature, Skip skip)
                          g_status.inputs.inferredMotion != inputs.inferredMotion || g_status.inputs.preExposure != inputs.preExposure ||
                          g_status.inputs.texture != inputs.texture || g_status.inputs.badTexture != inputs.badTexture;
     g_status.observed = true;
+    const bool recent = now - lateInfo.when < 0.5 && lateInfo.owner == g_nr.sourceId.load();
+    g_status.lateStage = live ? current.lateStage : 0;
+    g_status.uiRole = live ? current.uiRole : 0;
+    g_status.materialAvailable=f.materialAvailable;
+    g_status.adaptiveFlags=live && MaterialCurrent(f)?f.adaptiveFlags:0;
+    g_status.adaptiveFX=f.adaptiveFX;
+    g_status.materialUsed=live && MaterialCurrent(f)?f.materialUsed:0;
+    g_status.secondActive=live && second.active;
+    g_status.secondFailed=second.failed;
+    g_status.preFGSeen=fg.recent;
+    g_status.preFGUsed=fg.recent && fg.current && fg.lastUsed+3>=fg.current && fg.lastUsed;
+    g_status.lateCandidate = recent ? lateInfo.candidate : 0;
+    g_status.stageNote = recent && lateInfo.reason ? lateInfo.reason : "No matching HUD-less tag";
     g_status.pending = skip == kSkipCreated || skip == kSkipWaiting || skip == kSkipInFlight || skip == kSkipState;
     g_status.inputs = inputs;
     g_status.block = block;
@@ -3282,6 +3489,8 @@ bool IdleAtZero(const Settings& s, bool previewing)
            !g_nr.dumpWanted.load(std::memory_order_relaxed);
 }
 
+#include "late_impl.inl"
+
 // Under the lock: everything after the cheap checks.
 // `game` is filled with what the game has bound on `list` before anything is recorded into it, and `*captured` set;
 // the caller then ends the recording with a marker, and binds the game's state again if `*bound` (we or the model
@@ -3313,7 +3522,8 @@ Skip Evaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* params, cons
     if (g_nr.preview.resource != nullptr && !previewing)
         DropPreview();
     Frame& frame = current.frame;
-    current.block = NrNgx::Read(params, source, frame, [](ID3D12Resource* resource) { return resource->GetDesc(); });
+    current.block = NrNgx::Read(params, source, frame, [](ID3D12Resource* resource) { return resource->GetDesc(); },
+                                SupportedDepthViews());
     switch (current.block)
     {
     case NrBlock::None: break;
@@ -3440,13 +3650,94 @@ Skip Evaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* params, cons
         g_nr.guideGap = false;
         NoteReset(kResetBackOn);
     }
+    MaterialPrepare(list,params,source,frame,s,frozen);
+    if (LatePrepare(list, *game, current, source, previewing))
+        return kSkipNone;
     Run(list, frame, s, source.feature, previewing);
     return kSkipNone;
 }
 } // namespace
 
+#include "ui_entry.inl"
+#include "prefg_entry.inl"
+void NrSampleDirect(const SlInputSample& sample)
+{
+    if (!sample.command || (!sample.hud && !sample.back) || !TryAcquireSRWLockExclusive(&g_lock)) return;
+    if (g_nr.device && g_nr.ready && !g_nr.off.load() && direct.serial)
+    {
+        static unsigned n{}, b{}, oldFrame{}, oldSerial{}, oldView{}, consecutive{}, sameRecording{}, tracked{};
+        const bool hud = sample.hud != nullptr;
+        const unsigned count = hud ? ++n : ++b;
+        const bool same = direct.command == reinterpret_cast<uintptr_t>(sample.command);
+        const auto epoch = ListStateEpochIfTracked(static_cast<ID3D12GraphicsCommandList*>(sample.command));
+        const bool sameRecord = same && epoch && epoch == direct.epoch;
+        if (hud)
+        {
+            if (n > 1 && sample.frame == oldFrame + 1u && sample.viewport == oldView &&
+                direct.serial == oldSerial + 1u) ++consecutive;
+            if (sameRecord) ++sameRecording;
+            if (epoch) ++tracked;
+            oldFrame = sample.frame;
+            oldView = sample.viewport;
+            oldSerial = direct.serial;
+            if (!currentSL.valid && !pair.eligible)
+                lateInfo = { LogClock(), 0, g_nr.sourceId.load(), "HUD-less tag lacks a verified SR/RR recording" };
+        }
+        PairProcess(sample,epoch);
+        if (count <= 5 || count % 600 == 0)
+        {
+            D3D12_RESOURCE_DESC d{};
+            // Only query the public D3D12 texture interface on a known D3D12
+            // recording, synchronously, and release all references immediately.
+            if (epoch)
+            {
+                ID3D12Resource* image{};
+                auto* r = static_cast<IUnknown*>(hud ? sample.hud : sample.back);
+                if (SUCCEEDED(r->QueryInterface(IID_PPV_ARGS(&image))) && image)
+                {
+                    ID3D12Device* device{};
+                    if (SUCCEEDED(image->GetDevice(IID_PPV_ARGS(&device))) && device)
+                    {
+                        if (device == g_nr.device) d = image->GetDesc();
+                        device->Release();
+                    }
+                    image->Release();
+                }
+            }
+            Log("SL direct %s: n=%u frame=%u vp=%u tags=%u rr=%u extent=%ux%u state=%u tracked=%u sameList=%u sameRecording=%u sameThread=%u depthMatch=%u mvMatch=%u outputMatch=%u backMatch=%u",
+                hud ? "hud" : "back", count, sample.frame, sample.viewport, sample.count, direct.serial,
+                sample.width, sample.height, sample.state, unsigned(epoch != 0), unsigned(same), unsigned(sameRecord),
+                unsigned(direct.thread == GetCurrentThreadId()), unsigned(sample.depth && sample.depth == direct.depth),
+                unsigned(sample.motion && sample.motion == direct.motion), unsigned(reinterpret_cast<uintptr_t>(sample.hud) == direct.output),
+                unsigned(sample.back && sample.hud == sample.back));
+            Log("SL direct texture: kind=%s DXGI=%u size=%ux%u flags=%u samples=%u SR=%ux%u hudTotal=%u consecutive=%u tracked=%u sameRecording=%u",
+                hud ? "hud" : "back", unsigned(d.Format), unsigned(d.Width), d.Height, unsigned(d.Flags),
+                d.SampleDesc.Count, direct.width, direct.height, n, consecutive, tracked, sameRecording);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+void NrBeforeHudless(const LateTag& tag)
+{
+    static std::atomic<unsigned> seen{};
+    const auto n = ++seen;
+    if (n <= 3 || n % 600 == 0)
+        Log("Late NR: HUDLessColor #%u frame-tag %d viewport %u extent %ux%u state %u volatile %d cmd %d same-backbuffer %d UI %d",
+            n, tag.numbered, tag.viewport, tag.width, tag.height, tag.state, tag.volatileNow, tag.command != nullptr,
+            tag.backbuffer, tag.ui);
+    if (!TryAcquireSRWLockExclusive(&g_lock)) return;
+    if (!pair.eligible || !tag.numbered || pair.lastHud!=direct.serial || tag.frame!=pair.frame || tag.viewport!=pair.view)
+        LateRecord(tag);
+    ReleaseSRWLockExclusive(&g_lock);
+}
+void NrNativeRendering()
+{
+    if (!nativeNR.exchange(true)) Log("Late NR: native DLSS NR already applied; standing down");
+}
 void NrAfterEvaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* params, const NrSource& source)
 {
+    if (nativeNR.load()) return;
     if (g_nr.off.load(std::memory_order_acquire))
     {
         g_nr.skipped[kSkipOff].fetch_add(1, std::memory_order_relaxed);
@@ -3469,7 +3760,16 @@ void NrAfterEvaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* param
         if (g_nr.markers.resource != nullptr && !MarkRecording(list) && !g_nr.off.load(std::memory_order_relaxed))
             Off("the game's command list cannot write a completion marker (no ID3D12GraphicsCommandList2)");
     }
-    if (skip != kSkipOtherSource)
+    if (skip != kSkipOtherSource && skip != kSkipNone)
+    {
+        if(uic.watching || uic.ready || uic.on) UIInvalidate("SR/RR unavailable");
+        LatePair::Begin();
+        if (pair.eligible) { PairLose(nullptr); pair.eligible=false; }
+        late.valid = late.deferred = false;
+        late.run = 0;
+        if (late.previous) { late.previous = false; g_nr.guideGap = true; }
+    }
+    if (skip != kSkipOtherSource && !(skip == kSkipNone && (late.deferred || pair.prepared || uic.on)))
         PublishStatus(current, source.feature, skip);
     ReleaseSRWLockExclusive(&g_lock);
     if (skip != kSkipNone)
@@ -3478,11 +3778,18 @@ void NrAfterEvaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* param
 
 void NrSourceReleased(unsigned id)
 {
-    // No lock: this may run while the render thread is inside NR, and must not wait for it.
+    // Never wait for the render thread during a source release.
     uint64_t expected = id;
     if (!g_nr.sourceId.compare_exchange_strong(expected, kNoSource, std::memory_order_relaxed))
         return;
     FreezeRequest(false);
+    if (TryAcquireSRWLockShared(&g_lock))
+    {
+        if (pair.owner==id && pair.total)
+            Log("SL pair summary: matched=%u applied=%u drops=%u samples=%u exact=%u peakCode=%u protected=%u changedPeaks=%u alphaError=%u",
+                pair.total,pair.applied,pair.drops,pair.tests,pair.exact,pair.peakCode,pair.protectedPixels,pair.changedPeaks,pair.alphaErrors);
+        ReleaseSRWLockShared(&g_lock);
+    }
     Log("NR: the DLSS handle it followed (#%u) was released; the next SR/RR handle takes over", id);
 }
 
@@ -3493,6 +3800,11 @@ namespace
 unsigned ReleaseEverything()
 {
     unsigned released = 0;
+    Log("Pass2 totals: %llu successful evaluations, errors=%u",second.calls,second.errors);
+    RetireSecond();
+    CloseFG();
+    CloseComparisons();
+    AdaptiveClose();
     for (void* feature : { g_nr.handle, g_nr.otherPreset })
     {
         if (feature != nullptr)
@@ -3512,7 +3824,9 @@ unsigned ReleaseEverything()
     g_nr.parked.clear();
     Texture* const textures[] = { &g_nr.proxy, &g_nr.modelOutput, &g_nr.depthClone, &g_nr.motionClone, &g_nr.preview,
                                   &g_nr.scene, &g_nr.dilated,     &g_nr.mask,       &g_nr.slope,       &g_nr.value,
-                                  &g_nr.raw };
+                                  &g_nr.raw, &late.colour, &late.depth, &late.motion,
+                                  &uic.scene,&uic.depth,&uic.motion,&uic.work.original,&uic.work.coverage,
+                                  &uic.work.packed,&uic.work.check };
     for (Texture* t : textures)
     {
         if (t->resource != nullptr)
@@ -3535,6 +3849,10 @@ void ReleaseBuffers()
     DropBuffer(&g_nr.stats);
     DropBuffer(&g_nr.statsReadback);
     DropBuffer(&g_nr.timingReadback);
+    DropBuffer(&pair.trial.read);
+    UIShutdown();
+    pair={};
+    LatePair::Begin();
     DropBuffer(&g_nr.markers);
     g_nr.statsPending = false;
     int state = kDumpReady;
@@ -3708,6 +4026,8 @@ bool NrStatus(NrStatusState* out)
     {
         out->block = NrBlock::Source;
         out->inputs = {};
+        out->uiRole = out->lateStage = out->lateCandidate = 0;
+        out->stageNote = nullptr;
         out->adaptive = out->adaptiveDepth = out->adaptiveMotion = out->haveTiming = false;
     }
     ReleaseSRWLockShared(&g_statusLock);

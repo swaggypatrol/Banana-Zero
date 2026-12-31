@@ -58,6 +58,25 @@
 #define NR_MODE_DUMP_AFTER 4  // frame dump, after the composite: the result
 #define NR_MODE_DILATE 5      // the game's motion vectors -> the same, dilated by depth (DilateMotion)
 #define NR_MODE_SKY 6         // the game's depth -> the control mask: the sky sliders on the sky, 1 elsewhere
+#define NR_MODE_UNCOVER 9 // restore scene RGB from UI-corrected pass one
+#define NR_MODE_LAYERS 10 // extract only the second model's change
+#define NR_MODE_MAT_VIEW 12 // diagnostic plane, called only in BZ_CAPTURE
+#define NR_MODE_MATERIAL 11 // derive an external ControlMask from validated current-evaluation RR guides
+#define NR_MAT_DIFFUSE 1u
+#define NR_MAT_SPECULAR 2u
+#define NR_MAT_NORMALS 4u
+#define NR_MAT_ROUGHNESS 8u
+#define NR_MAT_PACKED 16u
+#define NR_MAT_UNSIGNED 32u
+#define NR_MAT_HIT 64u
+#define NR_MAT_SSS 128u
+#define NR_MAT_DEPTH 256u
+#define NR_MAT_EFFECT 512u
+#define NR_MAT_PRIMARY (NR_MAT_DIFFUSE | NR_MAT_SPECULAR | NR_MAT_NORMALS | NR_MAT_ROUGHNESS)
+#define NR_COMBINE_LAYERS 1u // composite-only bits of reserved
+#define NR_SHARE_SCENE 2u
+#define NR_MODE_UI_PACK 7     // pack display backbuffer proxy and coverage into an FP16 texture
+#define NR_MODE_UI_CHECK 8    // same-frame correspondence check, before any display writes
 
 // nr_stats.hlsl
 #define NR_STATS_CLEAR 0 // zero the statistics buffer and stamp the frame number into both ends
@@ -101,6 +120,11 @@
 #define NR_FLAG_NR_SKY 0x1000000     // keep the model's sky and stabilise only NR's relative lighting
 #define NR_FLAG_LINEAR_DEPTH 0x2000000   // view-space distance, no device far plane
 #define NR_FLAG_RELATIVE_DEPTH 0x4000000 // direction unknown, separate layers without a sky test
+#define NR_FLAG_LATE_PQ 0x8000000
+#define NR_FLAG_LATE_SCRGB 0x10000000
+#define NR_FLAG_LATE_HDR (NR_FLAG_LATE_PQ | NR_FLAG_LATE_SCRGB)
+#define NR_FLAG_UI_NATIVE 0x20000000u
+#define NR_FLAG_UI_RED 0x40000000u
 #define NR_DEPTH_NO_SKY (NR_FLAG_LINEAR_DEPTH | NR_FLAG_RELATIVE_DEPTH)
 
 // Additional scalar history in the exposure UAV. Read back only with periodic statistics.

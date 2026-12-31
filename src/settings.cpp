@@ -220,6 +220,21 @@ bool ParseKey(const char* value, unsigned* out) { return KeyFromName(value, out)
 bool Apply(Settings* s, const char* key, const char* value, const char** problem)
 {
     *problem = nullptr;
+    if (_stricmp(key, "MaterialMask") == 0) return ParseBool(value, &s->materialMask);
+    if (_stricmp(key, "SecondPass") == 0) return ParseBool(value, &s->secondPass);
+    if (_stricmp(key, "PreFG") == 0) return ParseBool(value, &s->preFG);
+    if (_stricmp(key, "PassDetail") == 0) return ParseRange(value, 0.0f, 1.6f, &s->passDetail, problem);
+    if (_stricmp(key, "PassLight") == 0) return ParseRange(value, 0.0f, 1.0f, &s->passLight, problem);
+    if (_stricmp(key, "PassTone") == 0) return ParseRange(value, 0.0f, 1.5f, &s->passTone, problem);
+    if (_stricmp(key, "PassStructure") == 0) return ParseRange(value, 0.0f, 1.5f, &s->passStructure, problem);
+    if (_stricmp(key, "PassIntensity") == 0) return ParseRange(value, 0.0f, 1.0f, &s->passIntensity, problem);
+    if (_stricmp(key, "LateNR") == 0)
+    {
+        static const char* const names[] = { "probe", "hdr10", "scrgb", "sdr" };
+        static const unsigned values[] = { 0, 1, 2, 3 };
+        return ParseChoice(value, names, values, &s->lateNR);
+    }
+
     if (_stricmp(key, "Enabled") == 0)
         return ParseBool(value, &s->enabled);
     if (_stricmp(key, "Badge") == 0)

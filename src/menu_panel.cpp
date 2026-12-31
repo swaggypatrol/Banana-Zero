@@ -16,6 +16,8 @@
 #include "menu_model.h"
 #include "menu_style.h"
 #include "nr_dx12.h"
+#include "nr_shared.h"
+#include "adaptive_shared.h"
 #include "overlay_dx12.h"
 #include "settings.h"
 #include "settings_write.h"
@@ -532,6 +534,9 @@ InputMessage InputSummary(const MenuModel& m, const NrStatusState& st, bool have
     if (i.maskFailed || i.dilateFailed || i.previewFailed)
         return { "Reduced", i.maskFailed ? "Sky control mask unavailable" :
                             i.dilateFailed ? "Motion dilation unavailable" : "Preview unavailable", MenuTone::Attention };
+    if (st.lateStage)
+        return { st.uiRole ? "Native UI" : "Pre-UI", st.lateStage == 1 ? "HDR10 after tone mapping" :
+                           st.lateStage == 2 ? "scRGB after tone mapping" : "SDR after tone mapping", MenuTone::Info };
     if (st.linear && i.meterFailed && (m.draft.whiteSource == WhiteSource::Scene ||
         (m.draft.whiteSource == WhiteSource::Auto && !i.texture) || st.white == WhiteSource::Manual) &&
         m.draft.whiteSource != WhiteSource::Manual)
@@ -675,8 +680,17 @@ void Diagnostics(const NrStatusState& st, bool have)
                     i.jittered ? " (jittered)" : "");
         const char* range = i.range == NrRange::Flag ? "DLSS flag" : i.range == NrRange::Override ?
                             "INI override" : i.range == NrRange::ExposureHint ? "inferred" : "assumed";
-        ImGui::Text("%s (%s)   White   %s", st.linear ? "Linear HDR" : "Display input", range,
-                    st.linear ? NrWhiteName(i, st.white) : "Not used");
+        if (st.lateStage)
+            ImGui::Text("After tone mapping   %s   %s", st.lateStage == 1 ? "HDR10 / PQ" :
+                        st.lateStage == 2 ? "scRGB" : "SDR", !st.uiRole ? "Pre-UI" :
+                        st.preFGUsed ? "Native UI + Pre-FG" :
+                        st.uiRole==69 ? "Native UICorrection / UIAlpha" : "Native UICorrection / UI RGBA");
+        else
+        {
+            ImGui::Text("%s (%s)   White   %s", st.linear ? "Linear HDR" : "Display input", range,
+                        st.linear ? NrWhiteName(i, st.white) : "Not used");
+            if (st.stageNote) ImGui::TextDisabled("SR/RR   %s", st.stageNote);
+        }
     }
     ImGui::TextDisabled("Frames %llu   Failed %llu   Model builds %u", static_cast<unsigned long long>(st.frames),
                         static_cast<unsigned long long>(st.failed), st.creates);
@@ -700,7 +714,8 @@ void SkyAutoMask(Settings& d, const NrStatusState& st, bool* commit)
     if (!st.model.MaskBlend())
         return;
     ModelSettings& mm = d.model;
-    const ModelSkyMask sky { st.inputs.Mask() && (d.skyTone != 1.0f || d.skyStructure != 1.0f), d.skyStructure };
+    const ModelSkyMask sky { (d.materialMask && st.materialUsed) ||
+        (st.inputs.Mask() && (d.skyTone != 1.0f || d.skyStructure != 1.0f)), d.skyStructure };
     const char* const names[] = { "Auto", "Sky only", "Average", "Keep the lower", "Keep the higher" };
     int v = mm.maskBlendMode.set ? int(mm.maskBlendMode.value <= 3 ? mm.maskBlendMode.value : 0) + 1 : 0;
     if (ComboBox("MaskBlendMode", "Mask blend", &v, names, 5))
@@ -831,6 +846,14 @@ void HdrInput(Settings& d, const NrStatusState& st, bool have, bool& commit)
         return;
     }
     const NrInputs& i = st.inputs;
+    if (st.lateStage)
+    {
+        ImGui::TextDisabled("Display HDR   Model reference white 203 nits");
+        commit |= Float("Shoulder", "Shoulder", &d.shoulder, 0.50f, 0.95f, 46, false, g_defaults.shoulder, "%.2f");
+        Explain("Controls the model input only. Game exposure and your original white settings are preserved.");
+        ImGui::EndDisabled();
+        return;
+    }
     const bool game = have && i.GameWhite();
     const char* const whites[] = { game ? "Game exposure" : "Game exposure (unavailable)", "Manual",
                                    i.meterFailed ? "Scene meter (unavailable)" : "Scene meter", "Auto" };
@@ -877,15 +900,72 @@ bool ModelPage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
     commit |= TunableFloat("Intensity", "Intensity", &mm.intensity, 0, 1, 21, 1, "%.2f");
     commit |= TunableFloat("LocalTone", "Local tone", &mm.localTone, 0, 1.5f, 25, 1, "%.2f");
     commit |= TunableFloat("LocalStructure", "Local structure", &mm.localStructure, 0, 1.5f, 25, 1, "%.2f");
+    ImGui::Separator();
+    const unsigned mat=st.materialAvailable;
+    const bool hasGuides=(mat&(NR_MAT_PRIMARY|NR_MAT_EFFECT))!=0;
+    const bool legacyAuto=ModelAutoMaskOn(mm) && !st.model.MaskBlend() && d.skyTone==1.f && d.skyStructure==1.f;
+    const bool blocked=!hasGuides || legacyAuto || st.inputs.maskFailed;
+    const bool partial=(mat&NR_MAT_PRIMARY)!=NR_MAT_PRIMARY;
+    const char* materialLabel=blocked?"Adaptive (n/a)###MaterialMask":
+        !(mat&NR_MAT_PRIMARY)?"Effects only###MaterialMask":
+        partial?"Adaptive (part)###MaterialMask":"Adaptive mask###MaterialMask";
+    ImGui::BeginDisabled(blocked);
+    commit |= Bool("MaterialMask", materialLabel, &d.materialMask, def.materialMask);
+    if(blocked) Explain(legacyAuto?"Disable Auto mask to use external guides on this model.":
+        st.inputs.maskFailed?"No writable mask. Using normal NR.":"No usable material or effect guides on this evaluation. Regular NR is unchanged.");
+    else if(ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal|ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Adaptive mask / %s\nMaterial:%s%s%s%s%s%s\nEffects:%s%s%s%s%s%s%s%s%s"
+            "\nLight separation: %s  |  Controls: %s\nTemporal: %s\nMissing or invalid signals are ignored. No colour frames are blended.",
+            !d.materialMask?"off":!st.materialUsed?"waiting":partial?"partial":"active",
+            mat&NR_MAT_DIFFUSE?" diffuse":"",mat&NR_MAT_SPECULAR?" specular":"",
+            mat&NR_MAT_NORMALS?" normals":"",mat&NR_MAT_ROUGHNESS?" roughness":"",
+            mat&NR_MAT_HIT?" hit":"",mat&NR_MAT_SSS?" SSS":"",
+            st.adaptiveFX&1?" reveal":"",st.adaptiveFX&2?" response":"",st.adaptiveFX&4?" glass":"",
+            st.adaptiveFX&8?" particles/fog":"",st.adaptiveFX&16?" refraction/DoF":"",
+            st.adaptiveFX&32?" reflection":"",st.adaptiveFX&64?" emission":"",st.adaptiveFX&128?" scattering":"",
+            st.adaptiveFX?"":" no dedicated guides",
+            (st.adaptiveFlags&AD_SIGNALS)&&(mat&NR_MAT_DIFFUSE)?"scene + albedo":"limited",
+            !st.materialUsed?"idle":st.adaptiveFlags&AD_TABLE?"HT calibrated":"generic",
+            !st.materialUsed?"idle":st.adaptiveFlags&AD_REUSE?(st.adaptiveFlags&AD_CAMERA_ONLY?"camera + depth":"motion + depth"):
+            st.adaptiveFlags&AD_STORE?"new history":"spatial only");
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    commit |= Bool("SecondPass", "Pass 2", &d.secondPass, def.secondPass);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!st.preFGSeen || !st.uiRole);
+    commit |= Bool("PreFG", "Pre-FG", &d.preFG, def.preFG);
+    Explain(st.preFGUsed ? "Shared scene active for DLSS-G." :
+            !st.preFGSeen ? "No DLSS-G frame." : !st.uiRole ? "Requires verified Native UI." :
+            !d.preFG ? "Share the corrected scene with DLSS-G." : "Waiting for a matching DLSS-G scene.");
+    ImGui::EndDisabled();
+    if (d.secondPass)
+    {
+        if (st.secondFailed) ImGui::TextDisabled("Unavailable on this input. Using pass 1.");
+        else if (!st.secondActive) ImGui::TextDisabled("Waiting for full resolution and a second history.");
+        ImGui::BeginDisabled(st.secondFailed);
+        commit |= Float("PassDetail", "Fine detail", &d.passDetail, 0, 1.6f, 33, false, def.passDetail, "%.2f");
+        commit |= Float("PassLight", "Broad lighting", &d.passLight, 0, 1, 21, false, def.passLight, "%.2f");
+        Explain("Zero broad lighting keeps the first pass in charge of exposure. Highlights and the sky stay protected.");
+        if (ImGui::TreeNode("Pass 2 model"))
+        {
+            commit |= Float("PassIntensity", "Pass 2 strength", &d.passIntensity, 0, 1, 21, false, def.passIntensity, "%.2f");
+            commit |= Float("PassTone", "Pass 2 tone", &d.passTone, 0, 1.5f, 31, false, def.passTone, "%.2f");
+            commit |= Float("PassStructure", "Pass 2 structure", &d.passStructure, 0, 1.5f, 31, false, def.passStructure, "%.2f");
+            ImGui::TreePop();
+        }
+        ImGui::EndDisabled();
+    }
+    ImGui::Separator();
 
-    const ModelSkyMask sky { st.inputs.Mask() && (d.skyTone != 1.0f || d.skyStructure != 1.0f), d.skyStructure };
+    const ModelSkyMask sky { (d.materialMask && st.materialUsed) ||
+        (st.inputs.Mask() && (d.skyTone != 1.0f || d.skyStructure != 1.0f)), d.skyStructure };
     const bool excludesAuto = ModelExternalExcludesAuto(st.model, mm, sky);
     const char* const masks[] = { "Off", "On" };
     ImGui::BeginDisabled(excludesAuto);
     commit |= TunableChoice("AutoMask", "Auto mask", &mm.autoMask, 0, masks, 2);
     ImGui::EndDisabled();
     if (excludesAuto)
-        ImGui::TextDisabled("The sky mask has priority over the auto mask.");
+        ImGui::TextDisabled("The external mask has priority over the auto mask.");
     else if (ModelAutoMaskOn(mm))
     {
         commit |= TunableFloat("SkinStructure", "Skin structure", &mm.skinStructure, 0, 1.5f, 25, -1, "%.2f", "Linked");
@@ -925,6 +1005,14 @@ bool ModelPage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
     if (ImGui::Button("Reset model"))
     {
         mm = {};
+        d.materialMask = def.materialMask;
+        d.secondPass = def.secondPass;
+        d.preFG = def.preFG;
+        d.passDetail = def.passDetail;
+        d.passLight = def.passLight;
+        d.passTone = def.passTone;
+        d.passStructure = def.passStructure;
+        d.passIntensity = def.passIntensity;
         d.skyTone = def.skyTone;
         d.skyStructure = def.skyStructure;
         d.dilateMotion = def.dilateMotion;
@@ -973,6 +1061,15 @@ void SettingsPage(Settings& d, const NrStatusState& st, bool have, bool& commit,
             ImGui::EndDisabled();
         }
         ImGui::EndDisabled();
+        const char* const stages[] = { "SR/RR (probe)", "Late HDR10", "Late scRGB", "Late SDR" };
+        ImGui::BeginDisabled(!d.lateNR && !st.lateCandidate);
+        unsigned unavailable = 14u;
+        if (st.lateCandidate && st.lateCandidate <= 3) unavailable &= ~(1u << st.lateCandidate);
+        commit |= Choice("LateNR", "NR stage (lab)", &d.lateNR, def.lateNR, stages, 4, unavailable);
+        Explain("Select the actual game output encoding. A verified scene and UI mask use native UICorrection. "
+                "Otherwise a verified pre-UI target or the original SR/RR path is used. A 10-bit format alone does not prove HDR.");
+        ImGui::EndDisabled();
+
         Diagnostics(st, have);
     }
     if (ImGui::Button("Reset all tuning..."))

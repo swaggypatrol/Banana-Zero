@@ -9,6 +9,7 @@
 // Precompiled: the build turns this file into nr_shader.h (array nr_cso).
 
 #include "nr_common.hlsli"
+#include "late_colour.hlsli"
 
 Texture2D<float4> gSlope : register(t4); // ModelScale: the fit's three textures (nr_fit.hlsl), the model's picture
                                          // at their top left
@@ -699,11 +700,50 @@ float4 DumpProxy(uint2 id, bool linearHdr)
 
 // ---------------------------------------------------------------------------------------------------------------
 
+// A previous good frame is not evidence for a new terminal surface. Recheck
+// 256 distributed points this frame before applying any change, on the GPU.
+#include "material.hlsli"
+#include "nr_layers.hlsli"
+groupshared uint2 uiMatches[64];
 [numthreads(8, 8, 1)]
 void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex)
 {
     const uint2 base = uint2(g.baseX, g.baseY);
     const bool linearHdr = (g.flags & NR_FLAG_LINEAR_HDR) != 0;
+    if (g.mode == NR_MODE_LAYERS) { ExtractLayers(id.xy,local.xy,lane); return; }
+    if (g.mode == NR_MODE_UNCOVER)
+    {
+        if (id.x<g.width && id.y<g.height)
+            gTarget[id.xy]=float4(Uncover(id.xy,gModel.Load(int3(id.xy,0)).rgb),1);
+        return;
+    }
+    if (g.mode == NR_MODE_UI_CHECK)
+    {
+        uint2 valid = 0;
+        [unroll] for (uint i=0; i<4; ++i)
+        {
+            uint2 xy = local.xy*2 + uint2(i&1, i>>1);
+            int3 uv = int3((2*xy+1)*uint2(g.width,g.height)/32,0);
+            float4 mask = gModel.Load(uv);
+            float a = (g.flags & NR_FLAG_UI_RED) ? mask.r : mask.a;
+            float3 delta = abs(gProxy.Load(uv).rgb - gFrame.Load(uv).rgb);
+            if (!isfinite(a) || a<0 || a>1 || !all(isfinite(delta))) valid.y += 256;
+            else if (a<=0.001)
+            {
+                ++valid.x;
+                if (Max3(delta)>0.0045) ++valid.y;
+            }
+        }
+        uiMatches[lane] = valid;
+        [unroll] for (uint step=32; step>0; step>>=1)
+        {
+            GroupMemoryBarrierWithGroupSync();
+            if (lane<step) uiMatches[lane] += uiMatches[lane+step];
+        }
+        if (lane==0)
+            gTarget[uint2(0,0)] = (uiMatches[0].x>=64 && uiMatches[0].y*100<=uiMatches[0].x) ? 1.0 : 0.0;
+        return;
+    }
     // Uniform branch, before all per-thread bounds checks, including the split divider.
     if (g.mode == NR_MODE_COMPOSITE && (g.flags & NR_FLAG_GAME_LIGHT) != 0)
         LoadLighting(int2(id.xy - local.xy), lane);
@@ -730,6 +770,20 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
             }
         }
         gTarget[id.xy] = float4(gModel.Load(int3(best + uint2(g.motionBaseX, g.motionBaseY), 0)).xy, 0.0, 0.0);
+        return;
+    }
+    if (g.mode == NR_MODE_MAT_VIEW)
+    {
+        if(id.x<g.width && id.y<g.height)
+        {
+            uint2 q=(2*id.xy+1)*uint2(g.outWidth,g.outHeight)/(2*uint2(g.width,g.height));
+            gTarget[id.xy]=float4(.5*gFrame.Load(int3(q,0)).xyz,1.0);
+        }
+        return;
+    }
+    if (g.mode == NR_MODE_MATERIAL)
+    {
+        if (id.x < g.outWidth && id.y < g.outHeight) gTarget[id.xy] = MaterialControls(id.xy);
         return;
     }
     if (g.mode == NR_MODE_SKY)
@@ -806,6 +860,19 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         return;
     const uint2 pos = id.xy + base;
 
+    if (g.mode == NR_MODE_UI_PACK)
+    {
+        // The old and new model builds both read only UI.a and Backbuffer.rgb.
+        // Never feed raw HDR codes, camera-linear values or premultiplied UI to NR.
+        float3 back = gFrame.Load(int3(pos,0)).rgb;
+        float4 mask = gModel.Load(int3(pos,0));
+        float a = (g.flags & NR_FLAG_UI_RED) ? mask.r : mask.a;
+        float3 encoded = linearHdr ? SrgbEncode(min(EncodeLinear(LateDecode(back), WhitePoint(), g.shoulder), 1.0))
+                                   : saturate(Clean(back));
+        gTarget[pos] = float4(encoded, isfinite(a) && a >= 0.0 && a <= 1.0 ? a : 1.0);
+        return;
+    }
+
     if (g.mode == NR_MODE_ENCODE)
     {
         const float4 frame = gFrame.Load(int3(pos, 0));
@@ -813,7 +880,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         if (linearHdr)
         {
             const float white = WhitePoint();
-            proxy = SrgbEncode(min(EncodeLinear(frame.rgb, white, g.shoulder), 1.0));
+            proxy = SrgbEncode(min(EncodeLinear(LateDecode(frame.rgb), white, g.shoulder), 1.0));
         }
         else
             proxy = saturate(Clean(frame.rgb)); // display-encoded already: the model gets it as it is
@@ -823,16 +890,38 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
 
     // The composite, in place: this pixel of the game's Output is read, then written, by this thread alone (a typed
     // UAV load; nr_dx12.cpp checks the format supports it).
-    const float4 frame = gTarget[pos];
+    const float4 rawFrame = gTarget[pos];
+    const float4 frame = float4(LateDecode(rawFrame.rgb), rawFrame.a);
+    const bool withUI = (g.flags & NR_FLAG_UI_NATIVE) != 0;
+    const bool share = withUI && (g.reserved & NR_SHARE_SCENE);
+    if (share) gCompanion[id.xy] = rawFrame;
+    const float4 back = withUI ? gValue.Load(int3(pos,0)) : rawFrame;
+    const float4 ui = withUI ? gRaw.Load(int3(pos,0)) : 0.0;
+    const float visible = 1.0 - ui.a;
     const float white = linearHdr ? WhitePoint() : 1.0;
     bool write = false;
     float4 result = frame;
     // DLSS on the left, NR on the right. The divider is dark on one side and white on the other.
     const bool left = g.splitX != 0 && id.x < g.splitX;
+    if (withUI)
+    {
+        // A split or unmodified pixel must always come from the real game image.
+        // Refuse untagged UI, opaque edges, out-of-range colours and bright UI.
+        bool unmatched = ui.a <= 0.001 && Max3(abs(back.rgb-rawFrame.rgb)) > 0.005;
+        bool hot = ((g.flags & NR_FLAG_LATE_PQ) && max(Max3(back.rgb),Max3(rawFrame.rgb)) >= 669.5/1023.0) ||
+                   ((g.flags & NR_FLAG_LATE_SCRGB) && max(Max3(back.rgb),Max3(rawFrame.rgb)) >= 406.0/80.0);
+        if (gSlope.Load(int3(0,0,0)).r < 0.5 || unmatched || visible <= 0.01 || hot || !all(isfinite(back)) || !all(isfinite(frame)) ||
+            (left && id.x + 2 < g.splitX))
+        {
+            gTarget[pos] = back;
+            return;
+        }
+    }
     if (g.splitX != 0 && id.x + 2 >= g.splitX && id.x < g.splitX + 2)
     {
         result.rgb = id.x < g.splitX ? float3(0.0, 0.0, 0.0) : float3(white, white, white);
-        gTarget[pos] = result;
+        result.rgb = LateEncode(result.rgb);
+        gTarget[pos] = withUI && ui.a > 0.001 ? back : float4(result.rgb,back.a);
         return;
     }
     // Colour correction covers the whole NR side, even where the model did nothing. DetailStrength 0 and non-finite
@@ -841,8 +930,13 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
     if (active && (g.flags & NR_FLAG_PURE) != 0)
     {
         // Pure NR always requests a full-size model input. Keep alpha, overlays, and split-screen behaviour.
-        const float3 model = gModel.Load(int3(id.xy, 0)).rgb;
+        float3 model = gModel.Load(int3(id.xy, 0)).rgb;
         const float3 proxy = gProxy.Load(int3(id.xy, 0)).rgb;
+        // Native output already includes the game's UI. Recover just the scene
+        // for the nonlinear HDR inverse and manual controls; reapply coverage
+        // exactly once in linear light against the real, untouched backbuffer.
+        if (withUI) model = saturate(proxy + (model - ui.rgb) / max(visible,0.01));
+        if ((g.reserved & NR_COMBINE_LAYERS) != 0) model=ApplyLayers(id.xy,model,withUI);
         const bool changed = any(model != proxy);
         const bool protect = (g.flags & NR_FLAG_PROTECT) != 0;
         const bool grade = (g.flags & (NR_FLAG_GRADE | NR_FLAG_BANDS)) != 0;
@@ -948,6 +1042,38 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
             write = true;
         }
     }
+    if (withUI)
+    {
+        float3 raw = back.rgb;
+        if (write && all(isfinite(result.rgb)))
+        {
+            if (g.flags & NR_FLAG_LATE_HDR)
+            {
+                float3 mapped = LateResult(rawFrame.rgb,frame.rgb,result.rgb,white);
+                if (share) gCompanion[id.xy]=float4(mapped,rawFrame.a);
+                if (any(mapped != rawFrame.rgb))
+                {
+                    float3 scene = LateDecode(mapped);
+                    float3 shown = LateDecode(back.rgb);
+                    float3 candidate = shown + visible*(scene-frame.rgb);
+                    float limit = max(Max3(shown),2.0*white);
+                    candidate *= min(1.0,limit/max(1e-6,Max3(candidate)));
+                    if (all(isfinite(candidate))) raw = all(back.rgb == rawFrame.rgb) && ui.a == 0.0 ? mapped : LateEncode(candidate);
+                }
+            }
+            else
+            {
+                if (share) gCompanion[id.xy]=float4(saturate(result.rgb),rawFrame.a);
+                raw = saturate(back.rgb + visible*(result.rgb-rawFrame.rgb));
+            }
+        }
+        gTarget[pos]=float4(raw,back.a);
+        return;
+    }
     if (write)
+    {
+        if (g.flags & NR_FLAG_LATE_HDR)
+            result.rgb = LateResult(rawFrame.rgb, frame.rgb, result.rgb, white);
         gTarget[pos] = result;
+    }
 }
