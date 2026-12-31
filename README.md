@@ -12,9 +12,9 @@ gets one more go at that same frame, at display resolution, and the result goes 
 
 This is a hobby project and it would love some company. See [Help wanted](#help-wanted).
 
-**Upgrading to v0.4.0** · Close the game and replace both Banana-Zero DLLs together. Keep your own model
-and `dlssnr.ini`. Pure NR+ replaces the earlier composite modes. Old composite controls no longer shape the
-picture. Start with one pass and adjust **Protect whites**, **Adaptive** and the three manual colour sliders.
+**Upgrading to v0.4.1** · Close the game and replace both Banana-Zero DLLs together. Keep your own model
+and `dlssnr.ini`. To set **Protect whites** from a bright scene, open **Pure NR+** and click **Auto calibrate**.
+The result stays fixed until you move the slider or calibrate again. Existing settings still work.
 See the [中文调整指南](docs/Manual-Colour-zh.md) or [adaptive mask guide](#adaptive-material-mask).
 
 ## What's in the box
@@ -443,6 +443,7 @@ file next to the game (that one is not picked up then, and the menu's next save 
 
 | Version | What changed |
 |---|---|
+| v0.4.1 | **Auto calibrate** replaces the sun chart. It measures one live scene and saves a single **Protect whites** value. The slider remains editable. Highlight protection now targets light added by NR. Unrelated Streamline callbacks skip the NR render lock to reduce intermittent flashes back to the original image. |
 | v0.4.0 | Pure NR+, regional lighting stability, highlight protection and manual colour. Adds adaptive material and effect masks, optional display stages with native UI correction, pre-FG sharing and an optional second pass. |
 | v0.3.5 | Switching between HT and CC Small FP8 on 310.9.16.0 reuses the two features at the current output size. Freeze stays on the selected DLSS handle. Shutdown finishes pending menu saves in order. Zero Strength skips idle model work, and zero Colour skips the separate white balance passes. Defaults and shaders are unchanged. Tested with the real model on an RTX 5090 outside games. |
 | v0.3.4 | A menu change made while a DLSS evaluation waits for the menu lock keeps its pending save and temporary A/B state. The settings concurrency test starts from a valid snapshot, so an early reader no longer reports a false failure. Preview and readout deadlines keep their 30 Hz / 10 Hz cadence across different frame rates, instead of shortening every interval. White-balance sums use a precision chosen for the model's actual size, retaining the 4K precision and avoiding signed integer overflow at 8K; when the grey weight is below its rounding uncertainty, the correction uses the mean tint without fitting a slope. Defaults are unchanged. Built and checked on GitHub's Windows runner; this release has not been tested on an RTX GPU, with the real NR model, or in a game. |
