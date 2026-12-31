@@ -38,15 +38,23 @@ bool WideDisplay(float3 c)
 
 // Require detail on opposite sides of a pixel. A flat sign, a light or
 // one isolated silhouette does not provide support for a new texture.
+// Include 1-texel checks when radius > 1 so fine 2px textures at 4K/8K do not alias.
+float WideContrast(int2 q, int2 end, float3 c, int radius)
+{
+    int2 x=int2(radius,0), y=int2(0,radius);
+    float dx=min(Max3(abs(gProxy[max(q-x,0)].rgb-c)),Max3(abs(gProxy[min(q+x,end)].rgb-c)));
+    float dy=min(Max3(abs(gProxy[max(q-y,0)].rgb-c)),Max3(abs(gProxy[min(q+y,end)].rgb-c)));
+    return max(dx,dy);
+}
+
 float WideTexture(uint2 p)
 {
     int2 q=int2(p), end=int2(g.width,g.height)-1;
     int radius=clamp(int((g.height+540)/1080),1,3);
-    int2 x=int2(radius,0), y=int2(0,radius);
     float3 c=gProxy[q].rgb;
-    float dx=min(Max3(abs(gProxy[max(q-x,0)].rgb-c)),Max3(abs(gProxy[min(q+x,end)].rgb-c)));
-    float dy=min(Max3(abs(gProxy[max(q-y,0)].rgb-c)),Max3(abs(gProxy[min(q+y,end)].rgb-c)));
-    return smoothstep(.002,.030,max(dx,dy));
+    float contrast=WideContrast(q,end,c,1);
+    if (radius>1) contrast=max(contrast,WideContrast(q,end,c,radius));
+    return smoothstep(.002,.030,contrast);
 }
 
 // Fade to a bounded luminance change on the original chromaticity as the

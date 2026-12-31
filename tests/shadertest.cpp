@@ -4343,7 +4343,40 @@ void TestWideDisplay()
     }
     Drop(ramp);
 
+    // At 4K (radius = 2), a 2-pixel alternating texture aliases at +/-2.
+    // Checking 1-texel neighbours alongside the scaled radius keeps fine detail
+    // while leaving flat wide-gamut patches bit-exact.
+    Scene fine4k=MakeSceneOf(kHalf,32,2160,0,[](UINT x,UINT y){
+        if (x<16) return Pixel{-.15f,1.2f,.11f,.5f};
+        const float v=(y&1) ? .72f:1.f;
+        return Pixel{-.17f*v,v,.04f*v,.5f};
+    });
     u.matchRange=false;
+    const auto proxy4k=DecodeAll(kHalf,EncodeAndReadProxy(fine4k,u));
+    const auto model4k=MakeModel(proxy4k,[](ref::F3 c,size_t){
+        return ref::F3{c.r*1.2f,c.g*1.2f,c.b*1.2f};
+    });
+    const auto out4k=DecodeAll(kHalf,RunComposite(fine4k,u,Encode(model4k)));
+    bool flat4k=true, detail4k=true;
+    for (UINT y=16;y<2144;y+=17)
+    {
+        for (UINT x=0;x<32;++x)
+        {
+            const auto& a=fine4k.Frame(x,y);
+            const auto& b=out4k[size_t(y)*fine4k.textureWidth+x];
+            if (x<16)
+                flat4k &= a.r==b.r && a.g==b.g && a.b==b.b && a.a==b.a;
+            else
+            {
+                const float k=Luma(b)/Luma(a);
+                detail4k &= Finite(b) && k>1.04f && k<=1.25f &&
+                            std::abs(b.r-a.r*k)<.002f && std::abs(b.g-a.g*k)<.002f &&
+                            std::abs(b.b-a.b*k)<.002f;
+            }
+        }
+    }
+    Check(flat4k && detail4k,"wide: 4K 2px texture receives bounded detail while flat strip stays exact");
+    Drop(fine4k);
 
     // GameLight on signed wide-gamut scRGB must use the nonnegative reference so a
     // uniform shift does not falsely darken textures, while local contrast survives.

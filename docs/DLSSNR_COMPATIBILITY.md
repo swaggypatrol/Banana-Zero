@@ -123,7 +123,8 @@ its original signed input and excludes out-of-range samples.
 
 As the negative channel grows from zero to 2.5% of the peak, the colour result fades to a luminance
 change on the original signed RGB. The relative change `d` is limited by `d / (1 + 4 abs(d))`.
-Opposing neighbours must support texture. The gain fades with sky coverage and with peak channel
+Opposing neighbours at 1 texel or the scaled display radius must support texture, so fine 2px
+patterns at 4K/8K do not alias away. The gain fades with sky coverage and with peak channel
 brightness from 203 to 406 cd/m². Once the fade to luminance is complete, flat patches and scRGB
 values outside BT.2020 retain the game value. Preserving chromaticity here also limits the effect of
 manual hue changes on these saturated colours. SDR and the SR/RR scene path keep their old behaviour.
