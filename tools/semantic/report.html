@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' file:">
+<title>Banana-Zero · HT 语义读出实验</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;max-width:1380px;padding:30px clamp(16px,4vw,60px) 64px;background:#101516;color:#ecf2ef;font:15px/1.6 'Segoe UI','Microsoft YaHei UI',sans-serif;font-variant-numeric:tabular-nums}
+header,nav,footer,.row,figcaption,.controls{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+header,footer{color:#9bb2b0;text-transform:uppercase;font-size:12px;letter-spacing:1.8px}
+h1{font-size:clamp(26px,3vw,40px);line-height:1.22;margin:23px 0 10px}h2{font-size:19px;margin:0 0 14px}small,p,output{color:#adc0bf}p{margin:6px 0 14px}
+mark{background:none;color:#a9f2c0}b{font-weight:600}section,.panel{background:#192122;border:1px solid #303c3e;border-radius:15px;padding:20px;margin-bottom:16px}
+section{margin-top:18px}figure{margin:0;min-width:0}figcaption{margin:0 0 8px;color:#dbe7e4}figcaption small{font-size:13px}
+nav{padding:8px 0 17px;border-bottom:1px solid #334244;margin-bottom:16px}
+button,select{font:inherit;color:inherit;background:#253132;border:1px solid #405050;border-radius:8px;padding:7px 11px;cursor:pointer;max-width:100%}
+button:hover,select:hover{background:#384748}button[aria-pressed=true]{background:#b0eac6;border-color:#b0eac6;color:#102019}
+input{accent-color:#a9f2c0;vertical-align:middle}label{color:#bdcccb}label input{margin:0 10px}
+.pair,.metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.metrics{grid-template-columns:repeat(3,1fr);margin:24px 0 0;gap:10px}
+.metrics>div{padding:14px 18px;border-left:2px solid #60817f;background:linear-gradient(95deg,#202c2c,transparent)}
+.metrics strong{display:block;font-size:29px;font-weight:650;letter-spacing:-.7px;line-height:1.4}
+.metrics small{font-size:13px}.metrics>div:first-child{border-color:#a9f2c0;color:#a9f2c0}
+.pic{background:#101515;position:relative;overflow:hidden;border-radius:7px;aspect-ratio:16/9}.pic img,canvas{display:block;position:absolute;inset:0;width:100%;height:100%}canvas{image-rendering:pixelated;opacity:.64}
+#legend{display:flex;align-items:center;flex-wrap:wrap;gap:17px;font-size:13px}i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:7px}
+.panel p,section p{font-size:14px}.panel p:last-child,section p:last-child{margin-bottom:0}
+table{border-collapse:collapse;width:100%;font-size:14px}td,th{padding:8px 4px;border-bottom:1px solid #314042;text-align:right}td:first-child,th:first-child{text-align:left}td:nth-child(3){color:#a9f2c0}th{color:#a1b7b5;font-weight:500}
+footer{margin-top:15px}#split{max-width:1024px;margin:auto}#split img:last-of-type{clip-path:inset(0 0 0 50%)}#split input{position:absolute;inset:0;opacity:0;width:100%;height:100%;margin:0;cursor:ew-resize}
+#rule{position:absolute;top:0;bottom:0;border-left:2px solid #fff;left:50%;pointer-events:none}#rule:after{content:'↔';position:absolute;left:-18px;top:48%;width:34px;height:34px;text-align:center;line-height:34px;color:#11302a;font-weight:bold;border-radius:50%;background:#ddf9e7}
+#split:focus-within{outline:2px solid #a9f2c0}.minor{color:#b4c7c5;font-size:13px}
+@media(max-width:820px){body{padding-top:18px}.pair{grid-template-columns:1fr}.metrics>div{padding:8px}.metrics small{font-size:11px}.metrics strong{font-size:22px}.metrics{gap:3px;font-size:12px}section,.panel{padding:14px}.controls{gap:6px}button,select{font-size:13px}nav{gap:14px}}
+</style>
+<header><b>BANANA-ZERO &nbsp; / &nbsp; DX12 LAB</b><span>310.9.16.0 &nbsp; · &nbsp; HT 01 &nbsp; · &nbsp; 1024 × 576</span></header>
+<h1>从 NR 工作区读出物体类别</h1>
+<p>同一地点换个视角，模型能认出不少植被和地面。换到完全没见过的游戏，这批权重就很难认准了。</p>
+<div class="metrics">
+<div>HT 特征 · 五类 mIoU<strong id="ht"></strong><small id="gain"></small></div>
+<div>相近参数量 · RGB 对照<strong id="base"></strong><small>原图与 NR 输出 → 4,331 参数</small></div>
+<div>读出和遮罩 · GPU 中位数<strong id="ms"></strong><small>不含 NR 推理和额外一次回送</small></div>
+</div>
+<section>
+<nav>
+<div class="controls"><button id="prev" aria-label="上一张">←</button><select aria-label="场景" id="scene"></select><button id="next" aria-label="下一张">→</button></div>
+<div class="controls" id="models"><button data-k="workspace">HT 特征</button><button data-k="mlp">RGB 对照</button><button data-k="rank2">HT + 秩 2</button><button data-k="display">线性 RGB</button></div>
+</nav>
+<div class="pair">
+<figure><figcaption>教师分割 <small>SegFormer-B0 · 伪标签</small></figcaption><div class="pic"><img id="teacherFrame" alt="参考底图"><canvas width="128" height="72" id="left"></canvas></div></figure>
+<figure><figcaption><span id="label"></span><small id="acc"></small></figcaption><div class="pic"><img id="studentFrame" alt="相同的参考底图"><canvas width="128" height="72" id="right"></canvas></div></figure>
+</div>
+<div class="row" style="margin:16px 0 5px"><div id="legend"></div><label>遮罩浓度<input type="range" min="0" max="100" value="64" id="alpha"><output id="opacity">64%</output></label></div>
+<p>左右用同一幅中性 NR 输出作为底图。颜色代表每个 8 × 8 区块中概率最高的类别，实际送回 NR 的是连续概率。右侧预测来自整组留出的模型。</p>
+</section>
+<div class="pair">
+<article class="panel"><h2>哪些类别更容易识别</h2>
+<table><thead><tr><th>全部场景 · IoU</th><th>RGB 对照</th><th>HT 特征</th><th>HT + 秩 2</th></tr></thead><tbody id="scores"></tbody></table>
+<p>mIoU 是五类预测与教师标签的交并比均值。画面对人的吸引力、纹理真实度和闪烁都没包含在内。秩 2 只更新自训读出层。</p>
+</article>
+<article class="panel"><h2>换游戏后还能认准吗</h2>
+<table><thead><tr><th>完全留出的游戏</th><th>RGB 对照</th><th>HT 特征</th></tr></thead><tbody id="domains"></tbody></table>
+<p id="data"></p><p>上方按构图分组，《巫师 3》的多个视角来自相近地点。这里改为只在另一款游戏上训练。《PRAGMATA》只有室内和标题画面，几乎教不了模型识别野外植被。缺失类别的 IoU 记零。</p>
+</article>
+</div>
+<section><div class="row"><h2>实际 NR 输出对比</h2><span class="minor" id="current"></span></div>
+<figure style="max-width:1024px;margin:auto"><figcaption><span>左 · 中性遮罩</span><span>右 · HT 语义遮罩</span></figcaption>
+<div id="split" class="pic"><img alt="中性遮罩" id="neutral"><img alt="HT 语义遮罩" id="guided"><div id="rule"></div><input type="range" min="0" max="100" value="50" id="slider" aria-label="拖动对比实际输出"></div>
+</figure><p>拖动分隔线查看同一张输入图的两次实测输出。此处固定展示 HT 读出，对照方法按钮只影响上方类别图。预览为 8 位 PNG，数值基于原始半精度输出。</p>
+<p id="effect"></p></section>
+<article class="panel"><h2>实验范围</h2>
+<p id="notes"></p>
+<p>本地 SDR 截图中包含游戏 UI，部分已经过增强。回放采用平面深度、零运动向量，每个条件单独重置并重复静止输入六帧。未测试实时运动、HDR、4K 或其他 DLL 版本。</p>
+<p>工作区里的九段空间信号通过位移检查。它们的网络层名称和数据布局没有官方保证。模型本体冻结，先推理再计算遮罩，同一画面想使用该遮罩还要再跑 NR。</p>
+</article>
+<footer><b>OFFLINE &nbsp; / &nbsp; LOCAL ONLY</b><span>RTX 5090 &nbsp; · &nbsp; D3D12</span></footer>
+<script>
+'use strict';
+const d=/*RESULTS*/null;
+const el=id=>document.getElementById(id), text=(id,s)=>{el(id).textContent=s},
+      pct=(x,n=2)=>(100*x).toFixed(n)+'%', r=d.runs, t=d.transfer, s=d.scores, a=d.frames,
+      cats=['其他','天空','植被','地面','人物'], colors=['#6e7482','#50aff7','#65d48a','#f8b558','#fe7887'],
+      names={indoor:'基地',splash:'标题画面',lake:'湖畔',pines:'林边',road:'路口',trail:'小径'},
+      buttons=Array.from(document.querySelectorAll('[data-k]')), sel=el('scene');
+let key='workspace';
+function row(id,values) {
+  const tr=document.createElement('tr');
+  values.forEach(v=>{const td=document.createElement('td');td.textContent=v;tr.append(td)});
+  el(id).append(tr);
+}
+function paint(id,x){
+  const context=el(id).getContext('2d');
+  for(let i=0;i<x.length;i++){
+    context.fillStyle=colors[x.charCodeAt(i)];
+    context.fillRect(i%128,Math.floor(i/128),1,1);
+  }
+}
+function redraw(){
+  const i=sel.selectedIndex,f=a[i],y=atob(f.maps.teacher),p=atob(f.maps[key]);
+  const path='report-media/'+i;
+  for(const id of ['teacherFrame','studentFrame','neutral'])el(id).src=path+'-neutral.png';
+  el('guided').src=path+'-workspace.png';
+  paint('left',y);paint('right',p);
+  let correct=0;
+  for(let j=0;j<y.length;j++)if(y[j]===p[j])correct++;
+  text('acc','本图类别一致率 '+pct(correct/y.length,1));
+  buttons.forEach(b=>{
+    const active=b.dataset.k===key;
+    b.setAttribute('aria-pressed',active);
+    if(active)text('label',b.textContent);
+  });
+  text('current',sel.options[i].textContent);
+}
+function opacity(){const x=el('alpha').value;for(const id of ['left','right'])el(id).style.opacity=x/100;text('opacity',x+'%')}
+function split(){const x=el('slider').value;el('rule').style.left=x+'%';el('guided').style.clipPath='inset(0 0 0 '+x+'%)'}
+a.forEach((f,i)=>{
+  const op=document.createElement('option');
+  op.textContent=String(i+1).padStart(2,'0')+' / '+a.length+'　'+f.game+' · '+(names[f.group]||f.group);
+  sel.append(op);
+});
+sel.selectedIndex=Math.max(0,a.findIndex(f=>f.group==='pines'));
+sel.onchange=redraw;
+for(const [id,n] of [['prev',-1],['next',1]])el(id).onclick=()=>{sel.selectedIndex=(sel.selectedIndex+a.length+n)%a.length;redraw()};
+buttons.forEach(b=>b.onclick=()=>{key=b.dataset.k;redraw()});
+el('alpha').oninput=opacity;el('slider').oninput=split;
+cats.forEach((c,i)=>{
+  const label=document.createElement('span'),dot=document.createElement('i');
+  dot.style.background=colors[i];label.append(dot,c);el('legend').append(label);
+  row('scores',[c,...['mlp','workspace','rank2'].map(k=>pct(r[k].iou[i],1))]);
+});
+row('scores',['五类平均',...['mlp','workspace','rank2'].map(k=>pct(r[k].miou))]);
+for(const game of new Set(t.domains))row('domains',[game,pct(t.mlp.by_group[game].miou),pct(t.workspace.by_group[game].miou)]);
+text('ht',pct(r.workspace.miou));text('base',pct(r.mlp.miou));
+const diff=100*(r.workspace.miou-r.mlp.miou);
+text('gain','4,325 参数 · 较对照 '+(diff>=0?'+':'')+diff.toFixed(2)+' 个百分点');
+const times=d.timings.slice().sort((x,y)=>x-y),m=Math.floor(times.length/2);
+text('ms',((times[m]+times[Math.floor((times.length-1)/2)])/2).toFixed(3)+' ms');
+text('data',a.length+' 张截图，'+new Set(a.map(x=>x.group)).size+' 个构图组，'+new Set(t.domains).size+' 款游戏。整款游戏留出后，合并预测与教师标签的 mIoU 为 '+pct(t.workspace.miou)+'。');
+text('effect','以教师遮罩送入同一个 NR 后的输出为参考，线性 RGB 的平均绝对误差是 '+s.display.mae255.toFixed(3)+'，HT 是 '+s.workspace.mae255.toFixed(3)+'（按 0–255 计）。相近参数量的 RGB 对照只测了遮罩，平均误差 '+d.mlp_mask.toFixed(5)+'，HT 为 '+s.workspace.mask.toFixed(5)+'。这些数字只表示接近教师的程度。');
+text('notes','控制遮罩只在倾向植被和地面的区域提高蓝通道。不同条件共 '+a.length*Object.keys(s).length+' 组。另用全部图片训练的读出层验证 GPU 实现，'+pct(d.exact,4)+' 的遮罩像素与参考值完全一致。该项验证与分组留出测评分开。');
+redraw();opacity();split();
+</script>
+</html>

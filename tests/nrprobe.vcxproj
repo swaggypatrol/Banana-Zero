@@ -40,7 +40,7 @@
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <!-- sdk: the NGX headers. -->
-      <AdditionalIncludeDirectories>$(RepoRoot)sdk;$(RepoRoot)src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(RepoRoot)sdk;$(RepoRoot)src;$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -61,6 +61,12 @@
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <CustomBuild Include="semantic_readout.hlsl">
+      <Message>Compiling offline semantic readout</Message>
+      <Command>"$(WindowsSdkDir)bin\$(TargetPlatformVersion)\x64\dxc.exe" -T cs_6_0 -E CSMain -O3 -Qstrip_debug -Qstrip_reflect "%(FullPath)" -Fo "$(IntDir)semantic_readout.cso" &amp;&amp; python "$(RepoRoot)tools\create_header.py" "$(IntDir)semantic_readout.cso" "$(IntDir)semantic_readout_shader.h" semantic_readout_cso</Command>
+      <Outputs>$(IntDir)semantic_readout_shader.h</Outputs>
+      <AdditionalInputs>$(RepoRoot)tools\create_header.py;%(AdditionalInputs)</AdditionalInputs>
+    </CustomBuild>
     <ClCompile Include="nrprobe.cpp" />
     <ClCompile Include="..\src\model_config.cpp" />
   </ItemGroup>

@@ -40,8 +40,11 @@
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include <wrl/client.h>
+#include "semantic_readout_shader.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -484,6 +487,8 @@ struct Options
     bool runtimeTests = false;
     bool presetTests = false;
     std::wstring responseDir; // optional static, local HT response sweep
+    std::wstring labDir;      // offline observations only
+    bool observeAllocations = false, captureWorkspace = false, gpuReadout = false;
     unsigned preset = 0;
     unsigned maskBlendMode = 0;
     std::wstring dumps; // --tuning's T6: where the frame dumps are; empty: %LOCALAPPDATA%\Banana-Zero\dumps
@@ -527,6 +532,14 @@ bool ParseOptions(int argc, wchar_t** argv, Options* options)
             options->uiTests = true;
         else if (arg == L"--runtime-tests")
             options->runtimeTests = true;
+        else if (arg == L"--lab-dir" && hasValue)
+            options->labDir = argv[++i];
+        else if (arg == L"--lab-readout")
+            options->observeAllocations = options->captureWorkspace = options->gpuReadout = true;
+        else if (arg == L"--lab-workspace")
+            options->observeAllocations = options->captureWorkspace = true;
+        else if (arg == L"--observe-allocations")
+            options->observeAllocations = true;
         else if (arg == L"--response-dir" && hasValue)
             options->responseDir = argv[++i];
         else if (arg == L"--preset-tests")
@@ -1804,6 +1817,7 @@ void MaskTests11(const Model& m, void* handle, NVSDK_NGX_Parameter* p, const Inp
 #include "native_ui_test.inl"
 #include "runtime_test.inl"
 #include "response.inl"
+#include "semantic_lab.inl"
 // T12 (--preset-tests): that the preset request reaches the model through the creation block. A feature of its own
 // per request 0, 1 and 2, all at the basic run's size and from the same inputs, against the main feature: requests the
 // version profile resolves to the main feature's weights must give its picture, the others must not.
@@ -2417,7 +2431,8 @@ int wmain(int argc, wchar_t** argv)
         return Fail("usage: nrprobe [--model <path>] [--size WxH] [--evaluates N] [--init N] [--capability]\n"
                     "               [--no-model-shutdown] [--no-core-shutdown] [--nvapi-first] [--tuning]\n"
                     "               [--dumps <folder>] [--subrects] [--preset N] [--mask-blend 0..3] [--mask-tests]\n"
-               "               [--preset-tests] [--ui-tests] [--runtime-tests]");
+               "               [--preset-tests] [--ui-tests] [--runtime-tests]\n"
+               "               [--lab-dir <folder>] [--observe-allocations | --lab-workspace | --lab-readout]");
     if (options.model.empty())
     {
         const wchar_t* const known[] = { L"D:\\Program Files\\Epic Games\\TheWitcher3\\bin\\x64_dx12\\nvngx_dlssnr.dll",
@@ -2607,6 +2622,24 @@ int wmain(int argc, wchar_t** argv)
             depth[size_t(y) * w + x] = 0.3f + 0.6f * float(y) / float(h);
         }
     }
+    if (!options.labDir.empty() || options.observeAllocations)
+    {
+        if (!own || !options.responseDir.empty() || options.tuning || options.maskTests || options.subrects ||
+            options.uiTests || options.runtimeTests || options.presetTests)
+            return Fail("lab: use private blocks and a standalone invocation");
+        std::fill(depth.begin(), depth.end(), 0.5f);
+        if (options.observeAllocations)
+        {
+            if (options.captureWorkspace && (options.labDir.empty() || options.preset != 1 ||
+                w != 1024 || h != 576 || !g_modelCapabilities.Known() || !g_modelCapabilities.MultiPreset()))
+                return Fail("lab workspace requires HT 310.9.16, 1024x576 and --lab-dir");
+            if (options.gpuReadout && options.maskBlendMode != 1)
+                return Fail("lab readout expects --mask-blend 1");
+            Lab::capture = options.captureWorkspace;
+            Lab::Observe(createBlock);
+            Lab::Observe(evalBlock);
+        }
+    }
     if(!options.responseDir.empty()) {
         if(options.preset!=1 || options.tuning || options.maskTests || options.subrects ||
            options.uiTests || options.runtimeTests || options.presetTests || !ResponseFrame(options.responseDir,w,h,colour))
@@ -2759,7 +2792,8 @@ int wmain(int argc, wchar_t** argv)
         ++failures;
     }
 
-    if ((!options.responseDir.empty() || options.tuning || options.subrects || options.maskTests || options.presetTests || options.uiTests || options.runtimeTests) && failures == 0)
+    if (options.observeAllocations) Say("Lab NGX allocation callbacks = %u", Lab::allocations.load());
+    if ((!options.labDir.empty() || !options.responseDir.empty() || options.tuning || options.subrects || options.maskTests || options.presetTests || options.uiTests || options.runtimeTests) && failures == 0)
     {
         Model model;
         model.populate = bzPopulate;
@@ -2774,6 +2808,8 @@ int wmain(int argc, wchar_t** argv)
         basic.depth = depthTexture;
         basic.motion = motionTexture;
         basic.output = outputTexture;
+        if (!options.labDir.empty() && (!own || !Lab::Sweep(model, handle, evalBlock, basic, options.labDir, options.gpuReadout)))
+            ++failures;
         if(!options.responseDir.empty() && !ResponseSweep(model,handle,evalBlock,basic,options.responseDir))
             ++failures;
         if (options.tuning)
@@ -2827,6 +2863,7 @@ int wmain(int argc, wchar_t** argv)
     // shuts NGX down (the model's own Shutdown1, then the core's), each step guarded and on its own line; our two
     // parameter blocks stay allocated, as dxgi.dll leaves them (DestroyParameters before the core's Shutdown1 faults
     // inside the core). Whether the process then exits cleanly shows in its exit code.
+    Lab::Forget();
     if (failures == 0 && g_mustFail == 0)
         Say("PASS");
     else if (failures != 0)
