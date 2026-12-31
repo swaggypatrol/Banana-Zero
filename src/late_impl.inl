@@ -62,6 +62,9 @@ bool LatePrepare(ID3D12GraphicsCommandList* list, const ListState& game, const E
     direct = { reinterpret_cast<uintptr_t>(list), reinterpret_cast<uintptr_t>(f.depth),
                reinterpret_cast<uintptr_t>(f.motion), reinterpret_cast<uintptr_t>(f.output), game.epoch,
                direct.serial + 1u, unsigned(GetCurrentThreadId()), f.width, f.height };
+    const bool scoped = currentSL.valid && currentSL.command == list && game.epoch;
+    observers.Begin(scoped ? direct.command : 0, currentSL.frame, currentSL.viewport, direct.thread);
+    fg.recent = fg.seen && unsigned(direct.serial - fg.lastSeen) < 12;
     watchPresentation.store(s.lateNR && currentSL.valid, std::memory_order_relaxed);
     if (UIBegin(list,game,input,source,preview))
     {

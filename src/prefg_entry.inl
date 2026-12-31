@@ -3,7 +3,14 @@
 // repeats and retire it by a marker on the *consumer* command list.
 NrFGToken NrBeforeFG(ID3D12GraphicsCommandList* list,NVSDK_NGX_Parameter* p)
 {
-    if(!list || !p || !TryAcquireSRWLockExclusive(&g_lock))return {};
+    if(!list || !p)return {};
+    const auto expected=observers.Scene();
+    if(!expected || uintptr_t(NrNgx::Resource(p,"DLSSG.HUDLess"))!=expected)
+    {
+        observers.unpairedFG.fetch_add(1,std::memory_order_relaxed);
+        return {};
+    }
+    if(!TryAcquireSRWLockExclusive(&g_lock))return {};
     NrFGToken token{};
     if(g_nr.ready && !g_nr.off.load() && !nativeNR.load() && direct.serial)
     {

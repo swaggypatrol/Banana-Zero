@@ -65,6 +65,7 @@
 #include "menu_style.h"
 #include "nr_dx12.h"
 #include "nr_output.h"
+#include "nr_observer_gate.h"
 #include "nr_schedule_test.h"
 #include "nr_inputs_test.h"
 #include "overlay_dx12.h"
@@ -568,8 +569,72 @@ void TestFilterMigration()
           "filters: clamp out-of-range, reject non-finite, supply default mix");
 }
 
+void TestObserverGate()
+{
+    NrObserverGate gate;
+    gate.Begin(33, 42, 8, 9);
+    gate.PublishScene(101);
+    Check(gate.Tag(33, 42, 8) && gate.Tag(33, 0, 8, false) && gate.Direct(9) && gate.Scene() == 101 &&
+              !gate.Tag(33, 42, 9) && !gate.Tag(33, 41, 8) && !gate.Tag(32, 42, 8) && !gate.Direct(8),
+          "observer: owner, scope, legacy tags and verified frame-generation scene");
+    gate.Clear();
+    Check(!gate.Tag(33, 42, 8) && !gate.Scene() && !gate.Direct(9), "observer: cleared on reset");
+
+    // A different recorder publishes its next HUD before SR, with no paired FG scene.
+    // It must never enter the render lock, even during publication or list reuse.
+    SRWLOCK render = SRWLOCK_INIT;
+    std::atomic<bool> start{};
+    unsigned admitted = 0, skipped = 0;
+    std::thread worker([&] {
+        while (!start.load()) std::this_thread::yield();
+        for (unsigned i = 1; i <= 100000; ++i)
+        {
+            const bool tag = gate.Tag(99, i, 8);
+            const bool stale = gate.Tag(33, i + 100000, 8);
+            if (tag || stale || gate.Direct(11) || gate.Scene())
+            {
+                AcquireSRWLockExclusive(&render);
+                ++admitted;
+                ReleaseSRWLockExclusive(&render);
+            }
+        }
+    });
+    start.store(true);
+    for (unsigned i = 1; i <= 100000; ++i)
+    {
+        if (!TryAcquireSRWLockExclusive(&render)) { ++skipped; continue; }
+        gate.Clear();
+        gate.Begin(33, i, 8, 9);
+        ReleaseSRWLockExclusive(&render);
+    }
+    worker.join();
+    Check(!admitted && !skipped && gate.rejectedTags.load() == 200004 && gate.Tag(33, 100000, 8),
+          "observer: 200000 unrelated callbacks, %u admitted, %u busy evaluations", admitted, skipped);
+}
+
 void TestHighlightSettings()
 {
+    for (bool hdr : { false, true })
+    {
+        int previous = -1;
+        float priorPeak = 2.0f;
+        bool monotone = true;
+        for (int step = 0; step <= 100; ++step)
+        {
+            const float percent = float(step);
+            const int code = NrHighlightSun(percent, hdr);
+            const float c = NrHighlightCompression(percent);
+            const float peak = NrProtectedPeak(0.71f, 0.56f, 1.0f, hdr, c);
+            monotone &= previous <= code && code <= NrHighlightField && peak < priorPeak && peak >= 0.56f &&
+                        NrProtectedPeak(0.2f, 0.1f, 1.0f, hdr, c) == 0.2f &&
+                        NrProtectedPeak(0.8f, 0.9f, 1.0f, hdr, c) == 0.8f;
+            previous = code;
+            priorPeak = peak;
+        }
+        Check(monotone && previous == NrHighlightField && NrHighlightSun(0, hdr) < NrHighlightField - 20 &&
+                  NrHighlightSun(50, hdr) < NrHighlightField - 5,
+              "highlights: %s sun disappears once, protected peaks decline across all 101 settings", hdr ? "HDR" : "SDR");
+    }
     Check(Settings{}.highlightProtection == 50.0f && !Settings{}.highlightTest,
           "highlights: default 50 percent with pattern off");
     WriteAll(g_ini, "HighlightProtection=-1\r\n");
@@ -1358,7 +1423,10 @@ void TestHighlightPanel()
     const bool frozen = FreezeWanted();
     Check(start() && clean() && FreezeWanted() == frozen && SettingsCurrent().highlightProtection == 50.0f,
           "panel: calibration is live without changing freeze, slider or file");
-    Check(Click("HighlightTest") && stopped() && clean(), "panel: Done ends calibration without saving");
+    Check(Centre("HighlightPatch", &x, &y) && x > io.DisplaySize.x / 2 && y == io.DisplaySize.y / 2,
+          "panel: test reference is drawn in the display overlay beside the controls");
+    Check(Click("HighlightTest") && stopped() && clean() && !Centre("HighlightPatch", &x, &y),
+          "panel: Done ends calibration without saving");
     Check(start() && Click("HighlightProtection", 0.98f) && SettingsCurrent().highlightProtection == 100.0f &&
               SettingsCurrent().highlightTest && !clean(), "panel: slider updates during calibration");
     Check(Click("HighlightProtection", 0.5f, 1) && SettingsCurrent().highlightProtection == 50.0f &&
@@ -2544,6 +2612,7 @@ int main(int argc, char** argv)
     TestPassSettings();
     TestExposureStability();
     TestFilterMigration();
+    TestObserverGate();
     TestHighlightSettings();
     TestMaskSettings();
     TestModelScaleSteps();

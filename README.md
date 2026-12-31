@@ -179,8 +179,8 @@ the input shoulder and white-point scaling. A clipped peak has no unique inverse
 substantially. The game can still apply its own post-processing.
 
 **Pure NR+** uses a smooth curve on the brightest linear RGB channel and scales all three channels together.
-The curve starts above twice the white point on a linear HDR target or 80% of linear white on an SDR target.
-If the original pixel was already brighter, the curve starts at its original peak. Below that threshold, with
+The curve starts at 40% of the working white point in linear light. For an already brighter pixel, only
+the extra light above the original peak is compressed. Brighter peaks receive stronger protection. Below the threshold, with
 manual colour and exposure stability off, the result is identical to Pure NR. The curve samples no neighbouring pixels. It reduces
 contrast in highlights and cannot restore detail already clipped in the model's output.
 
@@ -188,13 +188,14 @@ contrast in highlights and cannot restore detail already clipped in the model's 
 
 Leave the game's HDR settings as calibrated. Choose **Pure NR+ → Test highlights**.
 Set **Protect whites** to 100% and move left until you can just make out the sun in the bright
-square on the right. Click **Done** to hide it. The slider saves automatically. Right-click it for
-the original 50% curve. At 0% the protection is off and manual colour still works.
+square beside the menu. Click **Done** to hide it. The slider saves automatically. Right-click it for
+the default 50%. At 0% the protection is off and manual colour still works.
 
-The sun and its background are two neutral test levels processed by the same curve as a new NR highlight.
-They bypass model inference and manual colour. The game may still tone-map both. This is a visual check
-of highlight separation in that scene. If the square stays blank, reset to 50% and compare real reflections
-or bright clouds. Changing tabs or closing the menu also hides the square. It never starts on its own.
+The sun shows the relative separation of two sample highlights after the same curve used for the scene.
+The menu holds the background at a fixed grey below menu white and draws the chart after game post-processing.
+The chart stays out of the game's exposure meter and bloom. It gives a repeatable starting point.
+Check reflections or clouds that NR actually brightens. A light already this bright in the game may look
+unchanged. Changing tabs or closing the menu also hides the square.
 
 #### Adaptive lighting
 

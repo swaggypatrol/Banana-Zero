@@ -734,6 +734,46 @@ void SkyAutoMask(Settings& d, const NrStatusState& st, bool* commit)
         ImGui::TextDisabled("Active blend   %s", ModelBlendName(ModelMaskBlendMode(st.model, mm, sky)));
 }
 
+// Draw only in the presentation overlay. Its SDR, scRGB and PQ conversions already
+// honour menu brightness. No artificial light enters the scene, meter or game bloom.
+void HighlightReference(float percent, bool linear)
+{
+    const ImVec2 screen = ImGui::GetIO().DisplaySize;
+    const float left = ImGui::GetWindowPos().x;
+    const float right = screen.x - left - ImGui::GetWindowSize().x;
+    const float available = std::fmax(left, right);
+    const float side = std::floor(std::fmin(0.18f * std::fmin(screen.x, screen.y), 0.8f * available));
+    if (side < 8.0f)
+        return;
+    const float inset = std::fmin(0.16f * screen.x, 0.5f * available);
+    const ImVec2 lo(std::floor((right >= left ? screen.x - inset : inset) - side * 0.5f),
+                    std::floor((screen.y - side) * 0.5f));
+    const ImVec2 hi(lo.x + side, lo.y + side);
+    const ImVec2 mid(lo.x + side * 0.5f, lo.y + side * 0.5f);
+    const float border = std::ceil(side * 0.055f);
+    const int field = NrHighlightField;
+    const int sun = NrHighlightSun(percent, linear);
+    ImDrawList* draw = ImGui::GetBackgroundDrawList();
+    draw->PushClipRect(lo, hi, true);
+    draw->AddRectFilled(lo, hi, IM_COL32(45, 45, 45, 255));
+    draw->AddRectFilled(ImVec2(lo.x + border, lo.y + border), ImVec2(hi.x - border, hi.y - border),
+                        IM_COL32(field, field, field, 255));
+    if (sun < field)
+    {
+        const ImU32 ink = IM_COL32(sun, sun, sun, 255);
+        draw->AddCircleFilled(mid, side * 0.155f, ink);
+        for (int i = 0; i < 8; ++i)
+        {
+            const float angle = i * 0.78539816f;
+            const float dx = side * std::cos(angle), dy = side * std::sin(angle);
+            draw->AddLine(ImVec2(mid.x + dx * 0.21f, mid.y + dy * 0.21f),
+                          ImVec2(mid.x + dx * 0.32f, mid.y + dy * 0.32f), ink, side * 0.046f);
+        }
+    }
+    draw->PopClipRect();
+    RecordRect("HighlightPatch", lo, hi);
+}
+
 bool PurePage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
 {
     Settings& d = m.draft;
@@ -791,7 +831,8 @@ bool PurePage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
             "Zero disables protection. The game's HDR calibration stays unchanged.");
     if (live && d.highlightTest)
     {
-        ImGui::TextWrapped("Lower from 100%% until the sun on the right is barely visible.");
+        HighlightReference(d.highlightProtection, st.linear);
+        ImGui::TextWrapped("Lower from 100%% until the sun is barely visible. Check real highlights too.");
     }
 
     ImGui::Separator();

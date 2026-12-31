@@ -45,6 +45,7 @@
 #include "list_state.h"
 #include "late_sl.h"
 #include "late_pair.h"
+#include "nr_observer_gate.h"
 thread_local LateScope currentSL{};
 #include "log.h"
 #include "ngx_hook.h"
@@ -574,6 +575,7 @@ struct Nr
 
 Nr g_nr;
 SRWLOCK g_lock = SRWLOCK_INIT;
+NrObserverGate observers;
 
 // What NrPreview hands the menu. The render thread writes it under g_previewLock (after g_lock, never the other way
 // round); the menu holds the lock only to copy it out, so the render thread never waits longer than that copy.
@@ -2185,7 +2187,7 @@ NrConstants FrameConstants(const Frame& f, const Settings& s, WhiteSource source
     c.baseY = f.baseY;
     c.frame = uint32_t(frameIndex + 1);
     c.shoulder = s.shoulder;
-    NrSetOutput(c, s, ViewFormat(f.outputDesc.Format));
+    NrSetOutput(c, s);
     c.whiteScale = 1.0f;
     if (s.compare) // the split screen (M3): the original's share of the width, never the whole of it
         c.splitX = Min(unsigned(float(f.width) * s.compareSplit / 100.0f + 0.5f), f.width - 2) | 1u;
@@ -3504,6 +3506,7 @@ Skip Evaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* params, cons
     const uint64_t owner = g_nr.sourceId.load(std::memory_order_relaxed);
     if (owner != kNoSource && owner != source.id)
         return kSkipOtherSource;
+    observers.Clear();
     if (owner == kNoSource && FreezeActive())
         FreezeRelease(); // the old source was released, even a same-sized replacement needs its own picture
     if (!g_nr.settingsLoaded)
@@ -3662,7 +3665,8 @@ Skip Evaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* params, cons
 #include "prefg_entry.inl"
 void NrSampleDirect(const SlInputSample& sample)
 {
-    if (!sample.command || (!sample.hud && !sample.back) || !TryAcquireSRWLockExclusive(&g_lock)) return;
+    if (!sample.command || (!sample.hud && !sample.back) || !observers.Direct(GetCurrentThreadId()) ||
+        !TryAcquireSRWLockExclusive(&g_lock)) return;
     if (g_nr.device && g_nr.ready && !g_nr.off.load() && direct.serial)
     {
         static unsigned n{}, b{}, oldFrame{}, oldSerial{}, oldView{}, consecutive{}, sameRecording{}, tracked{};
@@ -3726,7 +3730,8 @@ void NrBeforeHudless(const LateTag& tag)
         Log("Late NR: HUDLessColor #%u frame-tag %d viewport %u extent %ux%u state %u volatile %d cmd %d same-backbuffer %d UI %d",
             n, tag.numbered, tag.viewport, tag.width, tag.height, tag.state, tag.volatileNow, tag.command != nullptr,
             tag.backbuffer, tag.ui);
-    if (!TryAcquireSRWLockExclusive(&g_lock)) return;
+    if (!observers.Tag(uintptr_t(tag.command), tag.frame, tag.viewport, tag.numbered) ||
+        !TryAcquireSRWLockExclusive(&g_lock)) return;
     if (!pair.eligible || !tag.numbered || pair.lastHud!=direct.serial || tag.frame!=pair.frame || tag.viewport!=pair.view)
         LateRecord(tag);
     ReleaseSRWLockExclusive(&g_lock);
@@ -3799,6 +3804,7 @@ namespace
 // GPU for its own features, and nothing of ours is in flight either, since our commands ride its command lists.
 unsigned ReleaseEverything()
 {
+    observers.Clear();
     unsigned released = 0;
     Log("Pass2 totals: %llu successful evaluations, errors=%u",second.calls,second.errors);
     RetireSecond();
@@ -3993,6 +3999,10 @@ size_t NrDescribeInterval(char* out, size_t size)
     }
     if (!first)
         add(")");
+    const auto tags = observers.rejectedTags.load(std::memory_order_relaxed);
+    const auto fgMiss = observers.unpairedFG.load(std::memory_order_relaxed);
+    if (tags || fgMiss)
+        add(", ignored before lock (total tags %llu, unpaired FG %llu)", tags, fgMiss);
     const uint64_t applied = g_nr.resetsApplied.load(std::memory_order_relaxed);
     const uint64_t gameResets = g_nr.gameResets.load(std::memory_order_relaxed);
     add(", the model's history reset %llu times (%llu at the game's request)",

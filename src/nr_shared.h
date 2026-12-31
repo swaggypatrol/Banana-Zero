@@ -109,9 +109,6 @@
 #define NR_FLAG_UNRESTRICTED 0x2000 // apply the full gain without MaxGainEV
 #define NR_FLAG_PURE 0x4000         // 1:1 model RGB instead of the composite
 #define NR_FLAG_PROTECT 0x8000      // Pure NR+: soften new highlights and allow manual colour
-#define NR_FLAG_HIGHLIGHT_TEST 0x10000 // temporary neutral sun patch on the final output only
-#define NR_FLAG_TEST_U8 0x20000       // the test patch is written to 8-bit UNORM
-#define NR_FLAG_TEST_R11 0x40000      // match all three patch channels to the blue precision
 #define NR_FLAG_STABILIZE 0x80000     // u1 contains the same-frame correction for Pure NR+
 #define NR_FLAG_STABLE_SCENE 0x100000 // Adaptive: use scene data to validate history, correct NR gain only
 #define NR_FLAG_STABLE_DEPTH 0x200000 // readable depth in t0 for exposure metering and sky compositing
@@ -205,7 +202,7 @@ struct NrConstants
     // 1 - GlobalColour.
     NR_FLOAT castColour;
     NR_FLOAT statsScale; // fixed-point units per sum: NrStatsScale(modelWidth, modelHeight)
-    NR_FLOAT highlightCompression; // Pure NR+ curve coefficient: 0 bypasses, 1 is the original roll-off
+    NR_FLOAT highlightCompression; // Pure NR+ curve coefficient: 0 bypasses, 1 is the default roll-off
     NR_FLOAT hueCos;
     NR_FLOAT hueSinScale;
     NR_FLOAT redGain;
@@ -366,3 +363,37 @@ static_assert(NR_STABILITY_BYTES >= NR_S_WORDS * 4);
                         // written by the pass after it, so both ends match only once the whole copy has landed
 #define NR_D_WHITE 1    // the white point used, as float bits
 #define NR_D_EXPOSURE 2 // the exposure texture's value, as float bits (0 when none)
+
+// One response for the scene shader and the menu reference. Both inputs are linear.
+// Weight by the absolute NR level relative to white so a small lift on an already bright
+// cloud responds too. Only the surplus above the source and the onset is compressed.
+// For fixed source, the derivative stays positive at every finite compression.
+inline float NrProtectedPeak(float peak, float original, float white, bool linearHdr, float compression)
+{
+    const float onset = linearHdr ? 0.40f * white : 0.40f;
+    const float base = original > onset ? original : onset;
+    if (peak <= base || compression <= 0.0f)
+        return peak;
+    const float room = linearHdr ? 1.40f * white : 0.90f;
+    return base + (peak - base) * (room / (room + (peak - onset) * compression));
+}
+
+#ifdef __cplusplus
+inline float NrHighlightCompression(float percent)
+{
+    const float remaining = 100.0f - percent;
+    return percent / (remaining > 1.0f ? remaining : 1.0f);
+}
+
+// Normalise the pair together to keep the surround fixed at menu grey 220. Quantise
+// only the relative level once, after compression. Both codes are in the sRGB power segment.
+constexpr int NrHighlightField = 220;
+inline int NrHighlightSun(float percent, bool linearHdr)
+{
+    const float c = NrHighlightCompression(percent);
+    const float sun = NrProtectedPeak(linearHdr ? 1.20f : 0.72f, 0.42f, 1.0f, linearHdr, c);
+    const float field = NrProtectedPeak(linearHdr ? 1.60f : 1.0f, 0.42f, 1.0f, linearHdr, c);
+    constexpr float offset = 0.055f * 255.0f;
+    return int((NrHighlightField + offset) * std::pow(sun / field, 1.0f / 2.4f) - offset + 0.5f);
+}
+#endif

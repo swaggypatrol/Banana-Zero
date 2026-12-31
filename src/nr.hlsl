@@ -196,69 +196,6 @@ float3 ManualColour(float3 result, float3 source, float white, bool linearHdr)
     return linearHdr ? result : SrgbEncode(saturate(result));
 }
 
-// Shared by the frame and its calibration patch. There is no separate opacity control on the symbol.
-float HighlightPeak(float peak, float original, float white, bool linearHdr)
-{
-    const float knee = max(original, linearHdr ? 2.0 * white : 0.80);
-    if (peak <= knee || g.highlightCompression <= 0.0)
-        return peak;
-    // Unit slope at the knee, positive above it. SDR is already bounded, so use a gentler curve
-    // to preserve differences between adjacent 8-bit levels.
-    const float room = linearHdr ? knee : 3.0 * (1.0 - knee);
-    const float extra = peak - knee;
-    return knee + room * (extra / (room + extra * g.highlightCompression));
-}
-
-// Static 8x8 ordered dithering on the test patch only. Rounding each large flat region to one
-// 8-bit code can otherwise make the sun reappear and disappear at successive slider positions.
-// On R11G11B10 use the same representable grey on all three channels to avoid a false blue edge.
-float PatchLevel(float value, uint2 q)
-{
-    if ((g.flags & (NR_FLAG_TEST_U8 | NR_FLAG_TEST_R11)) == 0)
-        return value;
-    const uint i = q.x ^ q.y;
-    const uint rank = ((i & 1) << 5) | ((q.y & 1) << 4) | ((i & 2) << 2) | ((q.y & 2) << 1) |
-                      ((i & 4) >> 1) | ((q.y & 4) >> 2);
-    const float threshold = (float(rank) + 0.5) / 64.0;
-    const bool byteTarget = (g.flags & NR_FLAG_TEST_U8) != 0;
-    const float unit = byteTarget ? 1.0 / 255.0 : exp2(floor(log2(max(value, exp2(-14.0)))) - 5.0);
-    // The largest finite value shared by all three R11G11B10 channels is the blue maximum.
-    return min(byteTarget ? 1.0 : 64512.0, floor(value / unit + threshold) * unit);
-}
-
-// A neutral sun surrounded by brighter white. Both levels represent new highlights over a dark source.
-// Use the current input white point and the game's output format. The model and the manual colour
-// controls never see this pattern, but the game's later tone mapping still acts on it.
-bool HighlightPatch(uint2 q, float white, bool linearHdr, out float value)
-{
-    value = 0.0;
-    const uint start = g.splitX == 0 ? 0 : min(g.width, g.splitX + 2);
-    const uint available = g.width - start;
-    const uint side = min(min(g.width, g.height) / 5, available * 4 / 5);
-    const uint margin = min(side / 2, (available - side) / 2);
-    const uint2 pos = q - uint2(g.width - margin - side, (g.height - side) / 2);
-    if (side < 12 || any(pos >= side))
-        return false;
-
-    // Dark surround. Fold each octant onto the same ray, with a one-pixel edge on the shape.
-    const float2 p = abs(float2(pos) + 0.5 - 0.5 * side);
-    if (max(p.x, p.y) >= 0.46 * side)
-    {
-        value = PatchLevel(linearHdr ? min(0.035 * white, kMaxOutput) : SrgbEncode1(0.035), pos);
-        return true;
-    }
-    const float2 axis = float2(max(p.x, p.y), min(p.x, p.y));
-    const float2 diag = float2(p.x + p.y, abs(p.x - p.y)) * 0.70710678;
-    const float2 ray = axis.y < diag.y ? axis : diag;
-    const float disc = length(p) - 0.15 * side;
-    const float spoke = length(ray - float2(clamp(ray.x, 0.225 * side, 0.310 * side), 0.0)) - 0.026 * side;
-    const float sun = saturate(0.5 - min(disc, spoke));
-    const float peak = linearHdr ? min(lerp(8.0, 4.0, sun) * white, kMaxOutput) : lerp(1.0, 0.95, sun);
-    const float rolled = HighlightPeak(peak, 0.0, white, linearHdr);
-    value = PatchLevel(linearHdr ? rolled : SrgbEncode1(rolled), pos);
-    return true;
-}
-
 // Game light. Only the *change* in log luminance passes through the small spatial filter.
 // The 8x8 tile and its 2-pixel border come from immutable input/model textures. Reading
 // neighbours from the in-place output would race neighbouring threads at tile boundaries.
@@ -424,7 +361,7 @@ float3 ProtectOutput(float3 direct, float3 frame, float white, bool linearHdr, f
         light *= factor;
     }
     const float peak = Max3(light);
-    const float rolled = HighlightPeak(peak, Max3(source), white, linearHdr);
+    const float rolled = NrProtectedPeak(peak, Max3(source), white, linearHdr, g.highlightCompression);
     if (rolled < peak)
         light *= rolled / peak;
     else if (sky == 0.0 && factor == 1.0 && (g.flags & (NR_FLAG_GRADE | NR_FLAG_BANDS)) == 0)
@@ -432,7 +369,7 @@ float3 ProtectOutput(float3 direct, float3 frame, float white, bool linearHdr, f
     if (sky > 0.0)
     {
         const float skyPeak = Max3(skyLight);
-        const float protectedPeak = HighlightPeak(skyPeak, Max3(source), white, linearHdr);
+        const float protectedPeak = NrProtectedPeak(skyPeak, Max3(source), white, linearHdr, g.highlightCompression);
         if (protectedPeak < skyPeak)
             skyLight *= protectedPeak / skyPeak;
         light = sky >= 1.0 ? skyLight : lerp(light, skyLight, sky);
@@ -1030,15 +967,6 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         if (id.x >= corner.x && id.x < corner.x + g.badgeSize && id.y >= corner.y && id.y < corner.y + g.badgeSize)
         {
             result.rgb = float3(0.0, white, 0.0);
-            write = true;
-        }
-    }
-    if ((g.flags & NR_FLAG_HIGHLIGHT_TEST) != 0)
-    {
-        float level;
-        if (HighlightPatch(id.xy, white, linearHdr, level))
-        {
-            result.rgb = level.xxx;
             write = true;
         }
     }

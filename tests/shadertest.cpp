@@ -1013,7 +1013,7 @@ NrConstants Constants(const Scene& s, const Setup& u, uint32_t mode)
     settings.nrSky = u.nrSky;
     settings.highlightProtection = u.highlightProtection;
     settings.highlightTest = u.highlightTest;
-    NrSetOutput(c, settings, s.format ? s.format->dxgi : DXGI_FORMAT_UNKNOWN);
+    NrSetOutput(c, settings);
     // Generate old flags only for reference comparisons, using the same compiled shaders.
     if (u.outputMode != OutputMode::PurePlus)
     {
@@ -4088,7 +4088,10 @@ void TestGameContrast(const Format& f)
 void TestHighlightPatch(const Format& f)
 {
     using ref::F3;
-    Scene s = MakeSceneOf(f, 400, 320, 4, [](UINT, UINT) { return Pixel { 0.15f, 0.20f, 0.10f, 0.75f }; });
+    Scene s = MakeSceneOf(f, 400, 320, 4, [&](UINT, UINT) {
+        const float value = f.linear ? 0.84f : ref::SrgbEncode1(0.42f);
+        return Pixel { value, value, value, 0.75f };
+    });
     Setup u;
     u.outputMode = OutputMode::PurePlus;
     u.linear = f.linear;
@@ -4099,86 +4102,60 @@ void TestHighlightPatch(const Format& f)
     const auto proxy = EncodeAndReadProxy(s, u);
     u.highlightTest = true;
     Check(EncodeAndReadProxy(s, u) == proxy, "highlight patch: %s never enters the model input", f.name);
-    const auto at = [&](UINT x, UINT y) { return (size_t(s.baseY + y) * s.textureWidth + s.baseX + x) * f.bytes; };
-    const auto sample = [&](const auto& image, UINT x, UINT y) {
-        return Decode(f, image.data() + at(x, y));
-    };
-    const auto average = [&](const auto& image, UINT x, UINT y) {
-        double total = 0.0;
-        for (UINT i = 0; i < 8; ++i)
-            for (UINT j = 0; j < 8; ++j)
-            {
-                const Pixel p = sample(image, x + i, y + j);
-                total += f.linear ? p.r / WhiteOf(u) : ref::SrgbDecode1(p.r);
-            }
-        return float(total / 64.0);
-    };
-    const auto reference = RunComposite(s, u, proxy);
-    // Rectangle [304, 368) x [128, 192) inside the output subrect, centred at (336,160).
-    bool outside = true, neutral = true;
-    for (UINT ty = 0; ty < s.textureHeight; ++ty)
-        for (UINT tx = 0; tx < s.textureWidth; ++tx)
-        {
-            const size_t off = (size_t(ty) * s.textureWidth + tx) * f.bytes;
-            if (tx - s.baseX - 304 >= 64 || ty - s.baseY - 128 >= 64)
-                outside &= !std::memcmp(reference.data() + off, s.bytes.data() + off, f.bytes);
-            else
-            {
-                const Pixel p = Decode(f, reference.data() + off);
-                neutral &= Finite(p) && p.r == p.g && p.g == p.b && p.a == s.texture[off / f.bytes].a;
-            }
-        }
-    Check(outside && neutral, "highlight patch: %s neutral RGB, alpha and every outside pixel untouched", f.name);
+    // No test light enters the game's post effects, even during split or manual grading.
+    CheckUntouched(s, RunComposite(s, u, proxy), "highlight patch: no scene light on passthrough");
+    const auto model = Encode(MakeModel(DecodeAll(kHalf, proxy), [&](F3, size_t i) {
+        const unsigned x = unsigned(i % s.width);
+        const float hdr = x < 100 ? 0.71f : x < 200 ? 1.20f : x < 300 ? 1.60f : 4.0f;
+        const float m = f.linear ? ref::Shoulder(hdr, u.knobs.shoulder) :
+                                   (x < 100 ? 0.55f : x < 200 ? 0.72f : x < 300 ? 0.90f : 1.0f);
+        return F3 { m, m, m };
+    }));
     u.grade.tint = 0.2f;
     u.grade.warmth = -0.15f;
     u.grade.foliage = 0.8f;
     u.splitX = 200;
-    const auto graded = RunComposite(s, u, proxy);
-    bool match = true;
-    for (UINT y = 128; y < 192; ++y)
-        match &= !std::memcmp(graded.data() + at(304, y), reference.data() + at(304, y), 64 * f.bytes);
-    Check(match && !std::memcmp(graded.data() + at(0, 160), s.bytes.data() + at(0, 160), 198 * f.bytes) &&
-              std::memcmp(graded.data() + at(240, 160), s.bytes.data() + at(240, 160), f.bytes) != 0,
-          "highlight patch: %s bypasses manual grade, split and left side preserved", f.name);
+    const auto graded = RunComposite(s, u, model);
+    u.highlightTest = false;
+    Check(graded == RunComposite(s, u, model) && graded != s.bytes,
+          "highlight patch: %s grading and split identical over entire scene with chart on/off", f.name);
     u.grade = {};
     u.splitX = 0;
-    const auto model = Encode(MakeModel(DecodeAll(kHalf, proxy), [&](F3, size_t i) {
-        const bool sun = i % s.width < 200;
-        const float m = f.linear ? ref::Shoulder(sun ? 4.0f : 8.0f, u.knobs.shoulder) : (sun ? 0.95f : 1.0f);
-        return F3 { m, m, m };
-    }));
-    float prev = 100.0f;
-    bool decreasing = true;
-    for (float percent : { 0.0f, 50.0f, 80.0f, 100.0f })
+    u.outputMode = OutputMode::PureNR;
+    const auto direct = RunComposite(s, u, model);
+    u.outputMode = OutputMode::PurePlus;
+    const auto at = [&](const auto& image, UINT x) {
+        const size_t off = (size_t(s.baseY + 160) * s.textureWidth + s.baseX + x) * f.bytes;
+        const float r = Decode(f, image.data() + off).r;
+        return f.linear ? r / WhiteOf(u) : ref::SrgbDecode1(r);
+    };
+    const float source = at(s.bytes, 50);
+    float prior[4] = { 100, 100, 100, 100 };
+    for (float percent : { 0.0f, 25.0f, 50.0f, 75.0f, 87.0f, 100.0f })
     {
+        u.highlightTest = true;
         u.highlightProtection = percent;
         const auto samples = RunComposite(s, u, model);
-        const float sun = average(samples, 332, 156);
-        const float field = average(samples, 352, 176);
-        const float delta = field - sun;
-        decreasing &= delta >= 0.0f && delta < prev;
-        prev = delta;
-        const float tol = f.linear ? 0.045f : 0.006f;
-        const float knee = f.linear ? 2.0f : 0.8f;
-        const float room = f.linear ? 2.0f : 0.6f;
-        const auto expected = [&](float value) {
+        u.highlightTest = false;
+        Check(samples == RunComposite(s, u, model) && (percent != 0 || samples == direct),
+              "highlight patch: %s %.0f%% no test pixels in scene, 0%% preserves Pure NR", f.name, percent);
+        bool ok = true;
+        for (UINT i = 0; i < 4; ++i)
+        {
+            const UINT x = i * 100 + 50;
+            const float peak = at(direct, x);
             const float slope = percent / std::max(1.0f, 100.0f - percent);
-            return knee + (value - knee) / (1.0f + slope * (value - knee) / room);
-        };
-        Check(std::fabs(sun - expected(f.linear ? 4.0f : 0.95f)) < tol &&
-                  std::fabs(field - expected(f.linear ? 8.0f : 1.0f)) < tol &&
-                  std::fabs(sun - average(samples, 80, 120)) < (f.linear ? 0.035f * sun : tol) &&
-                  std::fabs(field - average(samples, 240, 120)) < (f.linear ? 0.055f * field : tol),
-              "highlight patch: %s %.0f%% sun %.5f field %.5f match new highlights", f.name, percent, sun, field);
+            const float expected = source + (peak - source) /
+                (1.0f + slope * (peak - 0.40f) / (f.linear ? 1.40f : 0.90f));
+            const float actual = at(samples, x);
+            ok &= actual < prior[i] && actual >= source && std::fabs(actual - expected) <
+                  (f.dxgi == kSmall.dxgi ? 0.022f : f.linear ? 0.004f : 0.009f);
+            prior[i] = actual;
+        }
+        Check(ok, "highlights: %s %.0f%% in-scene peaks %.4f %.4f %.4f %.4f, source %.4f",
+              f.name, percent, prior[0], prior[1], prior[2], prior[3], source);
     }
-    Check(decreasing && prev < 0.002f, "highlight patch: %s sun contrast falls to near zero", f.name);
-    u.highlightTest = false;
-    u.highlightProtection = 0.0f;
-    const auto noProtection = RunComposite(s, u, model);
-    u.outputMode = OutputMode::PureNR;
-    u.highlightTest = true; // stale request in another mode cannot paint a patch
-    Check(RunComposite(s, u, model) == noProtection, "highlight patch: %s 0 percent matches Pure NR", f.name);
-    u.outputMode = OutputMode::PurePlus;
+    u.highlightTest = true;
     u.knobs.detail = 0.0f;
     CheckUntouched(s, RunComposite(s, u, model), "highlight patch: zero strength");
     Drop(s);
@@ -4214,7 +4191,7 @@ void TestPurePlus(const Format& f)
             const float v = (x ^ unsigned(i / s.width)) & 1 ? 0.18f : 0.22f;
             return F3 { v, v * 0.65f, v * 0.4f };
         }
-        // A ramp at constant hue starts below the knee and ends at the model's brightest value.
+        // A ramp at constant hue ends at the model's brightest value.
         const float peak = x >= 48 ? 1.0f : (f.linear ? 0.90f + 0.10f * (x - 32) / 15.0f
                                                       : 0.76f + 0.24f * (x - 32) / 15.0f);
         return F3 { peak, 0.50f * peak, 0.25f * peak };
@@ -4233,7 +4210,7 @@ void TestPurePlus(const Format& f)
     };
     bool exact = true;
     for (UINT y = 0; y < s.height; ++y)
-        exact &= !std::memcmp(safe.data() + at(0, y), direct.data() + at(0, y), 33 * f.bytes);
+        exact &= !std::memcmp(safe.data() + at(0, y), direct.data() + at(0, y), 32 * f.bytes);
     Check(exact && read(safe, 0).r > read(safe, 1).r && read(safe, 1).r > 0.0f,
           "Pure NR+: %s new 1-pixel detail over black matches Pure NR byte for byte", f.name);
     bool ramp = true;
@@ -4246,8 +4223,11 @@ void TestPurePlus(const Format& f)
         ramp &= c.r >= previous && std::fabs(c.g / c.r - 0.50f) < 0.02f && std::fabs(c.b / c.r - 0.25f) < 0.02f;
     }
     const float hot = read(safe, 47).r;
+    const float top = read(direct, 47).r / WhiteOf(u);
+    const float delta = top - 0.40f;
+    const float expected = top - delta * delta / ((f.linear ? 1.40f : 0.90f) + delta);
     Check(ramp && steps >= 14 && hot < read(direct, 47).r &&
-              (f.linear ? hot > 3.90f * WhiteOf(u) && hot < 4.0f * WhiteOf(u) : std::fabs(hot - 0.95f) < 0.01f),
+              std::fabs(hot / WhiteOf(u) - expected) < (f.dxgi == kSmall.dxgi ? 0.025f : 0.01f),
           "Pure NR+: %s smooth highlights, colour ratios intact, %u distinct steps, peak %g", f.name, steps, hot);
     Check(!std::memcmp(safe.data() + at(56, 0), direct.data() + at(56, 0), 8 * f.bytes) &&
               read(safe, 56).r == s.Frame(56, 0).r, "Pure NR+: %s existing bright peak retained", f.name);
