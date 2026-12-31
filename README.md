@@ -449,6 +449,7 @@ file next to the game (that one is not picked up then, and the menu's next save 
 
 | Version | What changed |
 |---|---|
+| v0.4.2 | **Match game range** fits scene-linear HDR input, matches output brightness to the game and limits new extreme highlights. Depth-identified sky keeps its own lighting history. Adds pre-UI lens-field alignment and runtime diagnostics. Retires the separate HDR input panel, **Auto calibrate** and **Protect whites**. |
 | v0.4.1 | **Auto calibrate** replaces the sun chart. It measures one live scene and saves a single **Protect whites** value. The slider remains editable. Highlight protection now targets light added by NR. Unrelated Streamline callbacks skip the NR render lock to reduce intermittent flashes back to the original image. |
 | v0.4.0 | Pure NR+, regional lighting stability, highlight protection and manual colour. Adds adaptive material and effect masks, optional display stages with native UI correction, pre-FG sharing and an optional second pass. |
 | v0.3.5 | Switching between HT and CC Small FP8 on 310.9.16.0 reuses the two features at the current output size. Freeze stays on the selected DLSS handle. Shutdown finishes pending menu saves in order. Zero Strength skips idle model work, and zero Colour skips the separate white balance passes. Defaults and shaders are unchanged. Tested with the real model on an RTX 5090 outside games. |
@@ -536,9 +537,12 @@ withdraws exposure for the middle 32 frames. Check `NR inputs` in `dlssnr.log` f
 | `build\Release\nrprobe.exe --subrects` | the same | Runs the model on smaller pictures inside a feature made for the full one, as Model input size does: that the result matches a feature made at the smaller size, that nothing outside the smaller picture is written, how long each size takes, and which motion-vector scale it wants then |
 
 For Streamline integration checks, run each of `tests/replay_ui.py`, `tests/replay_late.py`,
-`tests/replay_adaptive.py` and `tests/replay_adaptive.py --cut` from its own empty `validation-live`
+`tests/replay_adaptive.py`, `tests/replay_adaptive.py --cut` and `tests/replay_sky.py` from its own empty
+`validation-live`
 directory after copying the eight files listed at the top of the script. These use synthetic scenes and
 tags with real DLSS and NR runtimes. No NVIDIA runtime DLL is distributed in this repository.
+The sky replay uses a fixed sky and a pulsing foreground lamp. It checks both the largest frame-to-frame
+change and the difference in sky brightness between the lamp's bright and dim phases.
 Set `BZ_VERIFY_LENS=1` for a separate run of `tests/replay_late.py` with zero, changing, missing,
 incompatible and separately submitted lens fields. Combine it with `BZ_VERIFY_DUAL=1` for two passes.
 The offline table tools take local captures and write measurement data under `lab/`.
