@@ -2676,7 +2676,11 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         ModelSetUI(g_nr.evalParams,{ui->packed.resource,channel?ui->coverage.resource:nullptr,
                    channel?nullptr:rgba?ui->coverage.resource:ui->packed.resource,modelWidth,modelHeight,true});
     }
-    const ModelSkyMask skyMask { sky, s.skyStructure };
+    // Follow the actual exported mask. A legacy material fallback or a
+    // sky-only dispatch never rescales B, even with the same INI settings.
+    const unsigned exported=material ? f.adaptiveFlags : 0;
+    const ModelSkyMask skyMask { sky, s.skyStructure,
+                                 exported&AD_HALF_B ? 2.f : exported&AD_DOUBLE_B ? .5f : 1.f };
     ModelFillTunables(g_nr.evalParams, g_nr.model, s.model, skyMask);
     if (g_nr.model.MaskBlend())
     {
@@ -2684,7 +2688,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         if (blend.mode != g_nr.blendLogged)
         {
             g_nr.blendLogged = blend.mode;
-            Log("NR: MaskBlendMode %d (%s), %s", blend.mode, ModelBlendName(blend.mode),
+            Log("NR: MaskBlendMode %d (%s), local scale %.2f, %s", blend.mode, ModelBlendName(blend.mode),double(skyMask.localScale),
                 blend.why == ModelBlendWhy::Manual ? "set by hand" : "Auto from the sky and skin sliders");
         }
     }
@@ -2700,6 +2704,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         {
             LegacyView(list,true);
             FillMask(ep,&adaptiveState.legacy);
+            ModelFillTunables(ep,g_nr.model,s.model,{true,s.skyStructure});
         }
         const int htResult=g_nr.bridge.evaluate(list,proof.handle,ep,nullptr);
         if(!proof.control)LegacyView(list,false);
@@ -2730,7 +2735,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     list->ResourceBarrier(count, barriers);
     const bool layered=delivered && runTwo &&
-        SecondRun(list,f,s,ui,constants,base,reset!=0,sky,frameIndex);
+        SecondRun(list,f,s,ui,constants,base,reset!=0,skyMask,frameIndex);
     if (fit)
     {
         Dispatch(list, g_nr.fitPipeline, fitTable, constants, modelX, modelY);
@@ -3442,6 +3447,12 @@ struct LateObservation
     uint64_t owner{};
     const char* reason{};
 } lateInfo;
+// The observer rejects unrelated recordings before taking the render lock.
+// Carry a diagnostic only. No hint returned here grants access to a resource.
+std::atomic<const char*> rejectedHud{};
+std::atomic<bool> fgObserved{};
+unsigned fgSeenUntil{};
+LateObservation uiInfo;
 
 struct Evaluation
 {
@@ -3449,6 +3460,7 @@ struct Evaluation
     NrBlock block = NrBlock::None;
     unsigned lateStage{};
     unsigned uiRole{};
+    bool paired{};
     Settings settings;
 };
 
@@ -3510,6 +3522,7 @@ void PublishStatus(const Evaluation& current, unsigned feature, Skip skip)
     g_status.observed = true;
     const bool recent = now - lateInfo.when < 0.5 && lateInfo.owner == g_nr.sourceId.load();
     g_status.lateStage = live ? current.lateStage : 0;
+    g_status.paired = live && current.paired;
     g_status.lensAligned = g_status.lateStage && f.lensAligned;
     g_status.uiRole = live ? current.uiRole : 0;
     g_status.materialAvailable=f.materialAvailable;
@@ -3518,10 +3531,27 @@ void PublishStatus(const Evaluation& current, unsigned feature, Skip skip)
     g_status.materialUsed=live && MaterialCurrent(f)?f.materialUsed:0;
     g_status.secondActive=live && second.active;
     g_status.secondFailed=second.failed;
-    g_status.preFGSeen=fg.recent;
-    g_status.preFGUsed=fg.recent && fg.current && fg.lastUsed+3>=fg.current && fg.lastUsed;
+    g_status.preFGSeen=fg.recent || fgSeenUntil>0;
+    g_status.preFGUsed=g_status.uiRole && s.preFG && !fg.failed && !s.compare && !s.showSky &&
+                       fg.recent && fg.current && fg.lastUsed && fg.lastUsed+1>=fg.current;
     g_status.lateCandidate = recent ? lateInfo.candidate : 0;
     g_status.stageNote = recent && lateInfo.reason ? lateInfo.reason : "No matching HUD-less tag";
+    if (g_status.lateStage && !g_status.uiRole)
+        g_status.stageNote=uiInfo.owner==g_nr.sourceId.load() && now-uiInfo.when<0.75 && uiInfo.reason ?
+                           uiInfo.reason : "No verified UI mask";
+    else if (!g_status.lateStage && !s.lateNR)
+        g_status.stageNote="Pinned to DLSS output";
+    static unsigned reports{};
+    static const char* lastNote{};
+    static unsigned lastRoute=~0u;
+    const unsigned route=!live ? 0u : !g_status.lateStage ? 1u : g_status.uiRole ? 4u : g_status.paired ? 3u : 2u;
+    if (reports<60 && (lastRoute!=route || (route==1 && lastNote!=g_status.stageNote)))
+    {
+        const char* paths[]={"idle","SR/RR","pre-UI","paired","native UI"};
+        Log("NR stage: request=%u active=%s transfer=%u reason=%s",s.lateNR,paths[route],g_status.lateStage,
+            route && route!=4 ? g_status.stageNote : "-");
+        ++reports;lastRoute=route;lastNote=g_status.stageNote;
+    }
     g_status.pending = skip == kSkipCreated || skip == kSkipWaiting || skip == kSkipInFlight || skip == kSkipState;
     g_status.inputs = inputs;
     g_status.block = block;
@@ -3829,9 +3859,14 @@ void NrBeforeHudless(const LateTag& tag)
         Log("Late NR: HUDLessColor #%u frame-tag %d viewport %u extent %ux%u state %u volatile %d cmd %d same-backbuffer %d UI %d",
             n, tag.numbered, tag.viewport, tag.width, tag.height, tag.state, tag.volatileNow, tag.command != nullptr,
             tag.backbuffer, tag.ui);
-    if (!observers.Tag(uintptr_t(tag.command), tag.frame, tag.viewport, tag.numbered) ||
-        !TryAcquireSRWLockExclusive(&g_lock)) return;
-    if (!pair.eligible || !tag.numbered || pair.lastHud!=direct.serial || tag.frame!=pair.frame || tag.viewport!=pair.view)
+    if (!observers.Tag(uintptr_t(tag.command), tag.frame, tag.viewport, tag.numbered))
+    {
+        rejectedHud.store(!tag.command ? "HUD-less image has no command list" :
+                          !tag.volatileNow ? "No writable HUD-less target" : "Frame, viewport or list mismatch");
+        return;
+    }
+    if (!TryAcquireSRWLockExclusive(&g_lock)) return;
+    if (!uic.on && !pair.prepared && (late.deferred || !pair.eligible || !tag.numbered || pair.lastHud!=direct.serial || tag.frame!=pair.frame || tag.viewport!=pair.view))
         LateRecord(tag);
     ReleaseSRWLockExclusive(&g_lock);
 }
@@ -3873,7 +3908,17 @@ void NrAfterEvaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* param
         late.run = 0;
         if (late.previous) { late.previous = false; g_nr.guideGap = true; }
     }
-    if (skip != kSkipOtherSource && !(skip == kSkipNone && (late.deferred || pair.prepared || uic.on)))
+    if (skip==kSkipNone && (late.deferred || pair.prepared || uic.on))
+    {
+        // Until the later callback actually delivers, never show the last
+        // frame's green node. The write point can go missing mid-frame.
+        AcquireSRWLockExclusive(&g_statusLock);
+        g_status.pending=true;
+        g_status.uiRole=g_status.lateStage=0;
+        g_status.paired=g_status.preFGUsed=g_status.lensAligned=false;
+        ReleaseSRWLockExclusive(&g_statusLock);
+    }
+    else if (skip!=kSkipOtherSource)
         PublishStatus(current, source.feature, skip);
     ReleaseSRWLockExclusive(&g_lock);
     if (skip != kSkipNone)
@@ -4143,6 +4188,14 @@ bool NrStatus(NrStatusState* out)
         out->adaptive = out->adaptiveDepth = out->adaptiveMotion = out->haveTiming = false;
     }
     ReleaseSRWLockShared(&g_statusLock);
+    out->nativeNR=nativeNR.load();
+    if (out->nativeNR || (out->observed && LogClock()-out->lastEvaluateAt>1.5))
+    {
+        out->pending=true;
+        out->uiRole=out->lateStage=out->lateCandidate=0;
+        out->lensAligned=out->paired=out->preFGUsed=false;
+        out->stageNote=out->nativeNR ? "Game is rendering native NR" : "Waiting for fresh SR/RR input";
+    }
     return out->observed;
 }
 

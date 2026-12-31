@@ -54,6 +54,7 @@ void TestAdaptive()
         bool valid=true;
         for(UINT i=0;i<w*h;++i){
             auto px=Decode(kHalf,raw.data()+8*i);
+            px.b*=(c.flags&AD_HALF_B)?2.f:(c.flags&AD_DOUBLE_B)?.5f:1.f;
             valid&=px.r>=.68f&&px.r<=1.f&&px.g>=.8f&&px.g<=1.17f&&px.b>=.65f&&px.b<=1.51f&&px.a==1;
         }
         Check(valid,"adaptive: finite, bounded controls at all pixels");
@@ -64,6 +65,16 @@ void TestAdaptive()
     fill(0,{.5f});fill(1,{0,0});fill(5,{0,0,1,.85f});
     fill(7,{.35f,.30f,.21f});fill(8,{.035f,.035f,.035f});fill(3,{.35f,.30f,.21f});
     auto matte=run();
+    const auto keys=Read(k0,8,uav);
+    for (unsigned direction : {AD_HALF_B,AD_DOUBLE_B})
+    {
+        c.flags|=direction;
+        const auto shifted=run();
+        const float k=direction==AD_HALF_B?2.f:.5f;
+        Check(shifted.r==matte.r && shifted.g==matte.g && shifted.b*k==matte.b && keys==Read(k0,8,uav),
+              "adaptive: normalized B, tone and temporal keys stay exact (%.1f)",double(k));
+        c.flags&=~direction;
+    }
     Check(matte.r==1&&matte.b>1.07f,"adaptive: rough material retains light and receives structure %.4f",matte.b);
     run(true);
     Check(sample.r>.73f&&sample.a<.003f,"adaptive: stable correspondence %.3f drift %.5f",sample.r,sample.a);

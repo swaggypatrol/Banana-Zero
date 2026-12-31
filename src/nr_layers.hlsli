@@ -2,12 +2,18 @@
 // colour or neighbours' colour are added to the current pixel.
 // u2 is bound only for a validated, same-frame pre-FG scene.
 RWTexture2D<float4> gCompanion : register(u2);
+// A small error in premultiplied UI can dominate the recovered scene at
+// near-opaque edges. Use identical damping for one pass and the P2 input.
+float3 RecoverScene(float3 original, float3 corrected, float3 packed, float visible)
+{
+    return saturate(original + (corrected-packed)*smoothstep(.02,.20,visible)/max(visible,.02));
+}
 float3 Uncover(uint2 p, float3 a)
 {
     float4 b = gRaw.Load(int3(p,0));
     float3 original = gProxy.Load(int3(p,0)).rgb;
     // Bound half-float cancellation around near-opaque UI silhouettes.
-    return saturate(original + (a - b.rgb) * smoothstep(.02,.20,1-b.a)/max(1-b.a,.02));
+    return RecoverScene(original,a,b.rgb,1-b.a);
 }
 
 // t0 depth, t1 clean P1, t2 original, t3 P2, t4 motion, t6 packed back+coverage.

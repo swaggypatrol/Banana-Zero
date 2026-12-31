@@ -901,9 +901,11 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         // A split or unmodified pixel must always come from the real game image.
         // Refuse untagged UI, opaque edges, out-of-range colours and bright UI.
         bool unmatched = ui.a <= 0.001 && Max3(abs(back.rgb-rawFrame.rgb)) > 0.005;
+        // Uncovered scene light already fades back to the original peak
+        // through LateResult. Only covered bright pixels need a UI bypass.
         bool hot = ((g.flags & NR_FLAG_LATE_PQ) && max(Max3(back.rgb),Max3(rawFrame.rgb)) >= 669.5/1023.0) ||
                    ((g.flags & NR_FLAG_LATE_SCRGB) && max(Max3(back.rgb),Max3(rawFrame.rgb)) >= 406.0/80.0);
-        if (gSlope.Load(int3(0,0,0)).r < 0.5 || unmatched || visible <= 0.01 || hot || !all(isfinite(back)) || !all(isfinite(frame)) ||
+        if (gSlope.Load(int3(0,0,0)).r < 0.5 || unmatched || visible <= 0.01 || (hot && (measuring || ui.a > 0.001)) || !all(isfinite(back)) || !all(isfinite(frame)) ||
             (left && id.x + 2 < g.splitX))
         {
             if (!measuring) gTarget[pos] = back;
@@ -928,7 +930,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         // Native output already includes the game's UI. Recover just the scene
         // for the nonlinear HDR inverse and manual controls; reapply coverage
         // exactly once in linear light against the real, untouched backbuffer.
-        if (withUI) model = saturate(proxy + (model - ui.rgb) / max(visible,0.01));
+        if (withUI) model = RecoverScene(proxy,model,ui.rgb,visible);
         if ((g.reserved & NR_COMBINE_LAYERS) != 0) model=ApplyLayers(id.xy,model,withUI);
         const bool changed = any(model != proxy);
         const bool protect = (g.flags & NR_FLAG_PROTECT) != 0;

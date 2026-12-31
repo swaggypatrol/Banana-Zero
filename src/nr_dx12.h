@@ -55,7 +55,7 @@ struct NrStatusState
 {
     bool observed;         // includes incomplete input and a bypassed pass
     unsigned lateStage{}, lateCandidate{}; // actual display pass vs a format that the user may confirm
-    bool lensAligned{};
+    bool lensAligned{}, paired{}, nativeNR{};
     unsigned materialAvailable{}, materialUsed{}, adaptiveFlags{}, adaptiveFX{};
     bool secondActive{}, secondFailed{}, preFGSeen{}, preFGUsed{};
     unsigned uiRole{}; // verified SL coverage channel, zero when not using native UICorrection

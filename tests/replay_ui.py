@@ -24,24 +24,32 @@ def check(mode):
     path=root/mode
     display,kind=mode.split('-')
     env.update(BZ_UI_TEST=kind,BZ_TEST_DISPLAY=display)
-    choice={'probe':'probe','mismatch':'scrgb'}.get(kind,display)
+    choice={'probe':'probe','mismatch':'scrgb'}.get(kind,'auto' if os.environ.get('BZ_VERIFY_AUTO')=='1' else display)
     cmd=[str(root/"nrhost.exe"),"--snippets",str(root),"--out",str(path),"--frames","40","--fps","45",
          "--set","Preset=1","--set","StatsLog=1","--set","LateNR="+choice,"--set","Warmth=0.07",
          "--set","MatchRange=1","--exposure","1.2","--pre-exposure","1.05","--capture","39",str(root/"lamp.pfm")]
     if os.environ.get('BZ_VERIFY_DUAL')=='1':
         cmd[1:1]=["--set","SecondPass=1","--set","PassDetail=1.0","--set","PassLight=0"]
+    last=39
+    if kind in ("upgrade","demote"):
+        last=71
+        cmd[cmd.index("--frames")+1]=str(last+1)
+        cmd[cmd.index("--capture")+1]=f"30,{last}"
+    if choice=="auto":
+        k=cmd.index("LateNR=auto")
+        del cmd[k-1:k+1]  # Exercise the default, including upgrades from a sparse INI.
     if kind=="split":cmd[1:1]=["--set","Compare=1","--set","CompareSplit=40"]
     subprocess.run(cmd,env=env,check=True)
     log=(root/"dlssnr.log").read_bytes()
     (root/(mode+".log")).write_bytes(log)
     def load(i):
-        p=path/('39.'+str(i)+'.raw')
+        p=path/f"{last}.{i}.raw"
         if display=='scrgb':return np.fromfile(p,dtype='<f2').reshape(h,w,4).astype('f4')
         if display=='sdr':return np.fromfile(p,dtype='u1').reshape(h,w,4)/255.
         v=np.fromfile(p,dtype='<u4').reshape(h,w)
         return np.stack([((v>>k)&1023)/1023 for k in (0,10,20)]+[(v>>30)/3],axis=2)
     scene,shown,after=map(load,range(3))
-    early=(path/'0039.nr.pfm').read_bytes()!=(path/'0039.dlss.pfm').read_bytes()
+    early=(path/f"{last:04d}.nr.pfm").read_bytes()!=(path/f"{last:04d}.dlss.pfm").read_bytes()
     native=b'UI native: applied=' in log
     if os.environ.get('BZ_VERIFY_DUAL')=='1':
         assert b"Pass2: delivered=" in log and b"Pass2: evaluation failed" not in log
@@ -51,7 +59,23 @@ def check(mode):
     semi=diff[64:128,128:256].sum()
     print(f'CASE {mode} early={early} native={native} changed={diff.mean():.4f} opaqueChanged={opaque} semiChanged={semi}',flush=True)
     assert np.isfinite(after).all() and np.array_equal(shown[:,:,3],after[:,:,3])
-    assert opaque==0
+    if kind!="demote":assert opaque==0
+    if kind in ("upgrade","demote"):
+        direct = b"Late NR: applied 1;" in log
+        assert direct and native and not early
+        assert (log.index(b"Late NR: applied 1;") < log.index(b"UI native: applied=")) == (kind=="upgrade")
+        for n in (30,last):
+            # Early NR must not also run when a late path has delivered.
+            assert (path/f"{n:04d}.nr.pfm").read_bytes()==(path/f"{n:04d}.dlss.pfm").read_bytes()
+            a,b,c=[np.fromfile(path/f"{n}.{i}.raw",dtype="<u4").reshape(h,w) for i in range(3)]
+            assert np.array_equal(a>>30,b>>30) and np.array_equal(b>>30,c>>30)
+            if (n==30)==(kind=="upgrade"):
+                assert np.mean(a[128:]!=b[128:])>.1 and np.array_equal(b[128:],c[128:])
+                assert np.all(c[64:128,:128]==c[64,0])  # opaque game HUD
+            else:
+                assert np.array_equal(a[128:],b[128:]) and np.mean(b[128:]!=c[128:])>.1
+                assert np.array_equal(b[64:128,:128],c[64:128,:128])
+        return
     if kind in ('cut','drop'):
         assert native and not diff.any()
         if kind=='drop':assert early and b'UI fallback:' in log
@@ -85,7 +109,10 @@ def check(mode):
         assert abs(nits(after[10,10,0])-1000)<6 and abs(nits(after[10,150,0])-600)<6
         print('PEAK',mode,'%.2f, %.2f nits'%(nits(after[10,10,0]),nits(after[10,150,0])))
 fail=[]
-for mode in sys.argv[1:] or 'hdr10-r8 hdr10-rgba scrgb-r8 scrgb-rgba sdr-r8 sdr-rgba hdr10-reverse hdr10-both hdr10-both2 hdr10-split hdr10-cut hdr10-drop hdr10-missing hdr10-bad hdr10-opaque hdr10-mismatch hdr10-probe'.split():
+modes=sys.argv[1:] or 'hdr10-r8 hdr10-rgba scrgb-r8 scrgb-rgba sdr-r8 sdr-rgba hdr10-reverse hdr10-both hdr10-both2 hdr10-split hdr10-cut hdr10-drop hdr10-missing hdr10-bad hdr10-opaque hdr10-mismatch hdr10-probe'.split()
+if len(sys.argv)==1 and os.environ.get('BZ_VERIFY_AUTO')=='1':
+    modes.extend(['hdr10-upgrade','hdr10-demote'])
+for mode in modes:
     try:check(mode)
     except AssertionError:
         import traceback

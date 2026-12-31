@@ -30,7 +30,8 @@ frames = range(72, 96)
 args = [str(root/'nrhost.exe'), '--snippets', str(root), '--out', str(root/'capture'),
         '--sky', '--fps', '45', '--exposure', '1', '--pre-exposure', '1',
         '--capture', ','.join(map(str, frames))]
-for setting in ('Preset=1', 'StatsLog=1', 'LateNR=off', 'SecondPass=0', 'NRSky=1',
+policy='auto' if os.environ.get('BZ_VERIFY_AUTO')=='1' else 'probe'
+for setting in ('Preset=1', 'StatsLog=1', 'LateNR='+policy, 'SecondPass=0', 'NRSky=1',
                 'MatchRange=1', 'ExposureStability=scene', 'SkyTone=1', 'SkyStructure=1'):
     args.extend(['--set', setting])
 subprocess.run(args + ['dim.pfm*60'] + ['lit.pfm*3', 'dim.pfm*3']*6, env=env, check=True)
@@ -61,5 +62,8 @@ lit, dim = gain.reshape(-1, 2, 3).mean(axis=(0, 2))
 print('largest adjacent gain step %.5f EV, lit vs dim %.5f EV' % (step, abs(lit-dim)))
 # Allow slow adaptation. Reject a large instant jump or a repeated
 # lamp-correlated swing. Older builds remain usable as a baseline.
+if policy=='auto':
+    assert 'active=SR/RR' in log and 'active=pre-UI' not in log and 'active=native UI' not in log
+    assert '[auto HDR input]' in log
 if '[auto HDR input]' in log:
     assert step < .08 and abs(lit-dim) < .08, 'foreground lamp relit the sky'

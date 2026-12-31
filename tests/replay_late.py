@@ -26,12 +26,20 @@ verify_lens = os.environ.get("BZ_VERIFY_LENS") == "1"
 env.pop("BZ_TEST_LENS", None)
 modes = ("hdr10 zero dynamic drop invalid split" if verify_lens else
          "hdr10 scrgb sdr implicit copy stable notag mismatch probe").split()
+if os.environ.get("BZ_VERIFY_AUTO")=="1" and not verify_lens:
+    modes.extend(["sdr10","undeclared","change"])
+if len(sys.argv)>1:
+    modes=sys.argv[1:]
 for mode in modes:
     env["BZ_TEST_DISPLAY"]="hdr10" if verify_lens else mode
     space={"sdr":"sdr","scrgb":"scrgb","mismatch":"scrgb","probe":"probe"}.get(mode,"hdr10")
+    if os.environ.get("BZ_VERIFY_AUTO")=="1" and mode not in ("mismatch","probe"):
+        space="auto"
     cmd=[str(root/"nrhost.exe"),"--snippets",str(root),"--out",str(root/mode),"--frames","40","--fps","45",
          "--set","Preset=1","--set","StatsLog=1","--set","LateNR="+space,"--set","Warmth=0.07",
          "--set","MatchRange=1","--exposure","1.2","--pre-exposure","1.05","--capture","39",str(root/"lamp.pfm")]
+    if mode=="change":
+        cmd[cmd.index("--capture")+1]="17,22,39"
     if verify_lens:
         # Adaptive uses wall time, so use fixed exposure for the bitwise controls.
         cmd[1:1] = ["--set", "ExposureStability=off"]
@@ -47,7 +55,7 @@ for mode in modes:
             sys.exit("Second pass check failed in "+mode)
     if verify_lens and (b"Lens guides: recorded=1 " in log) != (mode in ("zero", "dynamic", "drop")):
         sys.exit("Unexpected lens activation in "+mode)
-    if (b"Late NR: applied 1;" in log) != (mode in ("hdr10","scrgb","sdr","implicit","zero","dynamic","drop")):
+    if (b"Late NR: applied 1;" in log) != (mode in ("hdr10","scrgb","sdr","implicit","zero","dynamic","drop","change")):
         sys.exit("Unexpected stage in "+mode)
 if verify_lens:
     def image(mode, index):

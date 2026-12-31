@@ -19,6 +19,8 @@ template <typename T> struct Tunable
     bool operator==(const Tunable&) const = default;
 };
 
+inline constexpr unsigned kStageAuto = 4;
+
 enum class InputType : unsigned
 {
     Auto = 0,       // trust IsHDR, otherwise require float colour and exposure evidence
@@ -84,7 +86,7 @@ struct Settings
     float passTone = 0.70f;
     float passStructure = 1.10f;
     float passIntensity = 1.0f;
-    unsigned lateNR = 0; // research build: probe only, HDR10, scRGB or SDR
+    unsigned lateNR = kStageAuto; // Auto, explicit display transfer (1..3), or pin SR/RR (0)
     // An offscreen copy may never be promoted to a write point with an INI override.
     bool enabled = true;       // Enabled: the whole NR pass. 0 = the game runs as if dxgi.dll only forwarded.
     float badgeSeconds = 3.0f; // Badge: the corner square for this many seconds after NR starts; 0 = never.

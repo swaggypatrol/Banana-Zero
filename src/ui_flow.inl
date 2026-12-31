@@ -16,7 +16,7 @@ struct UIFlow {
     UITrial test;
     LateScope key{};
     uint64_t epoch{};
-    unsigned serial{},w{},h{},mode{},owner{},feature{},seen{},paired{},ended{},closed{},issues{},lastPair{};
+    unsigned serial{},w{},h{},mode{},request{},owner{},feature{},seen{},paired{},ended{},closed{},issues{},lastPair{};
     unsigned role{},stage{},hudCount{},uiCount{},order{};
     unsigned generation{},evidence{},lastEnd{},recoverAfter{},applied{},runs{},drops{},nextSample{},lastGood{};
     unsigned writtenTests{},changedTests{},channels{};
@@ -62,11 +62,17 @@ void UIInvalidate(const char* reason)
 {
     auto& u=uic;
     uiEndInterest.store(nullptr);
+    if (u.on || u.previous || u.lastPair==u.serial)
+    {
+        uiInfo={LogClock(),0,u.owner,reason};
+        lateInfo=uiInfo;
+    }
     if(u.on || u.previous)
     {
         if(++u.drops<=10 || u.drops%60==0)Log("UI fallback: %s (serial=%u, drops=%u)",reason,u.serial,u.drops);
         NoteReset(kResetEncode);
         u.recoverAfter=direct.serial+90;
+        LateNote(reason);
     }
     u.ready=u.on=u.watching=u.previous=false;
     ++u.generation;
@@ -120,7 +126,7 @@ void UICollect()
     const bool informative=enough && k.bright>k.dark+40 && (k.inside>=24 || k.middle>=64);
     if(!consistent || (!enough && !u.ready))
     {
-        UIInvalidate("scene, UI alpha and display no longer agree");
+        UIInvalidate("Scene and UI pixels disagree");
         u.nextSample=direct.serial+24;
         return;
     }
@@ -165,12 +171,11 @@ bool UIBegin(ID3D12GraphicsCommandList* list,const ListState& game,const Evaluat
 {
     auto& u=uic;
     uiEndInterest.store(nullptr);
-    if(u.on)UIInvalidate("no valid same-recording display transition");
+    if(u.on)UIInvalidate("UI or display endpoint lost");
     UICollect();
     const auto& f=input.frame;
     if(!currentSL.valid || currentSL.command!=list || !game.epoch || f.reset || !direct.serial || u.errors ||
-       !g_nr.markers.resource || FreezeActive()||FreezeWanted()|| nativeNR.load() || late.previous || late.deferred ||
-       pair.prepared || pair.previously || f.width<512 || f.height<320 ||
+       !g_nr.markers.resource || FreezeActive()||FreezeWanted()|| nativeNR.load() || f.width<512 || f.height<320 ||
        list->GetType()!=D3D12_COMMAND_LIST_TYPE_DIRECT)
     {
         if(u.watching || u.ready || u.on)UIInvalidate("frame not eligible");
@@ -178,19 +183,25 @@ bool UIBegin(ID3D12GraphicsCommandList* list,const ListState& game,const Evaluat
     }
     if(u.watching && (u.key.frame+1!=currentSL.frame || u.key.viewport!=currentSL.viewport ||
        u.serial+1!=direct.serial || u.owner!=source.id || u.feature!=source.feature || u.w!=f.width ||
-       u.h!=f.height || u.invalid || u.mode!=input.settings.lateNR || (u.ready && direct.serial-u.lastGood>540)))
-        UIInvalidate("source, frame, mask or transfer changed");
+       u.h!=f.height || u.invalid || u.request!=input.settings.lateNR || (u.ready && direct.serial-u.lastGood>540)))
+        UIInvalidate("Source or UI inputs changed");
     u.on=u.found=u.invalid=u.sample=false;
-    u.key=currentSL;u.epoch=game.epoch;u.serial=direct.serial;u.mode=input.settings.lateNR;
+    u.key=currentSL;u.epoch=game.epoch;u.serial=direct.serial;u.request=input.settings.lateNR;
+    u.mode=u.request==kStageAuto ? u.stage : u.request;
     u.owner=source.id;u.feature=source.feature;u.preview=preview;
     u.w=f.width;u.h=f.height;u.role=u.order=u.channels=0;u.sceneId=u.maskId=0;
     u.alpha=u.color=DXGI_FORMAT_UNKNOWN;
     u.watching=true;
     ++u.seen;
     if(!u.ready)return false;
-    lateInfo={LogClock(),u.stage,u.owner,!u.mode ? "UI verified. Select your display encoding" :
-              u.mode!=u.stage ? "UI verified. Display encoding mismatch" : "UI verified. Waiting for stable inputs"};
-    if(!u.mode || u.mode!=u.stage || (u.recoverAfter && int32_t(u.serial-u.recoverAfter)<0))return false;
+    auto reason=DisplayGate(u.request,u.stage,DXGI_FORMAT(u.shape.format),u.w,u.h);
+    if(!reason && u.recoverAfter && int32_t(u.serial-u.recoverAfter)<0) reason="Waiting for stable UI tags";
+    lateInfo={LogClock(),u.stage,u.owner,reason};
+    if(reason) {
+        uiInfo=lateInfo;
+        if(u.previous){NoteReset(kResetEncode);u.previous=false;}
+        return false;
+    }
     if(u.lastEnd+1!=u.serial || !UIAlloc(f))
     {
         UIInvalidate("guide or texture unavailable");
@@ -359,9 +370,19 @@ void UIEndCandidate(ID3D12GraphicsCommandList* l,ID3D12Resource* image,D3D12_RES
         UITiles(l,image,before,2);
         u.test.complete=!u.invalid;
     }
-    if(u.ready)
-        lateInfo={LogClock(),u.stage,u.owner,!u.mode?"Native UI verified. Select display encoding" :
-                  u.mode!=u.stage?"Native UI transfer mismatch":"Native UI verified"};
+    if(!u.ready)
+    {
+        if (u.errors || !UIVersion()) uiInfo={LogClock(),0,u.owner,"UI correction unsupported"};
+        else if(!u.nextSample || int32_t(u.nextSample-u.serial)<20)
+            uiInfo={LogClock(),0,u.owner,"Checking UI and scene pixels"};
+        if(uiInfo.owner==u.owner && uiInfo.reason) lateInfo=uiInfo;
+    }
+    else if (const char* denial=DisplayGate(u.request,u.stage,d.Format,u.w,u.h,image))
+    {
+        lateInfo={LogClock(),u.stage,u.owner,denial};
+        if (u.on) UIInvalidate(denial);
+        return;
+    }
     if(!u.on || u.invalid)return;
     ListState game{};
     const char* why=nullptr;

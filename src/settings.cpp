@@ -230,8 +230,8 @@ bool Apply(Settings* s, const char* key, const char* value, const char** problem
     if (_stricmp(key, "PassIntensity") == 0) return ParseRange(value, 0.0f, 1.0f, &s->passIntensity, problem);
     if (_stricmp(key, "LateNR") == 0)
     {
-        static const char* const names[] = { "probe", "hdr10", "scrgb", "sdr" };
-        static const unsigned values[] = { 0, 1, 2, 3 };
+        static const char* const names[] = { "probe", "hdr10", "scrgb", "sdr", "auto", "off" };
+        static const unsigned values[] = { 0, 1, 2, 3, kStageAuto, 0 };
         return ParseChoice(value, names, values, &s->lateNR);
     }
 

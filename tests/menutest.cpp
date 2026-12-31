@@ -354,7 +354,7 @@ void TestWrite()
     Check(SettingsWriteIni(g_ini, full, &error), "write: SettingsWriteIni (error %lu)", error);
     loaded = SettingsLoad(g_ini);
     Check(loaded.model == full.model, "write: the model parameters read back the same");
-    Check(loaded.lateNR == 2 && Settings{}.lateNR == 0, "write: explicit scRGB round trips, default remains probe");
+    Check(loaded.lateNR == 2 && Settings{}.lateNR == kStageAuto, "write: explicit scRGB round trips, default Auto");
     Check(loaded.ModelInputPercent() == 100.0f && loaded.modelScale == full.modelScale,
           "write: Pure NR+ uses full input without overwriting old ModelScale");
     Check(loaded.inputType == full.inputType && loaded.whiteSource == full.whiteSource &&
@@ -454,8 +454,8 @@ void TestPassSettings()
 {
     Check(WriteAll(g_ini, "Intensity=1\nExposureStability=scene\n"), "passes: legacy file");
     Settings v=SettingsLoad(g_ini);
-    Check(v.materialMask && !v.secondPass && v.preFG && !v.lateNR && v.passLight==0 && v.passDetail==1 && v.adaptive,
-          "passes: upgrading retains single pass, safe probe and adaptive lighting");
+    Check(v.materialMask && !v.secondPass && v.preFG && v.lateNR==kStageAuto && v.passLight==0 && v.passDetail==1 && v.adaptive,
+          "passes: upgrading retains single pass, Auto routing and adaptive lighting");
     Check(WriteAll(g_ini,"LateNR=hdr10\nPreFG=0\nMaterialMask=0\nSecondPass=1\nPassDetail=1.45\nPassLight=0.65\n"
                          "PassTone=0.61\nPassStructure=1.08\nPassIntensity=0.93\nHighlightProtection=70\n"
                          "ExposureStability=scene\n"), "passes: comparison profile");
@@ -472,6 +472,10 @@ void TestPassSettings()
     v=SettingsLoad(g_ini);
     Check(v.materialMask && !v.secondPass && v.preFG && v.lateNR==0 && Near(v.passDetail,1.45f,1e-5f),
           "passes: disabling preserves the mix");
+    v.lateNR=kStageAuto;
+    Check(SettingsWriteIni(g_ini,v,&error) && SettingsLoad(g_ini).lateNR==kStageAuto, "stage: reset to Auto releases SR/RR pin");
+    Check(WriteAll(g_ini,"LateNR=off\n") && SettingsLoad(g_ini).lateNR==0, "stage: old off is still pinned");
+    Check(WriteAll(g_ini,"LateNR=auto\n") && SettingsLoad(g_ini).lateNR==kStageAuto, "stage: explicit Auto");
 }
 
 void TestExposureStability()
@@ -2224,7 +2228,22 @@ void TestAvailability()
     const auto locked = [&](const char* key) { return visible(key) && MenuItemDisabled(key); };
     const auto usable = [&](const char* key) { return visible(key) && !MenuItemDisabled(key); };
     Check(visible("Full") && usable("NRSky") && usable("Hue"), "status: complete inputs enable sky and grading");
+    Check(visible("Pipeline") && usable("LateNR") && visible("StageEarly") && visible("StageReason"),
+          "stage: SR/RR and reason are visible without diagnostics");
+    st.lateCandidate=1;
+    Check(visible("StageEarly") && !visible("StageNative"),"stage: candidate is never an active stage");
+    st.lateStage=1;
+    Check(visible("StagePreUI") && !visible("StageEarly"), "stage: verified clean scene");
+    st.paired=true;
+    Check(visible("StagePair"),"stage: paired FG path");
+    st.paired=false;st.uiRole=69;
+    Check(visible("StageNative"),"stage: native UI correction");
+    st.nativeNR=true;
+    Check(!visible("StageNative") && !visible("StageEarly"),"stage: native game owns NR");
+    st.nativeNR=false;
     st.pending = true;
+    Check(!visible("StageNative") && !visible("StageEarly"),"stage: no stale success while waiting");
+    st.lateStage=st.lateCandidate=st.uiRole=0;
     Check(visible("Waiting") && !visible("Full"), "status: transient dispatch wait is never shown as full");
     st.pending = false;
     st.block = NrBlock::Source;
@@ -2282,6 +2301,13 @@ void TestAvailability()
     st.haveFeature = true;
     Check(visible("Full") && usable("Hue") && usable("NRSky") && usable("Compare") &&
           SettingsCurrent() == before, "status: restoration and disabled clicks never rewrite user settings");
+    st.lateCandidate=1;
+    Check(Choose("LateNR",1) && SettingsCurrent().lateNR==0,"stage: pin SR/RR from the flow chart");
+    Check(Click("LateNR",.5f,1) && SettingsCurrent().lateNR==kStageAuto,"stage: right-click restores Auto");
+    Check(Click("LateNR") && usable("LateNR/option/2") && locked("LateNR/option/3") &&
+          locked("LateNR/option/4") && Click("LateNR/option/2") && SettingsCurrent().lateNR==1,
+          "stage: only the observed display format can be declared");
+    Check(Choose("LateNR",0) && SettingsCurrent().lateNR==kStageAuto,"stage: choose Auto from dropdown");
     MenuSetOpen(false);
     ImGui::DestroyContext();
 }
@@ -2406,6 +2432,21 @@ int Shots(const wchar_t* folder, MenuTheme theme)
         fclose(f);
         ++written;
     };
+    g_fakeStatus.lateStage=1;g_fakeStatus.uiRole=69;
+    g_fakeStatus.preFGSeen=g_fakeStatus.preFGUsed=true;
+    shot("NativeUI");
+    g_fakeStatus.uiRole=0;g_fakeStatus.paired=true;
+    shot("Paired");
+    g_fakeStatus.paired=false;
+    shot("Direct");
+    g_fakeStatus.pending=true;
+    shot("Waiting");
+    g_fakeStatus.pending=false;
+    g_fakeStatus.preFGUsed=g_fakeStatus.preFGSeen=g_fakeStatus.paired=false;
+    g_fakeStatus.lateStage=0;
+    g_fakeStatus.stageNote="HUD-less image has no command list";
+    shot("NoWrite");
+    g_fakeStatus.stageNote=nullptr;
     // The pages, and each folded part of them unfolded.
     const char* const pages[] = { "TabPure", "TabModel", "TabSettings" };
     const char* const folds[] = { "DepthSky", "Diagnostics" };
@@ -2454,7 +2495,7 @@ int Shots(const wchar_t* folder, MenuTheme theme)
     std::printf("menutest: %u pictures in %ls\n", written, folder);
     MenuSetOpen(false);
     ImGui::DestroyContext();
-    return written == 13 ? 0 : 1;
+    return written == 16 ? 0 : 1;
 }
 void PairInputTests()
 {

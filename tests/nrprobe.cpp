@@ -1809,6 +1809,53 @@ void MaskTests11(const Model& m, void* handle, NVSDK_NGX_Parameter* p, const Inp
         else
             Expect(false, "T11 the repeat run for the noise floor");
     }
+    // T11b. Keep the same image, temporal reset and reference strength for
+    // each pair. Test whether Auto can preserve both sides of the external
+    // structure range. Measure actual output instead of assuming kernel math.
+    auto sample=[&](float b,float local,float skin,unsigned mode,float divisor,std::vector<float>& result) {
+        std::fill(texels.begin(),texels.end(),FloatToHalf(1.f));
+        for (size_t i=2;i<texels.size();i+=4)texels[i]=FloatToHalf(b/divisor);
+        auto* ctl=MakeFilled(DXGI_FORMAT_R16G16B16A16_FLOAT,in.width,in.height,texels.data(),in.width*8);
+        if(!ctl)return false;
+        SetMask(p,ctl,in.width,in.height);
+        g_requestedModel.maskBlendMode={true,mode};
+        Tunables args;
+        args.autoMask=1;
+        args.localStructure=local*divisor;
+        args.skin=skin;
+        const bool ran=Run(m,handle,p,in,&args,kFrames,&result);
+        SetMask(p,nullptr,0,0);
+        ctl->Release();
+        return ran && !result.empty() && std::all_of(result.begin(),result.end(),[](float v){return std::isfinite(v);});
+    };
+    // Compare within one auto-mask mode. Mode zero disables the skin
+    // channel, so it is not a reference even for a neutral external mask.
+    for (unsigned mode : {2u,3u})
+    for (float local : {.5f,1.f,1.25f,1.5f,2.f})
+    {
+        std::vector<float> neutral;
+        const float skin=(mode==2 ? .65f : 1.25f)*local;
+        const float k=mode==2 ? 2.f : .5f;
+        if (!sample(1.f,local,skin,mode,1.f,neutral))
+        {
+            Expect(false,"T11b neutral baseline missing");
+            break;
+        }
+        for (float b : {.66f,.75f,1.f,1.125f,1.25f,1.5f})
+        {
+            std::vector<float> reference,unscaled,normalized;
+            const bool ok=sample(1.f,local*HalfToFloat(FloatToHalf(b)),skin,mode,1.f,reference) &&
+                          sample(b,local,skin,mode,1.f,unscaled) &&
+                          sample(b,local,skin,mode,k,normalized);
+            if(!ok){ Expect(false,"T11b material response missing");break; }
+            if(g_modelCapabilities.KnownMulti())
+                Expect(Difference(reference,normalized)<=1.e-6,
+                       "T11b compensated mode %u, L %.2f, B %.3f",mode,double(local),double(b));
+            Note("T11b mode=%u L=%.2f B=%.3f signal=%.8f rawError=%.8f scaledError=%.8f",
+                 mode,double(local),double(b),Difference(reference,neutral),Difference(reference,unscaled),
+                 Difference(reference,normalized));
+        }
+    }
     SetMask(p, nullptr, 0, 0);
     g_requestedModel.maskBlendMode = saved;
     mask->Release();

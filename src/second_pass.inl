@@ -57,7 +57,7 @@ bool EnsureSecond(ID3D12GraphicsCommandList* l, const Frame& f, const Settings& 
     return true;
 }
 bool SecondRun(ID3D12GraphicsCommandList* l, const Frame& f,const Settings& s, const UIWork* ui,
-               NrConstants c,unsigned base,bool reset, bool sky, uint64_t index)
+               NrConstants c,unsigned base,bool reset, const ModelSkyMask& mask, uint64_t index)
 {
     auto& a=second;
     constexpr auto read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -88,7 +88,7 @@ bool SecondRun(ID3D12GraphicsCommandList* l, const Frame& f,const Settings& s, c
     p->Set("DLSSNR.Color",clean.resource);
     p->Set("DLSSNR.Output",out.resource);
     p->Set("DLSSNR.Reset",unsigned(reset));
-    ModelFillTunables(p,g_nr.model,cfg,{sky,s.skyStructure});
+    ModelFillTunables(p,g_nr.model,cfg,mask);
     const int rc=g_nr.bridge.evaluate(l,a.handle,p,nullptr);
     g_bound={};
     p->Set("DLSSNR.Color",proxy.resource);

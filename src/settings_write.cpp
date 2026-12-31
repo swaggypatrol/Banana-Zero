@@ -53,7 +53,7 @@ template <typename T> void Tunable(Key* key, const char* name, const ::Tunable<T
 }
 
 const char* const kInputText[] = { "auto", "linear", "tonemapped" };
-const char* const kLateText[] = { "probe", "hdr10", "scrgb", "sdr" };
+const char* const kLateText[] = { "probe", "hdr10", "scrgb", "sdr", "auto" };
 const char* const kWhiteText[] = { "exposure", "manual", "scene", "auto" };
 const char* const kPreviewText[] = { "off", "input", "output" };
 const char* const kMenuColourText[] = { "auto", "sdr", "hdr" };
@@ -142,7 +142,7 @@ Plan MakePlan(const Settings& s)
     AddFloat(&plan, "PassTone", s.passTone, d.passTone);
     AddFloat(&plan, "PassStructure", s.passStructure, d.passStructure);
     AddFloat(&plan, "PassIntensity", s.passIntensity, d.passIntensity);
-    AddChoice(&plan, "LateNR", nullptr, s.lateNR, d.lateNR, kLateText, 4);
+    AddChoice(&plan, "LateNR", nullptr, s.lateNR, d.lateNR, kLateText, 5);
     AddChoice(&plan, "InputType", nullptr, unsigned(s.inputType), unsigned(d.inputType), kInputText, 3);
     AddChoice(&plan, "WhiteSource", nullptr, unsigned(s.whiteSource), unsigned(d.whiteSource), kWhiteText, 4);
     AddFloat(&plan, "WhiteEV", s.whiteEV, d.whiteEV);

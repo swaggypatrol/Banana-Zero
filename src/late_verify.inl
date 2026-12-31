@@ -57,10 +57,10 @@ bool PairPrepare(ID3D12GraphicsCommandList* list, const Evaluation& input, const
     }
     PairCollect();
     if (pair.prepared || (pair.lastHud && pair.lastBack!=pair.lastHud))
-        PairLose("Incomplete HUD-less / display pair; reverting to SR/RR");
-    // Preserve priority of an active single-list backbuffer path. A game
-    // calling SR via SL may also supply a *different* list for pre-UI.
-    if (late.deferred || late.previous || late.run || nativeNR.load() || FreezeWanted() || FreezeActive() || list->GetType()!=D3D12_COMMAND_LIST_TYPE_DIRECT ||
+        PairLose("Incomplete scene and display pair");
+    // Read-only trials may continue while the lower priority path runs.
+    // LatePrepare grants exactly one of the three routes a write for this frame.
+    if (nativeNR.load() || FreezeWanted() || FreezeActive() || list->GetType()!=D3D12_COMMAND_LIST_TYPE_DIRECT ||
         f.reset || !direct.epoch || !id || f.width<256 || f.height<144 || f.width>16384 || f.height>16384)
     {
         if (pair.observed || pair.previously) PairLose(nullptr);
@@ -78,7 +78,8 @@ bool PairPrepare(ID3D12GraphicsCommandList* list, const Evaluation& input, const
     pair.feature=source.feature;
     pair.width=f.width;
     pair.height=f.height;
-    pair.mode=input.settings.lateNR;
+    const unsigned request=input.settings.lateNR;
+    pair.mode=request==kStageAuto ? pair.stage : request;
     pair.preview=preview;
     pair.eval=input;
     auto& copy=pair.eval.frame;
@@ -88,7 +89,9 @@ bool PairPrepare(ID3D12GraphicsCommandList* list, const Evaluation& input, const
     copy.preExposure=1.f;
     copy.havePreExposure=copy.inputs.preExposure=copy.inputs.texture=copy.inputs.badTexture=false;
     Begin(id,f.width,f.height);
-    pair.prepared=pair.ready && pair.stage && pair.mode==pair.stage && pair.lastBack+1==id && pair.lastHud+1==id &&
+    const char* reason=pair.ready ? DisplayGate(request,pair.stage,pair.format,pair.outW,pair.outH) : nullptr;
+    if (reason) LateNote(reason);
+    pair.prepared=pair.ready && pair.stage && !reason && pair.lastBack+1==id && pair.lastHud+1==id &&
                   (!pair.recoverAfter || int32_t(id-pair.recoverAfter)>=0);
     if (!pair.prepared && pair.previously)
     {
@@ -389,7 +392,7 @@ void PairProcess(const SlInputSample& s,uint64_t epoch)
         pair.seen=true;
         pair.lastNotice=direct.serial;
     }
-    if (!pair.eligible || late.deferred || pair.serial!=direct.serial || pair.owner!=g_nr.sourceId.load()) return;
+    if (!pair.eligible || pair.serial!=direct.serial || pair.owner!=g_nr.sourceId.load()) return;
     auto* list=static_cast<ID3D12GraphicsCommandList*>(s.command);
     if (list->GetType()!=D3D12_COMMAND_LIST_TYPE_DIRECT) return;
     if (!s.hud) return PairBack(s,list);
@@ -399,7 +402,7 @@ void PairProcess(const SlInputSample& s,uint64_t epoch)
         !LatePair::Take(peer,s.command,s.hud,epoch,direct.serial) || s.count!=3 || s.state!=D3D12_RESOURCE_STATE_COPY_SOURCE ||
         s.width!=pair.width || s.height!=pair.height || !g_nr.markers.resource || s.conflict ||
         (pair.lastHud && (pair.lastHud+1!=direct.serial || pair.view!=s.viewport || pair.frame+1!=s.frame)))
-        return PairLose("Waiting for live paired render target / continuous SL frames");
+        return PairLose("No continuous pre-UI target");
     LatePair::Begin();
     auto* hud=static_cast<ID3D12Resource*>(s.hud);
     auto* image=peer.image;
@@ -415,7 +418,7 @@ void PairProcess(const SlInputSample& s,uint64_t epoch)
     Evaluation eval=pair.eval;
     Frame& f=eval.frame;
     if (!PairGuides(s,cam,f))
-        return PairLose("Waiting for frame-matched Streamline depth, vectors and camera");
+        return PairLose("No matching depth, motion or camera");
     if (!pair.observed && !PairOutputFormat(d.Format))
         return PairLose("No typed UAV support for this display format");
     pair.format=d.Format;
@@ -430,6 +433,8 @@ void PairProcess(const SlInputSample& s,uint64_t epoch)
         Log("SL pair: matched=%u confirmed=%u continuous=%u frame=%u vp=%u size=%ux%u dxgi=%u depth=%u reversed=%u mv=%u scale=%.4f,%.4f",
              pair.total,pair.accepted,pair.observed,s.frame,s.viewport,s.width,s.height,unsigned(d.Format),unsigned(f.depthDesc.Format),
              unsigned(f.depthInverted),unsigned(f.motionDesc.Format),double(f.mvScaleX),double(f.mvScaleY));
+    const char* denied=pair.ready ? DisplayGate(eval.settings.lateNR,pair.stage,pair.format,pair.outW,pair.outH) : nullptr;
+    if (render && denied) return PairLose(denied);
     if (render && (!pair.ready || pair.stage!=pair.mode ||
         !LateImage(late.colour,d.Format,pair.width,pair.height,true)))
         return PairLose("Display path changed or could not allocate colour workspace");
@@ -438,9 +443,7 @@ void PairProcess(const SlInputSample& s,uint64_t epoch)
     if (!render)
     {
         if (trial) TrialStamp(list,false);
-        LateNote(!pair.ready ? "Verifying live scene against HUD-less copy and display" :
-                 !pair.mode ? "Paired scene verified; confirm the output encoding" :
-                 pair.mode!=pair.stage ? "Selected transfer disagrees with the display format" :
+        LateNote(!pair.ready ? "Checking scene and display pixels" : denied ? denied :
                  pair.recoverAfter && int32_t(direct.serial-pair.recoverAfter)<0 ? "Waiting for stable frame tags" :
                  "Paired scene verified");
         return;
@@ -482,6 +485,7 @@ void PairProcess(const SlInputSample& s,uint64_t epoch)
         pair.prepared=false;
         pair.previously=true;
         eval.lateStage=pair.mode;
+        eval.paired=true;
         lateInfo.reason="Paired scene and frame generation share one NR result";
         if (++pair.applied<=2 || pair.applied%300==0)
             Log("Late NR: paired applied %u; frame %u viewport %u; %ux%u %s; guide=SL target+FG verified=%u",

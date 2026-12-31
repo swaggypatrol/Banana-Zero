@@ -34,8 +34,7 @@ not a new runtime query claiming to inspect the actual active neural network.
 and written every frame, so a previous value never lingers in the parameter block. Invalid INI values are rejected
 without changing a previous valid setting.
 
-In the menu it is **Combine**, on the Depth page under the sky sliders, next to Auto mask and Skin structure (the same
-settings as on the Model page), because it only matters with those. Not set (the default, also `MaskBlendMode = auto`)
+In the menu, **Model → Depth and sky → Mask blend** selects the rule. Not set (the default, also `MaskBlendMode = auto`)
 is **Auto**: Banana-Zero picks the mode each frame from the sliders (`ModelMaskBlendResolve` in `src/model_config.h`):
 
 | Sky local structure vs 1 / Skin structure vs Local structure | Auto sends | Why |
@@ -66,9 +65,23 @@ Keep the lower / Keep the higher = 0..3) wins over Auto. A log line is written w
 - The new DLL detects control/mode changes itself and resets temporal history. These controls never rebuild the feature.
 - The parameter is not sent to DLLs without the key (310.8), and their UI retains the legacy mask restriction.
 
-With Auto or a nonzero mode, the sky sliders and AutoMask/Skin structure can be used together. Auto differs from the old
-behavior only where the old rule silently discarded the auto mask (a sky slider in use with Auto mask on); everywhere else
-it sends 0. This is not a claim that every combination looks good on real faces or in every game.
+### Bidirectional material structure
+
+The adaptive material mask can both raise and lower B. With AutoMask on, a simple minimum cuts off
+enhancement on non-skin pixels and a maximum cuts off protection. On 310.9.16.0, Auto moves a fixed
+power of two between the external B channel and LocalStructure. The factor is 2 for minimum and
+0.5 for maximum. The product stays unchanged. An inherited skin slider uses the original local value.
+Temporal keys, sky tone, lighting factors and the exposure fit use their original units.
+
+This applies to the adaptive mask with local strength 0.5 through 2. It leaves manual blend modes,
+average, sky-only and legacy masks alone. Both passes must accept the same factor because they share
+one mask. A future DLL must be measured before enabling this policy.
+
+T11b in `nrprobe --mask-tests` uses three-frame runs with a history reset and compares against B=1
+with the equivalent local strength in the same automatic mode. On an RTX 5090 at 1280×720, the 60
+combinations per preset (two modes, five local strengths, six B values) had zero measured RGB MAE for
+both HT and CC Small FP8. This checks the control transfer on synthetic frames. It cannot measure
+whether the game's materials or faces look better.
 
 ## Runtime diagnostics
 
@@ -108,7 +121,9 @@ The optional pre-UI path aligns copies of the guides in a compute pass before NR
 `p`, compute `q = p + field_now.rg(p)`. Sample depth and the material mask at the nearest texel to
 `q`. For motion, compute `u = q + motion(q) * step`. The new vector in the game's units is
 `(u + field_previous.ba(u) - p) / step`. The shader keeps the original signed scale and handles
-different guide sizes and subrect bases. It checks both mappings for finite, in-bounds round trips.
+different guide sizes and subrect bases. It checks both mappings for finite round trips.
+An invertible offset up to four field texels outside the image uses the closest border depth and mask
+with zero motion. Invalid or larger excursions retain the unwarped guides.
 After a discontinuity it resets history and uses the current field for both endpoints. A private GPU
 copy keeps the preceding field alive. No game resource is held past the callback.
 

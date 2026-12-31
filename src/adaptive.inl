@@ -119,6 +119,9 @@ bool PlanAdaptive(AdaptiveDispatch& plan,Adaptive::Inputs& in,const NVSDK_NGX_Pa
     c.flags=in.flags;
     c.skyTone=settings.skyTone;c.skyStructure=settings.skyStructure;
     const auto& caps=g_nr.model;
+    const float localScale=ModelMaterialScale(caps,settings);
+    if(localScale==2.f)c.flags|=AD_HALF_B;
+    if(localScale==.5f)c.flags|=AD_DOUBLE_B;
     if(caps.major==310&&caps.minor==9&&caps.build==16&&caps.revision==0&&caps.ResolvePreset(g_nr.createdPreset)==1)
         c.flags|=AD_TABLE;
     // High manual values retain their meaning. Reduce local modulation as

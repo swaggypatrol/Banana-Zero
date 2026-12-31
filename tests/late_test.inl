@@ -118,7 +118,8 @@ struct LateTest
             }
             const auto space=mode=="scrgb"?DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709:
                              mode=="sdr"?DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709:DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-            HRESULT hr=chain->SetColorSpace1(space);
+            HRESULT hr=mode=="undeclared"?S_OK:chain->SetColorSpace1(mode=="sdr10"?
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709:space);
             Say("DXGI swapchain %ux%u format %d, SetColorSpace1(%u) -> 0x%08x",w,h,int(fmt),unsigned(space),unsigned(hr));
             if (FAILED(hr) || FAILED(chain->GetBuffer(chain->GetCurrentBackBufferIndex(),IID_PPV_ARGS(&screen)))) return false;
             Barrier(screen,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -227,6 +228,8 @@ float4 hud(float4 p:SV_Position):SV_Target {return float4(0.25,0.5,0.75,p.x<128?
         {
             screen->Release();
             screen=nullptr;
+            if (mode=="change" && n==22 && FAILED(flip->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)))
+                { sdk.failed=true; return; }
             if (FAILED(flip->GetBuffer(flip->GetCurrentBackBufferIndex(),IID_PPV_ARGS(&screen)))) { sdk.failed=true;return; }
             g.device->CreateRenderTargetView(screen,nullptr,rtv->GetCPUDescriptorHandleForHeapStart());
             Barrier(screen,D3D12_RESOURCE_STATE_PRESENT,rt);
@@ -259,7 +262,11 @@ float4 hud(float4 p:SV_Position):SV_Target {return float4(0.25,0.5,0.75,p.x<128?
             Barrier(duplicate,D3D12_RESOURCE_STATE_COPY_DEST,rt);
             Barrier(screen,D3D12_RESOURCE_STATE_COPY_SOURCE,rt);
         }
-        sl::Resource live(sl::ResourceType::eTex2d,duplicate ? duplicate : screen,rt);
+        // Switch real SL tag topology in flight while keeping the same SR
+        // feature, display chain, viewport, scene and UI pixels.
+        const bool directOnly=(coverage=="upgrade" && n<34) || (coverage=="demote" && n>=34);
+        const bool useMask=mask && !directOnly;
+        sl::Resource live(sl::ResourceType::eTex2d,duplicate && !directOnly ? duplicate : screen,rt);
         sl::Resource distortion(sl::ResourceType::eTex2d,fields[lens == "dynamic" ? (n & 1u) : 0u],
                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         sl::Extent extent{0,0,w,h};
@@ -276,7 +283,7 @@ float4 hud(float4 p:SV_Position):SV_Target {return float4(0.25,0.5,0.75,p.x<128?
         if (negative && n==22) live.state=UINT_MAX;
         if (sdk.enabled)
         {
-            if(mask)
+            if(useMask)
             {
                 const FLOAT clear[]={0,0,0,0},full[]={1,1,1,1},half[]={.5f,.5f,.5f,.5f};
                 const D3D12_RECT opaque={0,64,128,128},semi={128,64,256,128};
@@ -302,7 +309,7 @@ float4 hud(float4 p:SV_Position):SV_Target {return float4(0.25,0.5,0.75,p.x<128?
             if (mode=="stable") batch[0].lifecycle=sl::eValidUntilPresent;
             if (lens=="split" && !sdk.check("separate lens",tag(*sdk.token,vp,batch+2,1,g.list))) return;
             const bool withField = !lens.empty() && lens!="split" && (lens!="drop" || n<20);
-            const uint32_t size=duplicate || mode=="implicit" ? 1 : withField ? 3 : 2;
+            const uint32_t size=(duplicate && !directOnly) || mode=="implicit" ? 1 : withField ? 3 : 2;
             if (mode!="notag" && !sdk.check("display tags",tag(*sdk.token,vp,batch,size,g.list))) return;
             }
         }
@@ -310,11 +317,11 @@ float4 hud(float4 p:SV_Position):SV_Target {return float4(0.25,0.5,0.75,p.x<128?
         else if (!(negative && n==16))
             tag(token, negative && n==23 ? sl::ViewportHandle(9) : vp, batch, mode=="copy"?1:2, g.list);
         if (mode=="duplicate") tag(token,vp,batch,2,g.list);
-        if(!mask)
+        if(!useMask)
         {
-            if (duplicate) std::swap(screen,duplicate);
+            if (duplicate && !directOnly) std::swap(screen,duplicate);
             snapshot(1);
-            if (duplicate) std::swap(screen,duplicate);
+            if (duplicate && !directOnly) std::swap(screen,duplicate);
         }
         rect = {0,64,256,128};
         g.list->RSSetScissorRects(1,&rect);
@@ -325,9 +332,9 @@ float4 hud(float4 p:SV_Position):SV_Target {return float4(0.25,0.5,0.75,p.x<128?
             const FLOAT bar[]={.1f,.3f,.2f,1};
             g.list->ClearRenderTargetView(r,bar,0,nullptr);
         }
-        snapshot(mask ? 1 : 2);
+        snapshot(useMask ? 1 : 2);
         if (flip) Barrier(screen,rt,D3D12_RESOURCE_STATE_PRESENT);
-        if(mask && capture)
+        if(useMask && capture)
         {
             Barrier(screen,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_SOURCE);
             CopyBetween(screen,images[2],false);

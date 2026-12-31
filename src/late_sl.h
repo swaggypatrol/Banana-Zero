@@ -5,7 +5,7 @@
 #include <d3d12.h>
 #include <cstdint>
 #include <atomic>
-#include <dxgi1_4.h>
+#include "display_signal.h"
 
 // Scope-local references never survive the synchronous evaluation.
 struct BorrowedSL {
@@ -62,12 +62,21 @@ void NrUIClose(ID3D12GraphicsCommandList*);
 inline constexpr GUID kPresentationImage =
     {0xf31acd09,0xca62,0x48d7,{0xad,0x34,0x11,0x14,0x22,0x83,0x9d,0x09}};
 inline std::atomic<bool> watchPresentation{};
-inline bool KnownPresentationImage(ID3D12Resource* image)
+inline constexpr GUID kLastDisplay =
+    {0x56eeca5a,0x0733,0x4705,{0x8c,0x2b,0xf3,0x9e,0x9d,0x70,0xeb,0x13}};
+struct Presentation
 {
-    UINT bytes=sizeof(UINT);
-    UINT mark{};
-    return SUCCEEDED(image->GetPrivateData(kPresentationImage,&bytes,&mark)) && bytes==sizeof(mark) && mark==1u;
+    ULONGLONG tick{};
+    UINT chain{},width{},height{},revision{},transfer{};
+    DXGI_FORMAT format{};
+    bool declared{};
+};
+template<typename T> inline UINT PresentationId(T* object)
+{
+    UINT id{},bytes=sizeof(id);
+    return SUCCEEDED(object->GetPrivateData(kPresentationImage,&bytes,&id)) && bytes==sizeof(id) ? id : 0;
 }
+inline bool KnownPresentationImage(ID3D12Resource* image) {return PresentationId(image)!=0;}
 inline bool ObservePresentation(IDXGISwapChain* chain, UINT flags)
 {
     if (!watchPresentation.load(std::memory_order_relaxed) || !chain || (flags & DXGI_PRESENT_TEST)) return false;
@@ -82,9 +91,40 @@ inline bool ObservePresentation(IDXGISwapChain* chain, UINT flags)
         const UINT index=chain3->GetCurrentBackBufferIndex();
         if (SUCCEEDED(chain3->GetBuffer(index,IID_PPV_ARGS(&image))) && image)
         {
-            const UINT mark=1;
-            if (!KnownPresentationImage(image))
+            UINT mark=PresentationId(chain3);
+            if (!mark)
+            {
+                static std::atomic<UINT> unique{};
+                mark=++unique;
+                if (FAILED(chain3->SetPrivateData(kPresentationImage,sizeof(mark),&mark))) mark=0;
+            }
+            if (mark && PresentationId(image)!=mark)
                 fresh=SUCCEEDED(image->SetPrivateData(kPresentationImage,sizeof(mark),&mark));
+            ID3D12Device* device{};
+            if (mark && SUCCEEDED(image->GetDevice(IID_PPV_ARGS(&device))) && device)
+            {
+                const auto d=image->GetDesc();
+                DXGI_COLOR_SPACE_TYPE space{};
+                UINT bytes=sizeof(space);
+                Presentation p{GetTickCount64(),mark,UINT(d.Width),d.Height,displayRevision.load()};
+                p.format=d.Format;
+                p.declared=SUCCEEDED(chain3->GetPrivateData(kDisplaySpace,&bytes,&space)) && bytes==sizeof(space);
+                p.transfer=DisplayTransfer(d.Format,p.declared,space);
+                // A wrapper may present a different object on the same device.
+                // Do not infer its colour from competing presentation chains.
+                Presentation old{};
+                bytes=sizeof(old);
+                const bool match=SUCCEEDED(device->GetPrivateData(kLastDisplay,&bytes,&old)) && bytes==sizeof(old) &&
+                                 old.width==p.width && old.height==p.height && old.format==p.format;
+                if (match && old.chain!=mark && p.tick-old.tick<500 && old.transfer!=p.transfer)
+                    p.transfer=0;
+                // Refresh unchanged evidence at most ten times per second.
+                // Format, chain and colour changes take effect immediately.
+                if (!match || p.chain!=old.chain || p.revision!=old.revision || p.transfer!=old.transfer ||
+                    p.declared!=old.declared || p.tick-old.tick>=100)
+                    device->SetPrivateData(kLastDisplay,sizeof(p),&p);
+                device->Release();
+            }
             image->Release();
         }
         chain3->Release();

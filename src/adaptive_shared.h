@@ -23,6 +23,8 @@
 #define AD_SIGNALS 32768u
 #define AD_ONLY_FX 65536u
 #define AD_CAMERA_ADD 131072u
+#define AD_HALF_B 262144u
+#define AD_DOUBLE_B 524288u
 #define AD_TAP_W 48u
 #define AD_TAP_H 27u
 #ifdef __cplusplus

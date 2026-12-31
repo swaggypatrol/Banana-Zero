@@ -4,6 +4,7 @@
 NrFGToken NrBeforeFG(ID3D12GraphicsCommandList* list,NVSDK_NGX_Parameter* p)
 {
     if(!list || !p)return {};
+    fgObserved.store(true,std::memory_order_relaxed);
     const auto expected=observers.Scene();
     if(!expected || uintptr_t(NrNgx::Resource(p,"DLSSG.HUDLess"))!=expected)
     {
@@ -81,6 +82,11 @@ void NrAfterFG(ID3D12GraphicsCommandList* list,NVSDK_NGX_Parameter* p,NrFGToken 
         if(ok && restored && !slot.busy)
         {
             fg.lastUsed=t.serial;
+            if (t.serial==direct.serial && TryAcquireSRWLockExclusive(&g_statusLock))
+            {
+                if(g_status.uiRole && !g_status.pending)g_status.preFGSeen=g_status.preFGUsed=true;
+                ReleaseSRWLockExclusive(&g_statusLock);
+            }
             if(++fg.shared<=3 || fg.shared%300==0)
                 Log("PreFG shared: serial=%llu used=%u restored=1",t.serial,fg.shared);
         }

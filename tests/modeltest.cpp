@@ -272,6 +272,35 @@ int wmain(int argc, wchar_t** argv)
         ModelFillTunables(&p, fresh, a, ModelSkyMask { true, 0.6f });
         Check(p.Is("DLSSNR.MaskBlendMode", 'i', 1), "Auto's mode is what reaches the model");
     }
+    {
+        Settings s;
+        auto& cfg=s.model;
+        const ModelCapabilities tested{310,9,16,0};
+        Check(ModelMaterialScale(tested,s)==1.f,"material: no correction without AutoMask");
+        cfg.autoMask={true,1u};
+        cfg.skinStructure={true,.75f};
+        Parameters p;
+        ModelFillTunables(&p,tested,cfg,{true,1.f,ModelMaterialScale(tested,s)});
+        Check(p.Is("DLSSNR.LocalStructureStrength",'f',2) && p.Is("DLSSNR.SkinStructureStrength",'f',.75) &&
+              p.Is("DLSSNR.MaskBlendMode",'i',2),"material: min preserves the absolute skin control");
+        cfg.skinStructure={true,1.25f};
+        ModelFillTunables(&p,tested,cfg,{true,1.f,ModelMaterialScale(tested,s)});
+        Check(p.Is("DLSSNR.LocalStructureStrength",'f',.5) && p.Is("DLSSNR.SkinStructureStrength",'f',1.25) &&
+              p.Is("DLSSNR.MaskBlendMode",'i',3),"material: max does not flatten protective B values");
+        s.secondPass=true;s.passStructure=1.5f;
+        Check(ModelMaterialScale(tested,s)==1.f,"material: conflicting passes preserve the original shared mask");
+        s.passStructure=1.f;
+        Check(ModelMaterialScale(tested,s)==.5f,"material: two compatible passes");
+        cfg.maskBlendMode={true,2};
+        Check(ModelMaterialScale(tested,s)==1.f,"material: manual mode untouched");
+        cfg.maskBlendMode={};cfg.skinStructure={};s.secondPass=false;
+        ModelFillTunables(&p,tested,cfg,{true,1.f,ModelMaterialScale(tested,s)});
+        Check(p.Is("DLSSNR.SkinStructureStrength",'f',1),"material: inherited skin uses the original local value");
+        Check(ModelMaterialScale(old,s)==1.f && ModelMaterialScale({310,9,17,0},s)==1.f,
+              "material: do not assume another model has identical bounds");
+        cfg.localStructure={true,2.5f};
+        Check(ModelMaterialScale(tested,s)==1.f,"material: outside measured range");
+    }
     Check(!ModelInspectFile(L"does-not-exist.dll").Known(), "unreadable file has no experimental capabilities");
     if (argc == 3)
     {

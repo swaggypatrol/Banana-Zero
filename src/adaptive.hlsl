@@ -361,7 +361,9 @@ void CSMain(uint3 id:SV_DispatchThreadID)
     float accepted,motion;
     float3 control=History(s,dst,depth,mv,accepted,motion);
     if(!Valid(control)){control=1;s.track=false;accepted=0;}
-    maskOut[dst]=float4(control,1);
+    // Keep history and diagnostic factors in the original units.
+    float k=Flag(AD_HALF_B)?.5:Flag(AD_DOUBLE_B)?2:1;
+    maskOut[dst]=float4(control.xy,control.z*k,1);
     if(Flag(AD_STORE))newKeys[dst]=s.track?Key(s.z,s.n,s.r,s.a,s.light,control):uint2(0xffffffffu,0);
     if(Flag(AD_PROBE)){
         uint2 probeSize=uint2(AD_TAP_W,AD_TAP_H),dsize=uint2(g.width,g.height);

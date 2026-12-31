@@ -6,7 +6,7 @@
 // Checks that
 //   - this exe's dxgi.dll import was resolved to our DLL, and ours loaded the real System32\dxgi.dll;
 //   - ours exports exactly the real one's names and ordinals;
-//   - every one of our exports, as built, jumps to the real export of the same name (or ordinal);
+//   - ordinary exports go straight to DXGI, and exactly three factory exports observe the returned factory;
 //   - CreateDXGIFactory, CreateDXGIFactory1 and CreateDXGIFactory2 through ours hand back the real DXGI's factory,
 //     and its first adapter creates a D3D12 device;
 //   - dlssnr.log says how many exports are forwarded, and that it is watching for the NGX core to load.
@@ -19,6 +19,7 @@
 
 #include <d3d12.h>
 #include <dxgi1_6.h>
+#include "../src/display_signal.h"
 #include <wrl/client.h>
 
 #include <cstdarg>
@@ -220,7 +221,8 @@ int main()
         const size_t rva = e.address - reinterpret_cast<const BYTE*>(ours);
         const void* target = built != nullptr ? StubTarget(built, reinterpret_cast<const BYTE*>(ours), rva) : nullptr;
         const bool patched = built != nullptr && std::memcmp(e.address, built + rva, 6) != 0;
-        Check(target != nullptr && target == expected, "%-40s -> %p (real %p)%s", Label(ordinal, e.name).c_str(),
+        const bool factoryCall = e.name=="CreateDXGIFactory" || e.name=="CreateDXGIFactory1" || e.name=="CreateDXGIFactory2";
+        Check(target && expected && (factoryCall ? ModuleOf(target)==ours : target==expected), "%-40s -> %p (real %p)%s", Label(ordinal, e.name).c_str(),
               target, expected, patched ? ", patched in memory by someone else" : "");
     }
 
@@ -259,6 +261,33 @@ int main()
     const HRESULT deviceResult =
         haveAdapter ? D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device)) : E_FAIL;
     Check(SUCCEEDED(deviceResult), "D3D12CreateDevice on it -> 0x%08lX", deviceResult);
+
+    ComPtr<ID3D12CommandQueue> queue;
+    D3D12_COMMAND_QUEUE_DESC q{};
+    DXGI_SWAP_CHAIN_DESC1 d{};
+    d.Width=d.Height=64; d.Format=DXGI_FORMAT_R10G10B10A2_UNORM;
+    d.SampleDesc.Count=1; d.BufferCount=2; d.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    d.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL; d.AlphaMode=DXGI_ALPHA_MODE_IGNORE;
+    ComPtr<IDXGISwapChain1> first;
+    ComPtr<IDXGISwapChain3> chain;
+    Check(device && SUCCEEDED(device->CreateCommandQueue(&q,IID_PPV_ARGS(&queue))) &&
+          SUCCEEDED(factory->CreateSwapChainForComposition(queue.Get(),&d,nullptr,&first)) &&
+          SUCCEEDED(first.As(&chain)), "create native DXGI composition chain");
+    Check(!DisplayTransfer(d.Format,false,DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),
+          "10-bit alone does not declare PQ");
+    if (chain)
+    {
+        for (auto space : {DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709})
+        {
+            UINT bytes=sizeof(space);
+            DXGI_COLOR_SPACE_TYPE stored{};
+            const HRESULT hr=chain->SetColorSpace1(space);
+            Check(SUCCEEDED(hr) && SUCCEEDED(chain->GetPrivateData(kDisplaySpace,&bytes,&stored)) &&
+                  bytes==sizeof(stored) && stored==space &&
+                  DisplayTransfer(d.Format,true,stored)==(space==DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020?1u:0u),
+                  "observe accepted transfer %d on the native chain, hr=0x%08lx",int(space),hr);
+        }
+    }
 
     std::puts("dlssnr.log");
     std::ifstream file((Folder(nullptr) + L"\\dlssnr.log").c_str());

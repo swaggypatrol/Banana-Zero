@@ -1,10 +1,14 @@
 // Process entry. DllMain runs under the loader lock, so it does only three things: load the real System32\dxgi.dll,
 // set up the export forwarding, and register the DLL load notification that patches the NGX core when it loads
-// (ngx_hook.cpp). Everything else happens later, inside the game's own DLSS calls.
+// (ngx_hook.cpp). Factory and DLSS observations start on calls from the game.
 
 #include <windows.h>
 
+#include <atomic>
+#include <cstring>
 #include <cwchar>
+#include "display_signal.h"
+#include "display_observer.inl"
 #include <iterator>
 
 #include "build_hash.h"
@@ -12,7 +16,7 @@
 #include "log.h"
 #include "ngx_hook.h"
 
-// Where our exports go: stub i in dxgi_stubs.asm jumps through g_dxgiReal[i], the real DLL's kDxgiExports[i].
+// Each stub uses g_dxgiReal[i]. The three factory calls forward through the display observer.
 extern "C"
 {
     void* g_dxgiReal[std::size(kDxgiExports)];
@@ -25,7 +29,7 @@ namespace
 HRESULT MissingExport() { return E_NOTIMPL; }
 
 // Loads the real dxgi.dll by its full path (by name alone the loader would hand back this DLL) and points every
-// stub at it. False if it cannot be loaded: no game could run then.
+// stub at its forwarding target. Never create a factory from DllMain.
 bool ForwardExports()
 {
     constexpr wchar_t kName[] = L"\\dxgi.dll";
@@ -53,7 +57,7 @@ bool ForwardExports()
             GetProcAddress(real, entry.name != nullptr ? entry.name : MAKEINTRESOURCEA(entry.ordinal));
         if (address != nullptr)
         {
-            g_dxgiReal[i] = reinterpret_cast<void*>(address);
+            g_dxgiReal[i] = DisplayObserver::Forward(real, entry.name, address);
             ++forwarded;
         }
         else

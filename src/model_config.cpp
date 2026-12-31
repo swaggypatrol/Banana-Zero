@@ -94,9 +94,11 @@ void ModelFillTunables(NVSDK_NGX_Parameter* p, const ModelCapabilities& caps, co
 {
     p->Set("DLSSNR.Intensity", m.intensity.set ? m.intensity.value : 1.0f);
     p->Set("DLSSNR.Style", m.style.set ? m.style.value : 0u);
-    p->Set("DLSSNR.LocalStructureStrength", m.localStructure.set ? m.localStructure.value : 1.0f);
+    const float local=m.localStructure.set ? m.localStructure.value : 1.f;
+    const float skin=m.skinStructure.set ? m.skinStructure.value : -1.f;
+    p->Set("DLSSNR.LocalStructureStrength", local*sky.localScale);
     p->Set("DLSSNR.LocalToneStrength", m.localTone.set ? m.localTone.value : 1.0f);
-    p->Set("DLSSNR.SkinStructureStrength", m.skinStructure.set ? m.skinStructure.value : -1.0f);
+    p->Set("DLSSNR.SkinStructureStrength", sky.localScale!=1.f && skin<0.f ? local : skin);
     p->Set("DLSSNR.UseAutoMask", m.autoMask.set && m.autoMask.value != 0 ? 1 : 0);
     if (caps.MaskBlend())
         p->Set("DLSSNR.MaskBlendMode", ModelMaskBlendMode(caps, m, sky)); // the DLL reads Get(int*), not float/ULL

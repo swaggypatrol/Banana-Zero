@@ -114,6 +114,7 @@ struct ModelSkyMask
 {
     bool present = false;
     float structure = 1.0f;
+    float localScale = 1.0f; // inverse applied only to the exported material B channel
 };
 
 // MaskBlendMode (310.9.16.0 pre-block kernels; docs/DLSSNR_COMPATIBILITY.md): with a sky mask, the auto mask on and a
@@ -169,6 +170,32 @@ inline ModelBlendChoice ModelMaskBlendResolve(const ModelCapabilities& caps, con
     if (skyWay >= 0 && skinWay >= 0)
         return { 3, ModelBlendWhy::BothUp };
     return { 1, ModelBlendWhy::Opposite };
+}
+
+// T11b measured both 310.9.16 presets. Moving a power of two between the
+// external FP16 B and LocalStructure preserves their product exactly. Keep
+// SkinStructure absolute. This is a configuration decision, never a frame
+// statistic. Sky-only, manual, untested and conflicting two-pass requests
+// retain the original contract. Both passes consume the same mask texture.
+inline float ModelMaterialScale(const ModelCapabilities& caps,const Settings& s)
+{
+    const auto& m=s.model;
+    if (!s.materialMask || !ModelAutoMaskOn(m) || m.maskBlendMode.set ||
+        !caps.KnownMulti()) return 1.f;
+    const auto factor=[&](const ModelSettings& cfg) {
+        const float local=cfg.localStructure.set ? cfg.localStructure.value : 1.f;
+        if (!(local>=.5f && local<=2.f)) return 1.f;
+        const int mode=ModelMaskBlendResolve(caps,cfg,{true,s.skyStructure}).mode;
+        return mode==2 ? 2.f : mode==3 ? .5f : 1.f;
+    };
+    const float k=factor(m);
+    if (s.secondPass && k!=1.f)
+    {
+        auto next=m;
+        next.localStructure={true,s.passStructure};
+        if (factor(next)!=k) return 1.f;
+    }
+    return k;
 }
 
 inline int ModelMaskBlendMode(const ModelCapabilities& caps, const ModelSettings& m, const ModelSkyMask& sky)

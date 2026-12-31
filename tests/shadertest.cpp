@@ -4192,6 +4192,32 @@ void TestRangeUI()
           "range: translucent UI excluded, pass mix retained (%u, %.4f)", valid, double(level));
     Check(Read(companion, 8, uav) == sentinel && Read(s.output, 8, uav) == s.bytes,
           "range: no writes to native UI scene or frame generation copy");
+    // One half-float residual on the UI copy must not become a bright
+    // outline when only a tiny fraction of the scene remains visible.
+    const float a[]={0.f,.5f,.875f,.9375f,.984375f,1.f};
+    for (unsigned i=0;i<n;++i) coverage[i]={.796875f,.796875f,.796875f,a[i%6]};
+    Upload(ui,Encode(coverage),8,srv);
+    c.reserved=0;
+    c.mode=NR_MODE_UNCOVER;
+    Dispatch(g.nr,table,c,Groups(w,8),Groups(h,8));
+    const auto restored=Read(s.output,8,uav);
+    const auto proxyData=Read(s.proxy,8,srv);
+    const float corrected=Decode(kHalf,Read(s.model,8,srv).data()).r;
+    for (unsigned j=0;j<6;++j)
+    {
+        const float v=1-a[j];
+        const float t=std::clamp((v-.02f)/.18f,0.f,1.f);
+        const float expected=Decode(kHalf,proxyData.data()+8*j).r+
+                             (corrected-.796875f)*t*t*(3-2*t)/std::max(v,.02f);
+        const auto actual=Decode(kHalf,restored.data()+8*j);
+        Check(std::abs(actual.r-expected)<.0006f,"native UI: bounded recovery at coverage %.5f",double(a[j]));
+    }
+    Upload(s.output,s.bytes,8,uav);
+    c.mode=NR_MODE_COMPOSITE;
+    Dispatch(g.nr,table,c,Groups(w,8),Groups(h,8));
+    const auto mixed=Read(s.output,8,uav);
+    Check(std::memcmp(mixed.data()+32,s.bytes.data()+32,16)==0,
+          "native UI: near-opaque and fully covered pixels stay exact on the main pass");
     for (auto* resource : { layer, ok, back, mask, ui, companion, buf }) resource->Release();
     Drop(s);
 }

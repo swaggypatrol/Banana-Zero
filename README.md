@@ -43,7 +43,7 @@ It is NVIDIA's and not ours to hand out, so you bring your own, the way you brin
 | v0.4.0 game checks | RTX 5090, HT 310.9.16.0, HDR10, single pass. See the scope below |
 | New-model standalone tests | RTX 5090, driver 621.01, model 310.9.16.0, presets 1 and 2; see [compatibility notes](docs/DLSSNR_COMPATIBILITY.md) |
 | Frequency response | One frame in, the same frame out |
-| NR stage | After SR/RR by default. Optional verified Streamline scene before UI, or native UI correction |
+| NR stage | Auto selects the best verified input. The live pipeline shows the active stage and fallback reason |
 | Output | Full-resolution Pure NR+ with optional Adaptive lighting and range matching |
 
 ### Tested games
@@ -78,7 +78,7 @@ Like any good sub, placement matters.
 `dlssnr.ini` first. Copy `dlssnr.hdr10.example.ini` to `dlssnr.ini` to try HT, one pass, adaptive lighting,
 material guidance and game range matching. This example requests the late HDR10 stage and disables
 the startup square. Press `End` to check the active path. Leave the example alone for SDR or scRGB.
-A fresh installation uses the model's own preset, game range matching and the SR/RR stage.
+A fresh installation uses the model's own preset, game range matching and automatic stage selection.
 
 ### RE Engine games and REFramework
 
@@ -300,13 +300,26 @@ lighting independently.
 
 #### Display stage and second pass
 
-**Settings → Preview and diagnostics → NR stage (lab)** defaults to **SR/RR (probe)**. To try processing
-after tone mapping, select **Late HDR10**, **Late scRGB** or **Late SDR** to match the game's actual output.
-A 10-bit texture alone cannot establish HDR10. With a matching scene and UI, the model's native
-`UICorrection` can protect the HUD. Otherwise the plug-in looks for a verified pre-UI render target
-and falls back to SR/RR if needed. After losing an active pairing it waits at least 90 rendered frames
-before reuse. A path change can briefly change lighting. **Pre-FG** only shares the corrected scene
-when a matching DLSS-G input is available. A successful native game NR evaluation takes precedence.
+**Auto** is the default. Press **End**. The green **NR** node follows the scene that was actually
+processed. The selector underneath is the requested policy. The adjacent text reports the path that ran
+and the reason a higher priority path was unavailable. A pending, paused or bypassed pass has no green node.
+
+1. **Native UI** reads the clean tone-mapped scene. Once independent samples confirm the scene,
+   UI alpha and final display agree, the model protects the interface at composition. **Pre-FG** shares
+   the result when a live DLSS-G input matches. A missing FG input does not disqualify native UI.
+2. **Pre-UI pair** updates a verified pre-UI surface and its matching HUD-less copy with one result.
+3. **Pre-UI** uses a writable target on the same recording with continuous frame and viewport evidence.
+4. **After SR** or **After RR** runs at the upscaler output while later inputs are missing or still qualifying.
+
+Auto checks the presentation chain, dimensions, format and transfer. HDR10 needs a successful PQ
+declaration. A 10-bit texture alone is ambiguous. A matching 8-bit or FP16 presentation chain can use
+its SDR or scRGB default. An incompatible declaration disqualifies the late pass. Choose **SR/RR**
+to pin the early path, or **HDR10**, **scRGB** or **SDR** to supply a known transfer if discovery fails.
+These overrides still require valid guides and a verified target. Right-click the selector to reset it.
+
+If a write point disappears after SR/RR, that frame can pass through unchanged. The next evaluation
+tries the next eligible path. An interrupted active route waits 90 rendered frames before reuse.
+If the game evaluates native NR successfully, Banana-Zero steps aside.
 
 **Pre-UI + lens** appears if Streamline supplies a compatible bidirectional distortion field alongside
 the verified pre-UI image. Banana-Zero maps depth, motion and any active material mask to the scene.
@@ -372,7 +385,7 @@ writes it for you; this is for people who like to open the back panel.
 | `LocalTone` | 0 to 2 | not set (1) | Local tone |
 | `SkinStructure` | 0 to 2, -1 follows local structure; only with `AutoMask = 1` | not set (-1) | Skin structure |
 | `MaterialMask` | 1 / 0 | 1 | Adaptive mask |
-| `LateNR` | `probe`, `hdr10`, `scrgb`, `sdr` | `probe` | NR stage (lab) |
+| `LateNR` | `auto`, `probe` (pin SR/RR), `hdr10`, `scrgb`, `sdr` | `auto` | Pipeline selector on every page |
 | `PreFG` | 1 / 0 | 1 | Pre-FG, when eligible |
 | `SecondPass` | 1 / 0 | 0 | Pass 2 |
 | `PassDetail` | 0 to 1.6 | 1 | Fine detail |
@@ -473,12 +486,13 @@ file next to the game (that one is not picked up then, and the menu's next save 
 ## How it works
 
 - `dxgi.dll` forwards every export of the real `System32\dxgi.dll` (generated stubs, see `tools/gen_dxgi_exports.py`),
-  so the game gets its DXGI as usual.
+  with observers on the three factory calls. The game receives the original objects. Native swap-chain
+  creation and successful SetColorSpace1 calls provide presentation evidence. No colour setting is changed.
 - When the game loads the driver's NGX runtime (`_nvngx.dll`), Banana-Zero patches five of its exports: Create,
   Evaluate, Release, Shutdown and Shutdown1. The game's own DLSS calls go through unchanged, byte for byte, return
   values included.
-- After a successful SR or RR evaluation, the default path runs NR at display size on the same command list.
-  An eligible late stage can instead process the tone-mapped scene using matching frame and viewport data.
+- After an SR or RR evaluation, Auto either reserves a verified late input for that frame or runs NR
+  on the upscaler output. Only one route can write. Higher priority candidates continue to be checked.
 - Pure NR+ decodes the full-resolution output, optionally applies the Adaptive corrections,
   matches the game range with a local peak guard and applies manual colour once. Only the NR side of a split is changed.
 - The adaptive path derives per-pixel controls from the guides the game supplies to NGX and Streamline.
@@ -543,6 +557,8 @@ directory after copying the eight files listed at the top of the script. These u
 tags with real DLSS and NR runtimes. No NVIDIA runtime DLL is distributed in this repository.
 The sky replay uses a fixed sky and a pulsing foreground lamp. It checks both the largest frame-to-frame
 change and the difference in sky brightness between the lamp's bright and dim phases.
+Set `BZ_VERIFY_AUTO=1` for automatic stage selection. The UI suite also changes the available
+tags during playback. The late suite covers 10-bit SDR, missing transfer and a live PQ-to-SDR switch.
 Set `BZ_VERIFY_LENS=1` for a separate run of `tests/replay_late.py` with zero, changing, missing,
 incompatible and separately submitted lens fields. Combine it with `BZ_VERIFY_DUAL=1` for two passes.
 The offline table tools take local captures and write measurement data under `lab/`.

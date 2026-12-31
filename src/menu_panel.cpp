@@ -81,10 +81,10 @@ void Label(const char* label)
 // A choice: ImGui's combo, its options recorded for menutest.
 bool ComboBox(const char* key, const char* label, int* v, const char* const* names, int count, unsigned unavailable = 0)
 {
-    Label(label);
+    if (label) Label(label);
     ImGui::PushID(key);
     const ImVec2 min = ImGui::GetCursorScreenPos();
-    const float width = ImGui::GetContentRegionAvail().x;
+    const float width = label ? ImGui::GetContentRegionAvail().x : 5.85f*ImGui::GetFontSize();
     const ImVec2 max(min.x + width, min.y + ImGui::GetFrameHeight());
     ImGui::SetNextItemWidth(width);
     bool changed = false;
@@ -501,6 +501,7 @@ struct InputMessage
 InputMessage InputSummary(const MenuModel& m, const NrStatusState& st, bool have)
 {
     const NrInputs& i = st.inputs;
+    if (st.nativeNR) return { "Game NR", "Game has its own active NR pass", MenuTone::Info };
     if (st.off)
         return { "DLSS only", "NR stopped. See diagnostics.", MenuTone::Warn };
     if (st.block == NrBlock::Source)
@@ -535,8 +536,11 @@ InputMessage InputSummary(const MenuModel& m, const NrStatusState& st, bool have
         return { "Reduced", i.maskFailed ? "Sky control mask unavailable" :
                             i.dilateFailed ? "Motion dilation unavailable" : "Preview unavailable", MenuTone::Attention };
     if (st.lateStage)
-        return { st.uiRole ? "Native UI" : st.lensAligned ? "Pre-UI + lens" : "Pre-UI", st.lateStage == 1 ? "HDR10 after tone mapping" :
-                           st.lateStage == 2 ? "scRGB after tone mapping" : "SDR after tone mapping", MenuTone::Info };
+        return { st.lateStage==1 ? "HDR10" : st.lateStage==2 ? "scRGB" : "SDR",
+                 st.uiRole==69 ? "Clean scene with separate UI alpha" :
+                 st.uiRole ? "Clean scene with RGBA interface" :
+                 st.paired ? "Matched display and HUD-less copy" :
+                 st.lensAligned ? "Lens-aligned depth and motion" : "Verified scene before UI", MenuTone::Info };
     if (st.linear && i.meterFailed && (m.draft.whiteSource == WhiteSource::Scene ||
         (m.draft.whiteSource == WhiteSource::Auto && !i.texture) || st.white == WhiteSource::Manual) &&
         m.draft.whiteSource != WhiteSource::Manual)
@@ -572,6 +576,101 @@ void InputLine(const MenuModel& m, const NrStatusState& st, bool have)
     Record("InputDetail");
     Explain("Current DLSS inputs. Open Settings > Preview and diagnostics for details.\n"
             "Unavailable controls keep their values and resume automatically.");
+}
+
+// The coloured NR node is an actual completed input, not a requested
+// transfer or a candidate. A UI correction still consumes the clean scene.
+void Pipeline(MenuModel& m,const NrStatusState& s,bool have,bool& commit)
+{
+    Settings& d=m.draft;
+    const float fs=ImGui::GetFontSize();
+    const bool paused=m.abOff || !d.enabled || d.detailStrength==0.0f;
+    const bool live=have && s.haveFeature && !s.Blocked() && !s.nativeNR && !s.pending && !paused && s.frames;
+    const bool post=live && s.lateStage;
+    const bool shared=post && s.uiRole && s.preFGUsed;
+    const bool rr=s.feature==13;
+    const char* steps[7]{};
+    int count=0,active=-1;
+    steps[count++]="Scene";
+    steps[count++]=have && s.feature ? (rr?"RR":"SR") : "SR/RR";
+    if(live && !post){active=count;steps[count++]="NR";}
+    steps[count++]=!post && !s.linear ? "Post FX" : "Tone map";
+    if(post){active=count;steps[count++]="NR";}
+    steps[count++]="UI";
+    if(s.preFGSeen || shared)steps[count++]="FG";
+    steps[count++]="Display";
+
+    const ImVec2 p=ImGui::GetCursorScreenPos();
+    const float w=ImGui::GetContentRegionAvail().x,h=fs*1.55f;
+    float textWidth=0;
+    for(int i=0;i<count;++i) textWidth+=ImGui::CalcTextSize(steps[i]).x;
+    const float gap=std::fmin(1.08f*fs,std::fmax(.45f*fs,(w-textWidth)*.48f/(count-1)));
+    const float pad=(w-textWidth-gap*(count-1))/count;
+    const ImU32 wire=ImGui::GetColorU32(ImGuiCol_TextDisabled);
+    const auto ink=MenuToneU32(MenuTone::Ready);
+    auto* draw=ImGui::GetWindowDrawList();
+    float x=p.x;
+    const float mid=p.y+h*.5f;
+    for(int i=0;i<count;++i)
+    {
+        const ImVec2 size=ImGui::CalcTextSize(steps[i]);
+        const float end=x+size.x+pad;
+        const bool selected=i==active;
+        const ImVec2 lo(x,p.y),hi(end,p.y+h);
+        draw->AddRectFilled(lo,hi,selected ? MenuToneU32(MenuTone::Ready,.19f) :
+                            ImGui::GetColorU32(ImGuiCol_FrameBg,.72f),.30f*fs);
+        if(selected)
+        {
+            draw->AddRect(lo,hi,ink,.30f*fs,std::fmax(1.f,.085f*fs));
+            RecordRect(!post?"StageEarly":s.uiRole?"StageNative":s.paired?"StagePair":"StagePreUI",lo,hi);
+        }
+        draw->AddText(ImVec2(std::round(x+pad*.5f),std::round(mid-size.y*.5f)),
+                      selected?ink:ImGui::GetColorU32(ImGuiCol_Text),steps[i]);
+        if(i+1<count)
+        {
+            const float arrow=end+gap*.86f;
+            const float dy=gap*.19f;
+            draw->AddLine(ImVec2(end+gap*.14f,mid),ImVec2(arrow-dy,mid),wire,std::fmax(1.f,fs*.07f));
+            draw->AddTriangleFilled(ImVec2(arrow,mid),ImVec2(arrow-dy*1.5f,mid-dy),ImVec2(arrow-dy*1.5f,mid+dy),wire);
+        }
+        x=end+gap;
+    }
+    ImGui::Dummy(ImVec2(w,h));
+    Record("Pipeline");
+    Explain("NR marks where the model reads the scene. UI and FG are downstream consumers.\n"
+            "Native UI uses the clean scene and protects the interface at composition.\n"
+            "FG appears when a frame generation input has been observed.");
+
+    // Keep the requested policy and delivered result side by side.
+    const char* const options[]={"Auto","SR/RR","HDR10","scRGB","SDR"};
+    const unsigned candidate=s.lateStage ? s.lateStage : s.lateCandidate;
+    unsigned disabled=0x1cu;
+    if(candidate>=1 && candidate<=3)disabled&=~(1u<<(candidate+1));
+    int choice=d.lateNR>=kStageAuto ? 0 : int(d.lateNR+1);
+    const bool changed=ComboBox("LateNR",nullptr,&choice,options,5,disabled);
+    if(changed || RightClicked())
+    {
+        d.lateNR=changed && choice ? unsigned(choice-1) : kStageAuto;
+        commit=true;
+    }
+    Explain("Auto checks native UI, paired pre-UI and the direct pre-UI target before falling back to SR/RR.\n"
+            "SR/RR pins the early path. HDR10, scRGB and SDR declare a known output transfer.\n"
+            "Each route must still pass its frame, resource and UI checks. Right-click for Auto.");
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    const char* route=!live ? (s.nativeNR?"Game NR":paused?"Paused":s.Blocked()?"Bypassed":"Waiting") :
+                       !post ? (rr?"After RR":"After SR") : s.uiRole ? (shared?"Native UI + FG":"Native UI") :
+                       s.paired?"Pre-UI pair":s.lensAligned?"Pre-UI + lens":"Pre-UI";
+    ImGui::TextColored(MenuToneColour(live?MenuTone::Ready:MenuTone::Info),"%s",route);
+    ImGui::SameLine();
+    const char* reason=!live ? (s.nativeNR?"Banana-Zero idle":paused?"Original game frame":
+                       s.Blocked()?"See input status":"No current NR frame") :
+                       !post ? (!d.lateNR?"Pinned to DLSS output":s.stageNote?s.stageNote:"No matching HUD-less tag") :
+                       !s.uiRole ? (s.stageNote?s.stageNote:"No verified UI mask") : shared ? "One NR result shared" :
+                       !d.preFG ? "Pre-FG disabled" : d.compare ? "Split view active" : s.preFGSeen ? "FG pairing unverified" : "No FG input";
+    ImGui::TextWrapped("%s",reason);
+    Record("StageReason");
+    Explain(reason);
 }
 
 void CompareBar(MenuModel& m, bool& commit, const char*& why, const NrStatusState& st)
@@ -684,14 +783,13 @@ void Diagnostics(const NrStatusState& st, bool have)
                             "INI override" : i.range == NrRange::ExposureHint ? "inferred" : "assumed";
         if (st.lateStage)
             ImGui::Text("After tone mapping   %s   %s", st.lateStage == 1 ? "HDR10 / PQ" :
-                        st.lateStage == 2 ? "scRGB" : "SDR", !st.uiRole ? (st.lensAligned ? "Pre-UI + lens" : "Pre-UI") :
+                        st.lateStage == 2 ? "scRGB" : "SDR", !st.uiRole ? (st.paired ? "Paired scene and HUD-less copy" : st.lensAligned ? "Pre-UI + lens" : "Pre-UI") :
                         st.preFGUsed ? "Native UI + Pre-FG" :
                         st.uiRole==69 ? "Native UICorrection / UIAlpha" : "Native UICorrection / UI RGBA");
         else
         {
             ImGui::Text("%s (%s)   White   %s", st.linear ? "Linear HDR" : "Display input", range,
                         st.linear ? NrWhiteName(i, st.white) : "Not used");
-            if (st.stageNote) ImGui::TextDisabled("SR/RR   %s", st.stageNote);
         }
     }
     ImGui::TextDisabled("Frames %llu   Failed %llu   Model builds %u", static_cast<unsigned long long>(st.frames),
@@ -751,7 +849,7 @@ void SkyAutoMask(Settings& d, const NrStatusState& st, bool* commit)
     ModelSettings& mm = d.model;
     const ModelSkyMask sky { (d.materialMask && st.materialUsed) ||
         (st.inputs.Mask() && (d.skyTone != 1.0f || d.skyStructure != 1.0f)), d.skyStructure };
-    const char* const names[] = { "Auto", "Sky only", "Average", "Keep the lower", "Keep the higher" };
+    const char* const names[] = { "Auto", "External only", "Average", "Keep the lower", "Keep the higher" };
     int v = mm.maskBlendMode.set ? int(mm.maskBlendMode.value <= 3 ? mm.maskBlendMode.value : 0) + 1 : 0;
     if (ComboBox("MaskBlendMode", "Mask blend", &v, names, 5))
     {
@@ -763,10 +861,11 @@ void SkyAutoMask(Settings& d, const NrStatusState& st, bool* commit)
         mm.maskBlendMode = {};
         *commit = true;
     }
-    Explain("Combine sky and auto masks when both are in use. Sky tone stays independent.\n"
-            "Auto chooses a blend from the structure settings. Sky only disables the automatic mask.");
+    Explain("Combine material or sky guidance with the skin mask. Sky tone stays independent.\n"
+            "Auto keeps verified two-way material detail. External only disables the skin mask.");
     if (ModelMaskBlendActive(st.model, mm, sky) && !mm.maskBlendMode.set)
-        ImGui::TextDisabled("Active blend   %s", ModelBlendName(ModelMaskBlendMode(st.model, mm, sky)));
+        ImGui::TextDisabled("Active blend   %s%s", ModelBlendName(ModelMaskBlendMode(st.model, mm, sky)),
+            st.materialUsed && (st.adaptiveFlags&(AD_HALF_B|AD_DOUBLE_B)) ? "   /   Two-way detail" : "");
 }
 
 void PurePage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
@@ -1039,16 +1138,10 @@ void SettingsPage(Settings& d, const NrStatusState& st, bool have, bool& commit,
             ImGui::EndDisabled();
         }
         ImGui::EndDisabled();
-        const char* const stages[] = { "SR/RR (probe)", "Late HDR10", "Late scRGB", "Late SDR" };
-        ImGui::BeginDisabled(!d.lateNR && !st.lateCandidate);
-        unsigned unavailable = 14u;
-        if (st.lateCandidate && st.lateCandidate <= 3) unavailable &= ~(1u << st.lateCandidate);
-        commit |= Choice("LateNR", "NR stage (lab)", &d.lateNR, def.lateNR, stages, 4, unavailable);
-        Explain("Select the actual game output encoding. A verified scene and UI mask use native UICorrection. "
-                "Otherwise a verified pre-UI target or the original SR/RR path is used. A 10-bit format alone does not prove HDR.");
-        ImGui::EndDisabled();
-
+        const ImVec2 spacing=ImGui::GetStyle().ItemSpacing;
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,ImVec2(spacing.x,spacing.y*.46f));
         Diagnostics(st, have);
+        ImGui::PopStyleVar();
     }
     if (ImGui::Button("Reset all tuning..."))
         ImGui::OpenPopup("Reset all tuning?");
@@ -1219,6 +1312,7 @@ void MenuDraw()
             g_listening = -1;
         const bool blocked = st.Blocked();
         CompareBar(m, commit, why, st);
+        Pipeline(m, st, haveStatus, commit);
         InputLine(m, st, haveStatus);
         const bool canFixModel = !st.off && st.block == NrBlock::Model && page == Page::Model;
         ImGui::BeginDisabled(blocked && page != Page::Settings && !canFixModel);

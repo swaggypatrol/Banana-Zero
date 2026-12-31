@@ -67,7 +67,7 @@ void TestLens()
         std::vector<float> expectedZ(w*h);
         for (unsigned i=0; i<w*h; ++i)
         {
-            const unsigned j = shifted && (i%w < w-4) ? i+4 : i;
+            const unsigned j = shifted ? i-i%w+std::min(i%w+4,w-1) : i;
             expectedZ[i] = float(j);
             expected[i] = mat[j];
         }
@@ -75,6 +75,10 @@ void TestLens()
         Check(Read(outMask,8,write) == Encode(expected), "lens %u: material and depth agree", mode);
         float v[2]{};
         std::memcpy(v, vectors.data()+8*(5*vw+10), 8);
+        float edge[2]{};
+        std::memcpy(edge,vectors.data()+8*(5*vw+vw-2),8);
+        Check(shifted ? edge[0]==0 && edge[1]==0 : edge[0]==float(vw-2)/8 && edge[1]==4,
+              "lens %u: clamp only verified borders and suppress offscreen motion",mode);
         const float old = (5.5f+4)/vh * 0.125f;
         const float dx = (shifted ? 18.0f : 10.0f)/8 + (mode==2 ? (0.125f-old)/c.stepX : 0);
         Check(std::abs(v[0]-dx) < 1e-4f && v[1]==4, "lens %u: previous endpoint with signed scale (%g, %g)",

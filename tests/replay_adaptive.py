@@ -27,6 +27,11 @@ def test(mode):
          '--set','Preset=1','--set','StatsLog=1','--set','LateNR=hdr10','--set','MaterialMask='+str(int(mode not in ('off','disabled'))),
          '--set','AutoMask=0','--set','SecondPass=0','--set','ExposureStability=off',
          '--set','MatchRange=1','--exposure','1.2','--pre-exposure','1.05','--capture','47',str(root/'lamp.pfm')]
+    if os.environ.get("BZ_VERIFY_AUTO")=="1":
+        cmd[cmd.index("LateNR=hdr10")]="LateNR=auto"
+    if os.environ.get("BZ_VERIFY_MATERIAL")=="1":
+        cmd[cmd.index("AutoMask=0")]="AutoMask=1"
+        cmd[1:1]=["--set","SkinStructure=0.75"]
     # A real cut restarts the wall-time-based exposure history. Without a cut,
     # two independently scheduled processes do not receive the same dt.
     if cut:
@@ -80,6 +85,8 @@ def test(mode):
     else:
         assert re.search('SL survey: type='+('26' if mode=='fx' else '6')+' populated=1 .*inline=1 ',s)
         assert 'guides=[ 0 1 3 13 26 ]' in s if mode=='fx' else 'guides=[ 0 1 3 6 13 ] inline=1' in s
+        if os.environ.get("BZ_VERIFY_MATERIAL")=="1":
+            assert "MaskBlendMode 2" in s and "local scale 2.00" in s
         if cut and mode=='rough':assert c>=2
         assert n>=40 and keys==[('1','200' if mode=='fx' else '8')]
         assert (r==0 if mode=='fx' else r>0) and (frames['off']!=after).mean()>.10
