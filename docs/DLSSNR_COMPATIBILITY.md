@@ -117,12 +117,14 @@ Only the aggregate report and the two shader constants are tracked.
 
 Only a late HDR10 or scRGB scene has a known display transform here. Sending a new gamut-compressed
 proxy to the network affected other pixels in the frame. The composite therefore keeps the
-existing proxy. In the composite, the range fit is applied against the same nonnegative reference
-that the network saw. The meter keeps its original signed input and excludes out-of-range samples.
+existing proxy. In the composite, the range fit, GameLight, SkyLighting, sky-only grading and
+isolated unchanged pixels use the same nonnegative reference that the network saw. The meter keeps
+its original signed input and excludes out-of-range samples.
 
 As the negative channel grows from zero to 2.5% of the peak, the colour result fades to a luminance
 change on the original signed RGB. The relative change `d` is limited by `d / (1 + 4 abs(d))`.
-Opposing neighbours must support texture. The gain fades with sky coverage and with peak channel
+Opposing neighbours at 1 texel or the scaled display radius must support texture, so fine 2px
+patterns at 4K/8K do not alias away. The gain fades with sky coverage and with peak channel
 brightness from 203 to 406 cd/m². Once the fade to luminance is complete, flat patches and scRGB
 values outside BT.2020 retain the game value. Preserving chromaticity here also limits the effect of
 manual hue changes on these saturated colours. SDR and the SR/RR scene path keep their old behaviour.
