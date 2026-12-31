@@ -300,7 +300,7 @@ bool Apply(Settings* s, const char* key, const char* value, const char** problem
         return true;
     }
     if (_stricmp(key, "HighlightTest") == 0)
-        return true; // the calibration pattern can only be started from the panel
+        return true; // retired sun chart, never start calibration from an old INI
     if (_stricmp(key, "DetailStrength") == 0)
         return ParseRange(value, 0.0f, 2.0f, &s->detailStrength, problem);
     if (_stricmp(key, "ColourStrength") == 0 || _stricmp(key, "ColorStrength") == 0)
@@ -398,7 +398,7 @@ bool Apply(Settings* s, const char* key, const char* value, const char** problem
     if (_stricmp(key, "SkyStructure") == 0)
         return ParseRange(value, 0.0f, 2.0f, &s->skyStructure, problem);
     if (_stricmp(key, "ShowSky") == 0)
-        return true; // temporary overlay, like HighlightTest
+        return true; // temporary sky overlay
 
     // Speed.
     if (_stricmp(key, "ModelScale") == 0)
@@ -585,7 +585,7 @@ bool Publish(const wchar_t* path, FILETIME stamp, ULONGLONG size, bool ifChanged
     {
         Settings same = Current();
         same.generation = settings.generation;
-        same.highlightTest = same.showSky = false; // keep temporary overlays across a comment-only edit
+        same.autoWhites = same.showSky = false; // preserve live requests on comment-only edits
         publish = !(same == settings);
     }
     if (publish)

@@ -793,6 +793,30 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         return;
     }
 
+    // A separate sparse dispatch uses the *same* current scene, pass mix, regional
+    // corrections and sky as the composite. Never write u0 (scene) or u2 (pre-FG).
+    const bool measuring = g.mode == NR_MODE_WHITE_SAMPLE;
+    uint tap = 0;
+    if (measuring)
+    {
+        const uint2 grid = uint2(NrWhiteCols(g.width), NrWhiteRows(g.height));
+        if (id.x >= 2 * grid.x || id.y >= grid.y) return;
+        const uint2 cell = uint2(id.x / 2, id.y);
+        const uint2 size = uint2(g.width, g.height);
+        const uint2 a = cell * size / grid, b = (cell + 1) * size / grid;
+        const uint index = id.y * grid.x + cell.x;
+        // Stable spatial jitter avoids repeatedly sampling a particular texture phase.
+        uint hash = (index + 1) * 0x9e3779b9u;
+        hash = (hash ^ (hash >> 16)) * 0x85ebca6bu;
+        const uint2 step = (hash & 1) && b.y > a.y + 1 ? uint2(0, 1) : uint2(1, 0);
+        const uint2 start = a + uint2(hash >> 16, hash & 65535u) % (b - a - step);
+        tap = NR_STABILITY_BYTES + NR_WHITE_HEADER + (index * 2 + (id.x & 1)) * 8;
+        if (all(id.xy == 0)) gDump.Store4(NR_STABILITY_BYTES, uint4(g.frame, grid, g.flags));
+        gDump.Store2(tap, uint2(0xffffffffu, 0xffffffffu)); // invalid, including early exits
+        id.xy = start + (id.x & 1) * step;
+        if (g.splitX && id.x < g.splitX + 2) return;
+    }
+
     if (id.x >= g.width || id.y >= g.height)
         return;
     const uint2 pos = id.xy + base;
@@ -830,7 +854,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
     const float4 rawFrame = gTarget[pos];
     const float4 frame = float4(LateDecode(rawFrame.rgb), rawFrame.a);
     const bool withUI = (g.flags & NR_FLAG_UI_NATIVE) != 0;
-    const bool share = withUI && (g.reserved & NR_SHARE_SCENE);
+    const bool share = !measuring && withUI && (g.reserved & NR_SHARE_SCENE);
     if (share) gCompanion[id.xy] = rawFrame;
     const float4 back = withUI ? gValue.Load(int3(pos,0)) : rawFrame;
     const float4 ui = withUI ? gRaw.Load(int3(pos,0)) : 0.0;
@@ -850,7 +874,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         if (gSlope.Load(int3(0,0,0)).r < 0.5 || unmatched || visible <= 0.01 || hot || !all(isfinite(back)) || !all(isfinite(frame)) ||
             (left && id.x + 2 < g.splitX))
         {
-            gTarget[pos] = back;
+            if (!measuring) gTarget[pos] = back;
             return;
         }
     }
@@ -946,6 +970,22 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
             result.rgb = ApplyChange(frame.rgb, change, chroma, white, linearHdr);
             write = true;
         }
+    }
+
+    if (measuring)
+    {
+        // Exclude even semi-transparent tagged UI. HDR display paths also leave
+        // out-of-gamut colours and protected emitters intact (see LateResult).
+        if (!active || (withUI && ui.a > 0.001) || !all(isfinite(result.rgb))) return;
+        const float3 a = linearHdr ? frame.rgb / white : SrgbDecode(saturate(frame.rgb));
+        const float3 b = linearHdr ? result.rgb / white : SrgbDecode(saturate(result.rgb));
+        if (!all(isfinite(a)) || !all(isfinite(b)) || min(min(a.r, a.g), a.b) < -0.0001 ||
+            ((g.flags & NR_FLAG_LATE_HDR) && Max3(a) >= 2.0)) return;
+        const float2 peaks = float2(Max3(a), Max3(b));
+        const float2 luma = float2(dot(a, kLuma), dot(b, kLuma));
+        gDump.Store2(tap, uint2(clamp(round(peaks * NR_WHITE_SCALE), 0, 65534)) |
+                         (uint2(clamp(round(luma * NR_WHITE_SCALE), 0, 65534)) << 16));
+        return;
     }
 
     // Show sky: purple stripes over what counts as sky, on both sides of the split screen, as bright as the white point.

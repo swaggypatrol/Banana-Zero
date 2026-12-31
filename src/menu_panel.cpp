@@ -734,46 +734,6 @@ void SkyAutoMask(Settings& d, const NrStatusState& st, bool* commit)
         ImGui::TextDisabled("Active blend   %s", ModelBlendName(ModelMaskBlendMode(st.model, mm, sky)));
 }
 
-// Draw only in the presentation overlay. Its SDR, scRGB and PQ conversions already
-// honour menu brightness. No artificial light enters the scene, meter or game bloom.
-void HighlightReference(float percent, bool linear)
-{
-    const ImVec2 screen = ImGui::GetIO().DisplaySize;
-    const float left = ImGui::GetWindowPos().x;
-    const float right = screen.x - left - ImGui::GetWindowSize().x;
-    const float available = std::fmax(left, right);
-    const float side = std::floor(std::fmin(0.18f * std::fmin(screen.x, screen.y), 0.8f * available));
-    if (side < 8.0f)
-        return;
-    const float inset = std::fmin(0.16f * screen.x, 0.5f * available);
-    const ImVec2 lo(std::floor((right >= left ? screen.x - inset : inset) - side * 0.5f),
-                    std::floor((screen.y - side) * 0.5f));
-    const ImVec2 hi(lo.x + side, lo.y + side);
-    const ImVec2 mid(lo.x + side * 0.5f, lo.y + side * 0.5f);
-    const float border = std::ceil(side * 0.055f);
-    const int field = NrHighlightField;
-    const int sun = NrHighlightSun(percent, linear);
-    ImDrawList* draw = ImGui::GetBackgroundDrawList();
-    draw->PushClipRect(lo, hi, true);
-    draw->AddRectFilled(lo, hi, IM_COL32(45, 45, 45, 255));
-    draw->AddRectFilled(ImVec2(lo.x + border, lo.y + border), ImVec2(hi.x - border, hi.y - border),
-                        IM_COL32(field, field, field, 255));
-    if (sun < field)
-    {
-        const ImU32 ink = IM_COL32(sun, sun, sun, 255);
-        draw->AddCircleFilled(mid, side * 0.155f, ink);
-        for (int i = 0; i < 8; ++i)
-        {
-            const float angle = i * 0.78539816f;
-            const float dx = side * std::cos(angle), dy = side * std::sin(angle);
-            draw->AddLine(ImVec2(mid.x + dx * 0.21f, mid.y + dy * 0.21f),
-                          ImVec2(mid.x + dx * 0.32f, mid.y + dy * 0.32f), ink, side * 0.046f);
-        }
-    }
-    draw->PopClipRect();
-    RecordRect("HighlightPatch", lo, hi);
-}
-
 bool PurePage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
 {
     Settings& d = m.draft;
@@ -793,14 +753,18 @@ bool PurePage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
     ImGui::Separator();
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("Lighting");
-    AlignRight(7.5f * fs);
-    ImGui::BeginDisabled(!live);
-    if (ImGui::Button(d.highlightTest ? "Done" : "Test highlights", ImVec2(7.5f * fs, 0)))
+    AlignRight(8.5f * fs);
+    const bool canSample = live && have && st.haveFeature && st.frames && !st.presetPending;
+    ImGui::BeginDisabled(!canSample && !d.autoWhites);
+    if (ImGui::Button(d.autoWhites ? "Cancel" : "Auto calibrate", ImVec2(8.5f * fs, 0)))
     {
-        d.highlightTest = !d.highlightTest;
+        d.autoWhites = !d.autoWhites;
         commit = true;
     }
-    Record("HighlightTest");
+    Record("AutoWhites");
+    Explain(canSample ? "Measure one scene with bright clouds or reflections. Only Protect whites changes.\n"
+                        "The result stays fixed until you adjust it or calibrate again."
+                      : "Requires live NR output. Wait for the model to start.");
     ImGui::EndDisabled();
     ImGui::BeginDisabled(st.inputs.lightingFailed);
     commit |= Bool("ExposureStability", "Adaptive", &d.adaptive, def.adaptive);
@@ -829,11 +793,14 @@ bool PurePage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
                     def.highlightProtection, "%.0f%%");
     Explain("Protection for new NR highlights. Higher values soften bright peaks more.\n"
             "Zero disables protection. The game's HDR calibration stays unchanged.");
-    if (live && d.highlightTest)
-    {
-        HighlightReference(d.highlightProtection, st.linear);
-        ImGui::TextWrapped("Lower from 100%% until the sun is barely visible. Check real highlights too.");
-    }
+    if (d.autoWhites)
+        ImGui::TextDisabled("Measuring one frame. Manual edits cancel.");
+    else if (m.whiteStatus == NrWhite::State::Applied)
+        ImGui::TextDisabled("Fixed at %.0f%%. Adjust manually at any time.", double(d.highlightProtection));
+    else if (m.whiteStatus == NrWhite::State::NoLift)
+        ImGui::TextWrapped("Too few added highlights. Kept %.0f%%. Try a brighter scene.", double(d.highlightProtection));
+    else if (m.whiteStatus != NrWhite::State::Idle)
+        ImGui::TextWrapped("No usable frame. Kept %.0f%%. Retry during gameplay.", double(d.highlightProtection));
 
     ImGui::Separator();
     commit |= Bool("GradeEnabled", "Filters", &d.grade.enabled, def.grade.enabled);
@@ -1257,6 +1224,7 @@ void MenuDraw()
 #ifdef BZ_MENU_TEST
     ++g_frame;
 #endif
+    MenuCheckWhiteTimeoutLocked();
     MenuModel& m = MenuModelLocked();
     Settings& d = m.draft;
     const float fs = ImGui::GetFontSize();
@@ -1274,7 +1242,7 @@ void MenuDraw()
     ImGui::SetNextWindowPos(ImVec2(margin, margin), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(width, io.DisplaySize.y - 2.0f * margin));
     const bool open = ImGui::Begin("Banana-Zero", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-    bool testVisible = false, skyVisible = false, close = false;
+    bool whitePage = false, skyVisible = false, close = false;
     if (open)
     {
         const Page page = Pages();
@@ -1288,7 +1256,7 @@ void MenuDraw()
         switch (page)
         {
         case Page::Pure:
-            testVisible = PurePage(m, st, haveStatus, commit);
+            whitePage = PurePage(m, st, haveStatus, commit);
             break;
         case Page::Model:
             skyVisible = ModelPage(m, st, haveStatus, commit);
@@ -1309,9 +1277,9 @@ void MenuDraw()
         g_listening = -1;
     ImGui::End();
 
-    if ((!testVisible && d.highlightTest) || (!skyVisible && d.showSky))
+    if ((!whitePage && d.autoWhites) || (!skyVisible && d.showSky))
     {
-        d.highlightTest = d.highlightTest && testVisible;
+        d.autoWhites = d.autoWhites && whitePage;
         d.showSky = d.showSky && skyVisible;
         commit = true;
     }
@@ -1323,6 +1291,6 @@ void MenuDraw()
         MenuDragEndedLocked();
     if (close)
         MenuCloseLocked();
-    else if (open && !st.Blocked() && !st.inputs.previewFailed && d.preview != Preview::Off && d.enabled && !m.abOff && !d.highlightTest)
+    else if (open && !st.Blocked() && !st.inputs.previewFailed && d.preview != Preview::Off && d.enabled && !m.abOff && !d.autoWhites)
         PreviewWindow(m);
 }

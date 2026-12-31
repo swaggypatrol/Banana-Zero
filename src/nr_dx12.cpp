@@ -52,6 +52,7 @@ thread_local LateScope currentSL{};
 #include "nr_fit_shader.h"
 #include "nr_frame.h"
 #include "nr_output.h"
+#include "nr_white.h"
 #include "nr_schedule.h"
 #include "nr_shader.h"
 #include "nr_shared.h"
@@ -319,6 +320,15 @@ struct Buffer
     const uint8_t* mapped = nullptr;
     uint64_t size = 0;
 };
+
+struct WhiteProbe
+{
+    Buffer read;
+    unsigned generation{}, frame{}, width{}, height{}, flags{};
+    uint64_t recording{}, owner{};
+    bool pending{};
+};
+WhiteProbe whiteProbe;
 
 // A feature and the resources its recorded commands may still reference, released once the recording after the one
 // it was retired in has landed (Landed).
@@ -1564,11 +1574,49 @@ bool EnsureLighting()
         return true;
     if (g_nr.lightingFailed)
         return false;
-    if (MakeBuffer(&g_nr.lighting, D3D12_HEAP_TYPE_DEFAULT, NR_STABILITY_BYTES, "Adaptive lighting history"))
+    if (MakeBuffer(&g_nr.lighting, D3D12_HEAP_TYPE_DEFAULT, NR_STABILITY_BYTES + NR_WHITE_BYTES,
+                   "Adaptive history and highlight samples"))
         return true;
     g_nr.lightingFailed = true;
     Log("NR: no lighting history buffer, bypassing Adaptive");
     return false;
+}
+
+// Under the render lock. No CPU/GPU wait. Do not reuse a cancelled request's
+// readback until its own command list has finished. The menu owns publication.
+bool WantWhiteProbe(const Settings& s, const NrConstants& c)
+{
+    auto& w = whiteProbe;
+    if (w.pending)
+    {
+        if (!Landed(w.recording)) return false;
+        w.pending = false;
+        if (s.autoWhites && w.generation == s.generation)
+        {
+            const auto* data = reinterpret_cast<const uint32_t*>(w.read.mapped);
+            const unsigned space = NR_FLAG_LINEAR_HDR | NR_FLAG_LATE_HDR | NR_FLAG_UI_NATIVE;
+            if (w.owner != g_nr.sourceId.load() || c.width != w.width || c.height != w.height ||
+                (c.flags & space) != w.flags || data[0] != w.frame || (data[3] & space) != w.flags ||
+                data[1] != NrWhiteCols(w.width) || data[2] != NrWhiteRows(w.height))
+                NrWhite::Submit(w.generation, { NrWhite::State::Unavailable, 0 });
+            else
+            {
+                const auto r = NrWhite::Measure(data + NR_WHITE_HEADER / 4, data[1] * data[2], data[3]);
+                Log("Auto whites: request=%u frame=%u flags=0x%x usable=%u lifted=%u hot=%u flat=%u "
+                    "shoulder=%.3f state=%u protection=%u", w.generation, w.frame, w.flags,
+                    r.valid, r.lifted, r.hot, r.flat, double(r.shoulder), unsigned(r.result.state), r.result.percent);
+                NrWhite::Submit(w.generation, r.result);
+            }
+        }
+    }
+    if (!s.autoWhites || NrWhite::Poll(s.generation).state != NrWhite::State::Idle) return false;
+    if (!g_nr.markers.resource || c.width < 2 || !c.height || !EnsureLighting() ||
+        (!w.read.resource && !MakeBuffer(&w.read, D3D12_HEAP_TYPE_READBACK, NR_WHITE_BYTES, "highlight readback")))
+    {
+        NrWhite::Submit(s.generation, { NrWhite::State::Unavailable, 0 });
+        return false;
+    }
+    return true;
 }
 
 // The scene meter's texture and histogram. Should they fail, WhiteSource scene falls back to the game's exposure.
@@ -2053,15 +2101,16 @@ void DumpPasses(ID3D12GraphicsCommandList* list, unsigned table, NrConstants con
     Dispatch(list, g_nr.pipeline, table, constants, Groups(layout.cropWidth, 8), Groups(layout.cropHeight, 8));
 }
 
-// A GPU buffer into its readback copy at `offset`; the buffer rests in COMMON again afterwards.
+// A GPU buffer into its readback copy at `offset`. Return to UAV if the composite still needs it.
 void CopyOut(ID3D12GraphicsCommandList* list, const Buffer& from, const Buffer& to, uint64_t offset,
-             uint64_t start = 0, uint64_t bytes = 0)
+             uint64_t start = 0, uint64_t bytes = 0, bool resume = false)
 {
     D3D12_RESOURCE_BARRIER barrier;
     Transition(&barrier, from.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     list->ResourceBarrier(1, &barrier);
     list->CopyBufferRegion(to.resource, offset, from.resource, start, bytes ? bytes : from.size - start);
-    Transition(&barrier, from.resource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    Transition(&barrier, from.resource, D3D12_RESOURCE_STATE_COPY_SOURCE,
+               resume ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COMMON);
     list->ResourceBarrier(1, &barrier);
 }
 
@@ -2332,6 +2381,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     NrConstants constants = FrameConstants(f, s, source, frameIndex, modelWidth, modelHeight);
     if(ui)constants.flags|=NR_FLAG_UI_NATIVE|(ui->red?NR_FLAG_UI_RED:0u);
     const bool stabilize = s.adaptive && constants.detail > 0.0f && EnsureLighting();
+    const bool sampleWhites = WantWhiteProbe(s, constants);
     if (stabilize)
         constants.flags |= NR_FLAG_STABILIZE | NR_FLAG_STABLE_SCENE;
     ID3D12Resource* exposure = nullptr;
@@ -2412,7 +2462,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     const View modelV = { g_nr.modelOutput.resource, g_nr.modelOutput.format };
     const View depthV = { f.depth, depthView, true };
     const Buffer* const statsBuffer = stats ? &g_nr.stats : nullptr;
-    const Buffer* const lightingBuffer = stabilize ? &g_nr.lighting : nullptr;
+    const Buffer* const lightingBuffer = stabilize || sampleWhites ? &g_nr.lighting : nullptr;
     WriteTable(encodeTable, { frameView, none, none, exposureV, none, none, none }, proxyV, statsBuffer);
     if (stats)
         WriteTable(gainTable, { none, modelV, proxyV, none, none, none, none }, none, statsBuffer);
@@ -2702,7 +2752,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         count = 0;
         Transition(&barriers[count++], f.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        if (stabilize)
+        if (lightingBuffer)
             Transition(&barriers[count++], g_nr.lighting.resource, D3D12_RESOURCE_STATE_COMMON,
                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         list->ResourceBarrier(count, barriers);
@@ -2792,6 +2842,25 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
             LayerBarrier(list,proof.lighting.resource,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
         }
 #endif
+        if (sampleWhites)
+        {
+            auto& w = whiteProbe;
+            const auto probe = NrWhite::Probe(constants);
+            const unsigned cols = NrWhiteCols(probe.width), rows = NrWhiteRows(probe.height);
+            Dispatch(list, g_nr.pipeline, finalTable, probe, Groups(2 * cols, 8), Groups(rows, 8));
+            UavBarrier(&barriers[0], f.output);
+            list->ResourceBarrier(1, barriers);
+            CopyOut(list, g_nr.lighting, w.read, 0, NR_STABILITY_BYTES,
+                    NR_WHITE_HEADER + 16ull * cols * rows, true);
+            w.generation = s.generation;
+            w.frame = probe.frame;
+            w.width = f.width;
+            w.height = f.height;
+            w.flags = probe.flags & (NR_FLAG_LINEAR_HDR | NR_FLAG_LATE_HDR | NR_FLAG_UI_NATIVE);
+            w.recording = g_nr.recordings;
+            w.owner = g_nr.sourceId.load();
+            w.pending = true;
+        }
         Dispatch(list, g_nr.pipeline, finalTable, constants, groupsX, groupsY);
         if (layered)
             LayerBarrier(list,second.layers.resource,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -2803,7 +2872,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
             CopyOut(list, g_nr.lighting, g_nr.statsReadback,
                     (frameIndex % kStatsSlots) * kStatsSlotBytes + NR_S_WORDS * 4, NR_SKY_OFFSET, NR_SKY_WORDS * 4);
         }
-        else if (stabilize)
+        else if (lightingBuffer)
         {
             Transition(&barriers[0], g_nr.lighting.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                        D3D12_RESOURCE_STATE_COMMON);
@@ -3850,6 +3919,8 @@ unsigned ReleaseEverything()
 // keeps its buffers: they are left allocated for the rest of the process rather than pulled from under it.
 void ReleaseBuffers()
 {
+    DropBuffer(&whiteProbe.read);
+    whiteProbe = {};
     DropBuffer(&g_nr.lighting);
     DropBuffer(&g_nr.meter);
     DropBuffer(&g_nr.stats);

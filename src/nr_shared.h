@@ -60,6 +60,7 @@
 #define NR_MODE_SKY 6         // the game's depth -> the control mask: the sky sliders on the sky, 1 elsewhere
 #define NR_MODE_UNCOVER 9 // restore scene RGB from UI-corrected pass one
 #define NR_MODE_LAYERS 10 // extract only the second model's change
+#define NR_MODE_WHITE_SAMPLE 13 // read-only scene probes before the real composite
 #define NR_MODE_MAT_VIEW 12 // diagnostic plane, called only in BZ_CAPTURE
 #define NR_MODE_MATERIAL 11 // derive an external ControlMask from validated current-evaluation RR guides
 #define NR_MAT_DIFFUSE 1u
@@ -151,6 +152,18 @@
 #define NR_REGION_BANKS (NR_LIGHT_OFFSET + NR_REGION_RECORDS * 16)
 #define NR_REGION_STRIDE 80
 #define NR_STABILITY_BYTES (NR_REGION_BANKS + 2 * NR_REGION_RECORDS * NR_REGION_STRIDE)
+
+// Two adjacent scene pixels per cell. Each pixel carries pre-protection peak and
+// luminance, for both the original and NR. The lighting histories end before this tail.
+#define NR_WHITE_COLS 256
+#define NR_WHITE_ROWS 144
+#define NR_WHITE_HEADER 16
+#define NR_WHITE_BYTES (NR_WHITE_HEADER + NR_WHITE_COLS * NR_WHITE_ROWS * 16)
+#define NR_WHITE_SCALE 4096.0f
+
+// Derive from the image. outWidth/outHeight still carry second-pass weights.
+inline NR_UINT NrWhiteCols(NR_UINT width) { return width / 2u < NR_WHITE_COLS ? width / 2u : NR_WHITE_COLS; }
+inline NR_UINT NrWhiteRows(NR_UINT height) { return height < NR_WHITE_ROWS ? height : NR_WHITE_ROWS; }
 
 struct NrConstants
 {
@@ -383,17 +396,5 @@ inline float NrHighlightCompression(float percent)
 {
     const float remaining = 100.0f - percent;
     return percent / (remaining > 1.0f ? remaining : 1.0f);
-}
-
-// Normalise the pair together to keep the surround fixed at menu grey 220. Quantise
-// only the relative level once, after compression. Both codes are in the sRGB power segment.
-constexpr int NrHighlightField = 220;
-inline int NrHighlightSun(float percent, bool linearHdr)
-{
-    const float c = NrHighlightCompression(percent);
-    const float sun = NrProtectedPeak(linearHdr ? 1.20f : 0.72f, 0.42f, 1.0f, linearHdr, c);
-    const float field = NrProtectedPeak(linearHdr ? 1.60f : 1.0f, 0.42f, 1.0f, linearHdr, c);
-    constexpr float offset = 0.055f * 255.0f;
-    return int((NrHighlightField + offset) * std::pow(sun / field, 1.0f / 2.4f) - offset + 0.5f);
 }
 #endif

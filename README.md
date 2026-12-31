@@ -186,16 +186,21 @@ contrast in highlights and cannot restore detail already clipped in the model's 
 
 #### Calibrating added highlights in Pure NR+
 
-Leave the game's HDR settings as calibrated. Choose **Pure NR+ → Test highlights**.
-Set **Protect whites** to 100% and move left until you can just make out the sun in the bright
-square beside the menu. Click **Done** to hide it. The slider saves automatically. Right-click it for
-the default 50%. At 0% the protection is off and manual colour still works.
+Keep your game's HDR calibration. Look at a representative scene with bright clouds, lit stone or water
+reflections, then select **Pure NR+ → Auto calibrate**. Wait for **Fixed at …**. The button measures
+one frame and saves just **Protect whites**. Moving to another scene or restarting the game leaves it fixed.
+You can adjust the slider at any time, right-click to restore 50%, or set it to 0% to bypass protection.
 
-The sun shows the relative separation of two sample highlights after the same curve used for the scene.
-The menu holds the background at a fixed grey below menu white and draws the chart after game post-processing.
-The chart stays out of the game's exposure meter and bloom. It gives a repeatable starting point.
-Check reflections or clouds that NR actually brightens. A light already this bright in the game may look
-unchanged. Changing tabs or closing the menu also hides the square.
+The probe compares up to 36,864 neighbouring pixel pairs before and after NR in the same frame,
+using the active white source, pass mix and Adaptive corrections. It bypasses the current slider and
+manual filters. The split divider, original side and identified UI coverage are excluded. A scene without
+enough usable added highlights keeps the previous setting. Editing a control, switching tabs, closing
+the menu or clicking **Cancel** cancels a pending reading.
+
+The estimate uses the original scene's bright tail and local contrast lost in NR highlights. It scores
+all 101 slider positions against the added light, balancing highlight compression with retention of
+ordinary NR lighting. The probe runs at the active NR stage. Later game tone mapping, display processing
+and monitor clipping can still affect what you see. Check the result in gameplay.
 
 #### Adaptive lighting
 

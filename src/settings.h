@@ -99,7 +99,7 @@ struct Settings
 
     // Pure NR+ is the only output. Older settings are accepted for upgrades.
     float highlightProtection = 50.0f; // Pure NR+ highlight protection, percent
-    bool highlightTest = false;        // live highlight patch on the Pure NR+ page
+    bool autoWhites = false;        // one-shot request, never stored or read from the INI
     bool adaptive = true;     // regional, depth-aware NR stability
     bool nrSky = true;        // Stabilise NR lighting on the sky. Off restores the original sky.
     float detailStrength = 1.0f;   // DetailStrength: 0 .. 2; 0 leaves the frame exactly as DLSS made it

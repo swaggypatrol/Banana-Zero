@@ -5,6 +5,7 @@
 // lock; menutest drives it alone.
 
 #include "settings.h"
+#include "nr_white.h"
 
 // Publishes a snapshot and returns it: SettingsPublish in the game, the test's stand-in in menutest.
 typedef Settings (*MenuPublishFn)(const Settings&);
@@ -18,6 +19,7 @@ struct MenuModel
     bool open = false;
     bool abOff = false; // the A/B key: NR off for the moment. Never stored.
     bool dirty = false; // the draft differs from `written`
+    NrWhite::State whiteStatus{};
     double lastCommitAt = 0.0;
 };
 

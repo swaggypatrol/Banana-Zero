@@ -51,6 +51,7 @@
 #include "list_state.h"
 #include "nr_fit_shader.h"
 #include "nr_output.h"
+#include "nr_white.h"
 #include "nr_shader.h"
 #include "nr_shared.h"
 #include "nr_stats_shader.h"
@@ -983,7 +984,7 @@ struct Setup
     float nrContrast = 90.0f;
     bool nrSky = true;
     float highlightProtection = 50.0f;
-    bool highlightTest = false;
+    bool autoWhites = false;
     UINT splitX = 0;
 };
 
@@ -1012,7 +1013,7 @@ NrConstants Constants(const Scene& s, const Setup& u, uint32_t mode)
     settings.adaptive = u.stability == ExposureStability::Scene || u.stability == ExposureStability::Game;
     settings.nrSky = u.nrSky;
     settings.highlightProtection = u.highlightProtection;
-    settings.highlightTest = u.highlightTest;
+    settings.autoWhites = u.autoWhites;
     NrSetOutput(c, settings);
     // Generate old flags only for reference comparisons, using the same compiled shaders.
     if (u.outputMode != OutputMode::PurePlus)
@@ -1155,17 +1156,37 @@ std::vector<Pixel> MakeModel(const std::vector<Pixel>& proxy, const std::functio
 }
 
 // Runs encode, the given model output, and the composite; returns the Output texture's bytes.
-std::vector<uint8_t> RunComposite(Scene& s, const Setup& u, const std::vector<uint8_t>& modelBytes)
+std::vector<uint8_t> RunComposite(Scene& s, const Setup& u, const std::vector<uint8_t>& modelBytes,
+                                  NrWhite::Reading* reading = nullptr)
 {
     Reset(s, u);
     RecordEncode(s, u);
     Upload(s.model, modelBytes, 8, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Barrier(s.proxy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    constexpr UINT64 bytes = NR_STABILITY_BYTES + NR_WHITE_BYTES;
+    auto* probes = u.autoWhites ? MakeBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT) : nullptr;
     const unsigned table = Table({}, { s.model, DXGI_FORMAT_R16G16B16A16_FLOAT }, { s.proxy, DXGI_FORMAT_R16G16B16A16_FLOAT },
-                                 ExposureView(s, u), OutputView(s));
-    Dispatch(g.nr, table, Constants(s, u, NR_MODE_COMPOSITE), Groups(s.width, 8), Groups(s.height, 8));
+                                 ExposureView(s, u), OutputView(s), probes, bytes);
+    const auto c = Constants(s, u, NR_MODE_COMPOSITE);
+    if (probes)
+    {
+        const auto probe = NrWhite::Probe(c);
+        const unsigned cols = NrWhiteCols(c.width), rows = NrWhiteRows(c.height);
+        Barrier(probes, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        Dispatch(g.nr, table, probe, Groups(2 * cols, 8), Groups(rows, 8));
+        UavBarrier(s.output);
+        const auto data = ReadBuffer(probes, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const auto* header = data.data() + NR_STABILITY_BYTES / 4;
+        Check(header[0] == c.frame && header[1] == cols && header[2] == rows &&
+              header[3] == probe.flags, "auto whites: %s current GPU readback", s.format->name);
+        if (reading)
+            *reading = NrWhite::Measure(header + NR_WHITE_HEADER / 4, cols * rows, probe.flags);
+    }
+    Dispatch(g.nr, table, c, Groups(s.width, 8), Groups(s.height, 8));
     Barrier(s.proxy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    return Read(s.output, s.format->bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    auto result = Read(s.output, s.format->bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (probes) probes->Release();
+    return result;
 }
 
 // What the composite must leave in texture pixel i (x, y in the texture), given the proxy and model the GPU used.
@@ -4082,12 +4103,76 @@ void TestGameContrast(const Format& f)
     Drop(s);
 }
 
-// The patch must be a sample of the same roll-off as an actual new highlight. It must never enter
-// the model input. Measure an 8x8 area at the centre of the sun and another in the empty corner so
-// that the spatial dither is included at its true average level.
-void TestHighlightPatch(const Format& f)
+// Probing a scene must not affect the model or output. The measurement must
+// precede protection so moving the slider cannot bias the next measurement.
+// The native UI path uses t3 for the second pass and u2 for the pre-FG copy.
+// A probe must use the production mix, skip even translucent UI and leave both
+// full-size render targets byte-for-byte untouched.
+void TestWhiteUI()
+{
+    constexpr UINT w = 256, h = 128, n = w * h;
+    constexpr auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    Scene s = MakeSceneOf(kHalf, w, h, 0, [](UINT, UINT) { return Pixel { 0.42f, 0.42f, 0.42f, 1 }; });
+    Setup u;
+    u.whiteScale = 1;
+    u.knobs.shoulder = 0.70f;
+    u.outputMode = OutputMode::PurePlus;
+    u.stability = ExposureStability::Off;
+    Reset(s, u);
+    RecordEncode(s, u);
+    Upload(s.model, Encode(std::vector<Pixel>(n, Pixel { 0.80f, 0.80f, 0.80f, 1 })), 8, srv);
+    Barrier(s.proxy, uav, srv);
+    auto* layer = MakeTexture(kHalf.dxgi, w, h, srv);
+    auto* ok = MakeTexture(kHalf.dxgi, 1, 1, srv);
+    auto* back = MakeTexture(kHalf.dxgi, w, h, srv);
+    auto* mask = MakeTexture(kHalf.dxgi, w, h, srv);
+    auto* ui = MakeTexture(kHalf.dxgi, w, h, uav);
+    auto* companion = MakeTexture(kHalf.dxgi, w, h, uav);
+    const auto sentinel = Encode(std::vector<Pixel>(n, Pixel { 0.12f, 0.40f, 0.10f, 1 }));
+    std::vector<Pixel> coverage(n, Pixel { 0, 0, 0, 0 });
+    for (unsigned i = 0; i < n; ++i)
+        if (i % w < w / 2) coverage[i].a = 0.5f;
+    Upload(layer, Encode(std::vector<Pixel>(n, Pixel { 0.08f, 0, 0, 0 })), 8, srv);
+    Upload(ok, Encode(std::vector<Pixel>(1, Pixel { 1, 1, 1, 1 })), 8, srv);
+    Upload(back, s.bytes, 8, srv);
+    Upload(mask, Encode(coverage), 8, srv);
+    // The model's UI input carries encoded backbuffer RGB even at zero coverage.
+    const auto pack = Table({ back, kHalf.dxgi }, { mask, kHalf.dxgi }, {}, {}, { ui, kHalf.dxgi });
+    Dispatch(g.nr, pack, Constants(s, u, NR_MODE_UI_PACK), Groups(w, 8), Groups(h, 8));
+    Barrier(ui, uav, srv);
+    Upload(companion, sentinel, 8, uav);
+    constexpr UINT64 bytes = NR_STABILITY_BYTES + NR_WHITE_BYTES;
+    auto* buf = MakeBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT);
+    Barrier(buf, D3D12_RESOURCE_STATE_COMMON, uav);
+    const unsigned table = Table({}, { s.model, kHalf.dxgi }, { s.proxy, kHalf.dxgi },
+                                 { layer, kHalf.dxgi }, OutputView(s), buf, bytes,
+                                 { ok, kHalf.dxgi }, { back, kHalf.dxgi }, { ui, kHalf.dxgi });
+    WriteTextureUav(table + kSrvs + 2, { companion, kHalf.dxgi });
+    auto c = Constants(s, u, NR_MODE_COMPOSITE);
+    c.flags |= NR_FLAG_UI_NATIVE;
+    c.reserved |= NR_COMBINE_LAYERS | NR_SHARE_SCENE;
+    c.outWidth = 1250;
+    c.outHeight = 75;
+    const auto p = NrWhite::Probe(c);
+    const unsigned cols = NrWhiteCols(w), rows = NrWhiteRows(h);
+    Dispatch(g.nr, table, p, Groups(2 * cols, 8), Groups(rows, 8));
+    const auto data = ReadBuffer(buf, bytes, uav);
+    const auto* taps = data.data() + (NR_STABILITY_BYTES + NR_WHITE_HEADER) / 4;
+    const auto r = NrWhite::Measure(taps, cols * rows, p.flags);
+    const float peak = NrWhite::Decode(taps + 4 * (cols - 1)).peak;
+    Check(r.valid == n / 2 && taps[0] == 0xffffffffu && peak > 0.69f && peak < 0.74f,
+          "auto whites: translucent UI excluded, pass mix retained (%u, %.4f)", r.valid, double(peak));
+    Check(Read(companion, 8, uav) == sentinel && Read(s.output, 8, uav) == s.bytes,
+          "auto whites: no writes to native UI scene or frame generation copy");
+    for (auto* resource : { layer, ok, back, mask, ui, companion, buf }) resource->Release();
+    Drop(s);
+}
+
+void TestAutoWhites(const Format& f)
 {
     using ref::F3;
+    if (f.dxgi == kHalf.dxgi) TestWhiteUI();
     Scene s = MakeSceneOf(f, 400, 320, 4, [&](UINT, UINT) {
         const float value = f.linear ? 0.84f : ref::SrgbEncode1(0.42f);
         return Pixel { value, value, value, 0.75f };
@@ -4100,10 +4185,11 @@ void TestHighlightPatch(const Format& f)
     u.exposure = 2.0f;
     u.knobs.shoulder = 0.65f;
     const auto proxy = EncodeAndReadProxy(s, u);
-    u.highlightTest = true;
-    Check(EncodeAndReadProxy(s, u) == proxy, "highlight patch: %s never enters the model input", f.name);
-    // No test light enters the game's post effects, even during split or manual grading.
-    CheckUntouched(s, RunComposite(s, u, proxy), "highlight patch: no scene light on passthrough");
+    u.autoWhites = true;
+    Check(EncodeAndReadProxy(s, u) == proxy, "auto whites: %s never enters the model input", f.name);
+    NrWhite::Reading reading;
+    CheckUntouched(s, RunComposite(s, u, proxy, &reading), "auto whites: no scene light on passthrough");
+    Check(reading.result.state == NrWhite::State::NoLift, "auto whites: %s identity keeps old value", f.name);
     const auto model = Encode(MakeModel(DecodeAll(kHalf, proxy), [&](F3, size_t i) {
         const unsigned x = unsigned(i % s.width);
         const float hdr = x < 100 ? 0.71f : x < 200 ? 1.20f : x < 300 ? 1.60f : 4.0f;
@@ -4115,10 +4201,11 @@ void TestHighlightPatch(const Format& f)
     u.grade.warmth = -0.15f;
     u.grade.foliage = 0.8f;
     u.splitX = 200;
-    const auto graded = RunComposite(s, u, model);
-    u.highlightTest = false;
-    Check(graded == RunComposite(s, u, model) && graded != s.bytes,
-          "highlight patch: %s grading and split identical over entire scene with chart on/off", f.name);
+    const auto graded = RunComposite(s, u, model, &reading);
+    u.autoWhites = false;
+    Check(graded == RunComposite(s, u, model) && graded != s.bytes && reading.valid == 198 * NR_WHITE_ROWS,
+          "auto whites: %s grading and split identical, divider and original side excluded (%u)",
+          f.name, reading.valid);
     u.grade = {};
     u.splitX = 0;
     u.outputMode = OutputMode::PureNR;
@@ -4131,14 +4218,20 @@ void TestHighlightPatch(const Format& f)
     };
     const float source = at(s.bytes, 50);
     float prior[4] = { 100, 100, 100, 100 };
+    unsigned fixed = 0;
     for (float percent : { 0.0f, 25.0f, 50.0f, 75.0f, 87.0f, 100.0f })
     {
-        u.highlightTest = true;
+        u.autoWhites = true;
         u.highlightProtection = percent;
-        const auto samples = RunComposite(s, u, model);
-        u.highlightTest = false;
+        const auto samples = RunComposite(s, u, model, &reading);
+        if (percent == 0) fixed = reading.result.percent;
+        Check(fixed > 0 && reading.result.state == NrWhite::State::Applied && reading.result.percent == fixed &&
+              reading.valid == 400 * NR_WHITE_ROWS && reading.hot > 0,
+              "auto whites: %s same %u%% from %.0f%%, %u usable, %u hot", f.name, reading.result.percent,
+              percent, reading.valid, reading.hot);
+        u.autoWhites = false;
         Check(samples == RunComposite(s, u, model) && (percent != 0 || samples == direct),
-              "highlight patch: %s %.0f%% no test pixels in scene, 0%% preserves Pure NR", f.name, percent);
+              "auto whites: %s %.0f%% no test pixels in scene, 0%% preserves Pure NR", f.name, percent);
         bool ok = true;
         for (UINT i = 0; i < 4; ++i)
         {
@@ -4155,9 +4248,9 @@ void TestHighlightPatch(const Format& f)
         Check(ok, "highlights: %s %.0f%% in-scene peaks %.4f %.4f %.4f %.4f, source %.4f",
               f.name, percent, prior[0], prior[1], prior[2], prior[3], source);
     }
-    u.highlightTest = true;
+    u.autoWhites = true;
     u.knobs.detail = 0.0f;
-    CheckUntouched(s, RunComposite(s, u, model), "highlight patch: zero strength");
+    CheckUntouched(s, RunComposite(s, u, model), "auto whites: zero strength");
     Drop(s);
 }
 
@@ -4237,7 +4330,7 @@ void TestPurePlus(const Format& f)
     Check(read(strong, 54).r >= source && read(strong, 54).r < read(safe, 54).r &&
               read(strong, 47).r < read(safe, 47).r &&
               !std::memcmp(strong.data() + at(0, 0), direct.data() + at(0, 0), 32 * f.bytes),
-          "highlight patch: %s strongest setting trims only extra light, preserves detail and original peak", f.name);
+          "auto whites: %s strongest setting trims only extra light, preserves detail and original peak", f.name);
     u.highlightProtection = 50.0f;
     u.grade.hue = 24.0f;
     u.grade.warmth = 0.11f;
@@ -4357,7 +4450,7 @@ void TestOutputModes(const Format& f)
 
     TestPurePlus(f);
     TestColourCorrection(f, OutputMode::PurePlus);
-    TestHighlightPatch(f);
+    TestAutoWhites(f);
     TestExposureStability(f);
     TestRegionalLighting(f);
     if (f.dxgi == kHalf.dxgi)
