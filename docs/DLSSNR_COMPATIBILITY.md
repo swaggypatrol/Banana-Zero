@@ -70,14 +70,63 @@ With Auto or a nonzero mode, the sky sliders and AutoMask/Skin structure can be 
 behavior only where the old rule silently discarded the auto mask (a sky slider in use with Auto mask on); everywhere else
 it sends 0. This is not a claim that every combination looks good on real faces or in every game.
 
+## Runtime diagnostics
+
+The driver registry and a locally loaded model can disagree. The same machine reported
+`DLSSNR.Available=0` in a standalone probe and `1` through Streamline. Both runs produced valid NR
+frames. The menu therefore separates the registry's minimum driver, update flag and initialization
+result from the live feature state. Missing values stay unknown.
+
+An optional stats call runs on feature creation only. It requires a private parameter block populated
+by the model, a tested DLL version, and an executable callback address inside that loaded image.
+Shared blocks and unknown versions skip this query. A failed query leaves rendering enabled.
+The snapshot may include all features and cached allocations. A release did not immediately lower
+the reported value in the probe. Use a GPU profiler for physical residency and frame costs.
+
+## Lens alignment
+
+The [Streamline DLSS-G guide](https://github.com/NVIDIAGameWorks/Streamline/blob/main/docs/ProgrammingGuideDLSS_G.md#54-bidirectional-distortion-field-buffer-generation-code-sample)
+defines signed UV offsets from the displayed image to undistorted guides in RG, with the inverse in BA.
+That definition alone cannot establish how NR uses the resource. T14 submits a zero field and an
+invertible sinusoidal shear directly to NR using the same colour, depth and motion. A third sequence
+alternates between zero and shear. Each sequence starts with a history reset and runs for six
+evaluations. The motion control changes the input vectors.
+
+| Model | Input | Allocation after first creation (MiB) | RGB MAE, motion control | RGB MAE, shear vs zero |
+|---|---|---:|---:|---:|
+| 310.8.0.0 HT | 1280×720 | 381.75 | 0.003328 | 0 |
+| 310.9.16.0 HT | 1280×720 | 355.17 | 0.003328 | 0 |
+| 310.9.16.0 CC Small FP8 | 1280×720 | 290.56 | 0.001451 | 0 |
+| 310.9.16.0 HT | 1920×1080 | 441.73 | 0.003021 | 0 |
+
+Alternating the field also gave zero difference in all four cases. These are local synthetic results.
+Other input sequences or versions could behave differently.
+Run `nrprobe.exe --model <path> --preset 1 --size 1280x720 --runtime-tests` to reproduce the
+HT case. The test reports field response without assuming future builds will also give zero.
+
+The optional pre-UI path aligns copies of the guides in a compute pass before NR. For a displayed UV
+`p`, compute `q = p + field_now.rg(p)`. Sample depth and the material mask at the nearest texel to
+`q`. For motion, compute `u = q + motion(q) * step`. The new vector in the game's units is
+`(u + field_previous.ba(u) - p) / step`. The shader keeps the original signed scale and handles
+different guide sizes and subrect bases. It checks both mappings for finite, in-bounds round trips.
+After a discontinuity it resets history and uses the current field for both endpoints. A private GPU
+copy keeps the preceding field alive. No game resource is held past the callback.
+
+The scope is a numbered, same-recording, same-batch, writable HUD-less target with scaled, unjittered
+motion. Only shader-readable RGBA16F or RGBA32F fields at full or half display resolution with no
+custom encoding or offset are accepted. A detected incompatible field prevents the late write.
+An absent field uses the standard path. Native UI and Pre-FG keep their existing conservative checks.
+No content classifier or lens effect is added. The extra GPU pass and field copy run before the
+existing NR timing interval and are excluded from that timing.
+
 ## What stays unchanged
 
 The six-entry D3D12 bridge and its no-tail-call behavior remain intact. Per-frame controls go directly into NGX parameter
 objects, not the old runtime callback that the new model no longer polls. ModelScale still uses smaller Color/Output
 subrects and Banana-Zero's own guided fit. It does not depend on the DLL's internal ScalingRatio/guided-upsample branch.
 
-Capabilities come from the file alone, without running NVIDIA code: the PE fixed file version picks the two tested
-profiles (310.8.0.0, 310.9.16.0); for any other version the file is mapped as an image resource and checked for the
+Weight and blend controls still come from file inspection alone. The PE fixed file version picks the two tested
+profiles (310.8.0.0, 310.9.16.0). For any other version the file is mapped as an image resource and checked for the
 `RT_RCDATA` weight resources `WEIGHTS_HT` / `WEIGHTS_CC_SMALL_FP8` and for the key string `DLSSNR.MaskBlendMode` in its
 read-only data. A later build that still carries them (say 310.9.20) gets the weights choice and Combine, marked
 unverified in the menu and log, instead of silently losing them because its version number moved; one that does not

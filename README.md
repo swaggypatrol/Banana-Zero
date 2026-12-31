@@ -300,6 +300,11 @@ and falls back to SR/RR if needed. After losing an active pairing it waits at le
 before reuse. A path change can briefly change lighting. **Pre-FG** only shares the corrected scene
 when a matching DLSS-G input is available. A successful native game NR evaluation takes precedence.
 
+**Pre-UI + lens** appears if Streamline supplies a compatible bidirectional distortion field alongside
+the verified pre-UI image. Banana-Zero maps depth, motion and any active material mask to the scene.
+It leaves the colour image at its original sampling positions. This is automatic within the selected
+late stage. The [compatibility notes](docs/DLSSNR_COMPATIBILITY.md#lens-alignment) describe the limits.
+
 **Model → Pass 2** is optional. It needs additional GPU time and a second history at full resolution.
 It uses the selected weights again. **Fine detail** controls the extra texture, while **Broad lighting**
 defaults to zero so the first pass controls overall lighting. If pass 2 is unavailable, pass 1 stays active.
@@ -340,6 +345,10 @@ green square appears when NR starts. Zero hides it.
 input sizes, depth convention, motion guidance, white source and GPU timings. **Model input** shows what the model sees. For linear HDR
 input optional stripes mark compression in magenta and strong compression in red. **Model output** shows
 the result before Pure NR+ adjustments.
+
+Hover the **NR** allocation line for the NGX registry result, driver requirements and model statistics
+when available. The MiB value is a snapshot reported by the model when a feature is created. It can
+include multiple features and cached memory. The live rendering status takes precedence over the registry.
 
 **Reset all tuning...** asks for confirmation before clearing the saved mix, model and picture settings.
 It keeps shortcuts, interface preferences and logging options.
@@ -533,6 +542,8 @@ For Streamline integration checks, run each of `tests/replay_ui.py`, `tests/repl
 `tests/replay_adaptive.py` and `tests/replay_adaptive.py --cut` from its own empty `validation-live`
 directory after copying the eight files listed at the top of the script. These use synthetic scenes and
 tags with real DLSS and NR runtimes. No NVIDIA runtime DLL is distributed in this repository.
+Set `BZ_VERIFY_LENS=1` for a separate run of `tests/replay_late.py` with zero, changing, missing,
+incompatible and separately submitted lens fields. Combine it with `BZ_VERIFY_DUAL=1` for two passes.
 The offline table tools take local captures and write measurement data under `lab/`.
 
 ### Regenerating the export stubs

@@ -27,6 +27,8 @@ struct LateTag
     ID3D12Resource* color{};
     unsigned frame{}, viewport{}, state{}, x{}, y{}, width{}, height{};
     bool numbered{}, volatileNow{}, backbuffer{}, ambiguous{}, distorted{}, ui{};
+    ID3D12Resource* field{}; // Only from this batch. Never copied to pending frame state.
+    unsigned fieldState{}, fieldWidth{}, fieldHeight{};
 };
 // Some integrations zero the Resource header. The independent D3D12 evidence,
 // metadata and pixel checks for such a pair are mandatory.

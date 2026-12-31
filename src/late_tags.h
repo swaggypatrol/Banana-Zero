@@ -124,12 +124,37 @@ inline bool InspectHudless(const sl::ResourceTag* tags, uint32_t count, LateTag&
         return false;
     const sl::ResourceTag* hud = nullptr;
     void* back = nullptr;
+    bool fieldSeen = false;
     for (unsigned i = 0; i < count; ++i)
     {
         const auto& t = tags[i];
         if (t.structVersion != 1 || !(t.structType == sl::ResourceTag::s_structType))
             return false;
         auto* r = t.resource;
+        if (t.type == sl::kBufferTypeBidirectionalDistortionField)
+        {
+            info.ambiguous |= fieldSeen;
+            fieldSeen = true;
+            if (!r) continue; // optional channel cleared
+            if (r->structVersion != 1 || r->structType != sl::Resource::s_structType)
+            {
+                info.ambiguous = true;
+                continue;
+            }
+            if (!r->native) continue;
+            info.distorted = true;
+            // Only signed UV offsets with no PrecisionInfo / custom view or subrect.
+            if (r->type == sl::ResourceType::eTex2d && !r->next && !r->memory && !r->view &&
+                !t.next && !t.extent.left && !t.extent.top &&
+                (t.lifecycle == sl::eOnlyValidNow || t.lifecycle == sl::eValidUntilPresent))
+            {
+                info.field = static_cast<ID3D12Resource*>(r->native);
+                info.fieldState = r->state;
+                info.fieldWidth = t.extent.width;
+                info.fieldHeight = t.extent.height;
+            }
+            continue;
+        }
         if (!r || r->structVersion != 1 || !(r->structType == sl::Resource::s_structType) ||
             !r->native || r->type != sl::ResourceType::eTex2d)
             continue;
@@ -143,7 +168,6 @@ inline bool InspectHudless(const sl::ResourceTag* tags, uint32_t count, LateTag&
             info.ambiguous |= back != nullptr;
             back = r->native;
         }
-        info.distorted |= t.type == sl::kBufferTypeBidirectionalDistortionField;
         info.ui |= t.type == sl::kBufferTypeUIColorAndAlpha || t.type == sl::kBufferTypeUIAlpha;
     }
     if (!hud)

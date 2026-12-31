@@ -2616,6 +2616,21 @@ void PairInputTests()
     Check(accepted() && sample.ds.state==2272 && sample.mv.state==2048 &&
         sample.ds.width==1024 && sample.hud==r2.native,"pair: parse three canonical tags and preserve extents");
     Check(!accepted(4),"pair: mixed UI rejected");
+    sl::ResourceTag lens[] = {tags[2], tags[3], tags[3]};
+    lens[1].type = lens[2].type = sl::kBufferTypeBidirectionalDistortionField;
+    LateTag t{};
+    auto parse = [&](unsigned count) { t={}; return InspectHudless(lens,count,t); };
+    Check(parse(2) && !t.ambiguous && t.distorted && t.field == r3.native && t.fieldWidth == e.width,
+          "lens: paired with a volatile HUD-less target");
+    Check(parse(3) && t.ambiguous, "lens: duplicate fields rejected");
+    lens[1].extent.left = 8;
+    Check(parse(2) && t.distorted && !t.field, "lens: offset field cannot enable a write");
+    lens[1].extent.left = 0;
+    lens[1].next = &r0;
+    Check(parse(2) && t.distorted && !t.field, "lens: unknown encoding cannot enable a write");
+    lens[1].next = nullptr;
+    lens[1].resource = nullptr;
+    Check(parse(2) && !t.distorted && !t.field && !t.ambiguous, "lens: cleared field leaves original path");
     tags[2].lifecycle=sl::eValidUntilPresent;
     Check(!accepted(),"pair: stable HUD-less reference rejected");
     tags[2].lifecycle=sl::eOnlyValidNow;

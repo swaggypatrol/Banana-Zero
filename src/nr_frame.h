@@ -35,4 +35,5 @@ struct Frame
     unsigned materialAvailable{}, materialUsed{}, adaptiveFlags{}, adaptiveFX{};
     uint64_t materialTicket{}; // only for our GPU mask, never retain the game's material buffers
     unsigned displayFlags; // zero for the original path. No exposure or pre-exposure after tone mapping.
+    bool lensAligned{}; // already in display space, both guides typed and rebased
 };

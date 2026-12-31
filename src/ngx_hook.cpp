@@ -909,17 +909,29 @@ sl::Result OnSlFrameTag(const sl::FrameToken& frame, const sl::ViewportHandle& v
     auto real = reinterpret_cast<PFun_slSetTagForFrame*>(g_slFrameTag.load(std::memory_order_acquire));
     if (!real) return sl::Result::eErrorNotInitialized;
     survey.Batch(tags, count, cmd != nullptr);
+    LateTag tag{};
+    const bool hud = InspectHudless(tags, count, tag);
+    // A field submitted separately may expire at the end of its own callback.
+    // Keep only negative evidence for that frame/view, never the resource.
+    static std::atomic<uint64_t> separateLens{UINT64_MAX};
+    const uint64_t key = hud || tag.distorted ? (uint64_t(uint32_t(frame)) << 32) | uint32_t(viewport) : 0;
+    if (tag.distorted && !hud) separateLens.store(key, std::memory_order_release);
+    const bool unpaired = hud && !tag.distorted && separateLens.load(std::memory_order_acquire) == key;
+    if (unpaired)
+    {
+        tag.distorted = true; // missing field will be rejected by CheckLens
+        if (cmd) NrUITag({cmd,nullptr,uint32_t(frame),uint32_t(viewport),0,0,0,0,true});
+    }
     if(cmd)ObserveUIBatch(tags,count,cmd,uint32_t(frame),uint32_t(viewport));
     SlInputSample sample{};
-    if (cmd && DirectSample(tags, count, sample))
+    if (cmd && !unpaired && DirectSample(tags, count, sample))
     {
         sample.command = cmd;
         sample.frame = uint32_t(frame);
         sample.viewport = uint32_t(viewport);
         NrSampleDirect(sample);
     }
-    LateTag tag{};
-    if (InspectHudless(tags, count, tag))
+    if (hud)
     {
         tag.command = cmd;
         tag.frame = uint32_t(frame);

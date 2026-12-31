@@ -52,6 +52,7 @@ bool EnsureSecond(ID3D12GraphicsCommandList* l, const Frame& f, const Settings& 
         return false;
     }
     a.handle=h;
+    SnapshotModelStats("second pass");
     Log("Pass2: created independent history %ux%u preset=%u",a.w,a.h,a.preset);
     return true;
 }

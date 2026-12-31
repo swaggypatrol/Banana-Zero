@@ -53,6 +53,7 @@
 
 #include "nvsdk_ngx.h"
 #include "../src/native_ui.h"
+#include "../src/nr_runtime.h"
 #include "model_config.h"
 
 namespace
@@ -480,6 +481,7 @@ struct Options
     bool subrects = false;
     bool maskTests = false;
     bool uiTests = false;
+    bool runtimeTests = false;
     bool presetTests = false;
     std::wstring responseDir; // optional static, local HT response sweep
     unsigned preset = 0;
@@ -523,6 +525,8 @@ bool ParseOptions(int argc, wchar_t** argv, Options* options)
             options->maskTests = true;
         else if (arg == L"--ui-tests")
             options->uiTests = true;
+        else if (arg == L"--runtime-tests")
+            options->runtimeTests = true;
         else if (arg == L"--response-dir" && hasValue)
             options->responseDir = argv[++i];
         else if (arg == L"--preset-tests")
@@ -1798,6 +1802,7 @@ void MaskTests11(const Model& m, void* handle, NVSDK_NGX_Parameter* p, const Inp
 }
 
 #include "native_ui_test.inl"
+#include "runtime_test.inl"
 #include "response.inl"
 // T12 (--preset-tests): that the preset request reaches the model through the creation block. A feature of its own
 // per request 0, 1 and 2, all at the basic run's size and from the same inputs, against the main feature: requests the
@@ -2412,7 +2417,7 @@ int wmain(int argc, wchar_t** argv)
         return Fail("usage: nrprobe [--model <path>] [--size WxH] [--evaluates N] [--init N] [--capability]\n"
                     "               [--no-model-shutdown] [--no-core-shutdown] [--nvapi-first] [--tuning]\n"
                     "               [--dumps <folder>] [--subrects] [--preset N] [--mask-blend 0..3] [--mask-tests]\n"
-                    "               [--preset-tests] [--ui-tests]");
+               "               [--preset-tests] [--ui-tests] [--runtime-tests]");
     if (options.model.empty())
     {
         const wchar_t* const known[] = { L"D:\\Program Files\\Epic Games\\TheWitcher3\\bin\\x64_dx12\\nvngx_dlssnr.dll",
@@ -2564,6 +2569,8 @@ int wmain(int argc, wchar_t** argv)
         createBlock = evalBlock = capability;
     }
     Say("parameter blocks: %s", own ? "two of our own" : "the core's capability block for both");
+    if (options.runtimeTests)
+        ReportRuntime("driver", ReadNrCaps(capability));
     int populated = bzPopulate(createBlock);
     Say("model PopulateParameters_Impl(create block) -> 0x%08X %s", unsigned(populated), ResultName(populated));
     if (own)
@@ -2572,6 +2579,8 @@ int wmain(int argc, wchar_t** argv)
         Say("model PopulateParameters_Impl(evaluate block) -> 0x%08X %s", unsigned(populated), ResultName(populated));
     }
 
+    if (options.runtimeTests)
+        ReportRuntime("populated", ReadNrCaps(createBlock));
     // The synthetic frame: a gradient with fine detail in the middle, a depth ramp, no motion.
     const unsigned w = options.width, h = options.height;
     std::vector<uint16_t> colour(size_t(w) * h * 4);
@@ -2600,7 +2609,7 @@ int wmain(int argc, wchar_t** argv)
     }
     if(!options.responseDir.empty()) {
         if(options.preset!=1 || options.tuning || options.maskTests || options.subrects ||
-           options.uiTests || options.presetTests || !ResponseFrame(options.responseDir,w,h,colour))
+           options.uiTests || options.runtimeTests || options.presetTests || !ResponseFrame(options.responseDir,w,h,colour))
             return Fail("response: expected independent HT run and an exact RGBA16F input");
         std::fill(depth.begin(),depth.end(),.5f);
     }
@@ -2649,6 +2658,14 @@ int wmain(int argc, wchar_t** argv)
     if (createMs < 0.0)
         return Fail("the creation commands did not run");
     Say("creation commands ran on the GPU (%.1f ms including the wait)", createMs);
+    if (options.runtimeTests)
+    {
+        const HMODULE module = own && g_modelCapabilities.Known() ? GetModuleHandleW(options.model.c_str()) : nullptr;
+        const auto stats = ReadNrStats(createBlock, module);
+        ReportRuntime("create", stats);
+        if (own && g_modelCapabilities.Known())
+            Expect(stats.statsKnown && stats.bytesKnown && stats.bytes > 0, "T14 model reports allocation");
+    }
 
     // Evaluations.
     int failures = 0;
@@ -2742,7 +2759,7 @@ int wmain(int argc, wchar_t** argv)
         ++failures;
     }
 
-    if ((!options.responseDir.empty() || options.tuning || options.subrects || options.maskTests || options.presetTests || options.uiTests) && failures == 0)
+    if ((!options.responseDir.empty() || options.tuning || options.subrects || options.maskTests || options.presetTests || options.uiTests || options.runtimeTests) && failures == 0)
     {
         Model model;
         model.populate = bzPopulate;
@@ -2770,6 +2787,26 @@ int wmain(int argc, wchar_t** argv)
             PresetTests12(model, handle, evalBlock, basic);
         if (options.uiTests)
             NativeTests13(model, handle, evalBlock, basic);
+        if (options.runtimeTests)
+        {
+            ReportRuntime("evaluate", ReadNrStats(createBlock, own && g_modelCapabilities.Known() ?
+                          GetModuleHandleW(options.model.c_str()) : nullptr));
+            DistortionTests14(model, handle, evalBlock, basic);
+            if (own && g_modelCapabilities.Known())
+            {
+                const auto module = GetModuleHandleW(options.model.c_str());
+                NVSDK_NGX_Parameter* another{};
+                void* h2 = CreateOwn(model, w, h, nullptr, &another);
+                if (h2 && h2 != handle)
+                {
+                    ReportRuntime("two-features", ReadNrStats(createBlock, module));
+                    ReportRuntime("second-block", ReadNrStats(another, module));
+                    Expect(model.release(h2) == NVSDK_NGX_Result_Success, "T14 release second feature");
+                    ReportRuntime("released", ReadNrStats(createBlock, module));
+                }
+                else Note("T14 second feature unavailable");
+            }
+        }
         if (options.subrects)
         {
             if (model.allocate == nullptr)

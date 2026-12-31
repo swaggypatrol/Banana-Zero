@@ -3,6 +3,9 @@
 struct LatePass
 {
     Texture depth, motion, colour;
+    Texture alignedDepth, alignedMotion, alignedMask, previousField;
+    unsigned warped{};
+    bool wasWarped{};
     LateScope scope{};
     Evaluation eval{};
     uint64_t epoch{};
@@ -146,7 +149,7 @@ const char* CheckLate(const LateTag& t, const D3D12_RESOURCE_DESC& d)
 {
     const auto& f = late.eval.frame;
     if (!t.volatileNow) return "stable reference/copy; no confirmed write point";
-    if (t.ambiguous || t.distorted || t.ui) return "ambiguous, distorted or UI-bearing tag batch";
+    if (t.ambiguous || t.ui) return "ambiguous or UI-bearing tag batch";
 
     if (!NrNgx::SingleImage(d) || d.MipLevels != 1 || d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
         return "unsupported texture layout";
@@ -185,6 +188,8 @@ void LateTransfer(ID3D12GraphicsCommandList* list, const LateTag& t, bool back)
     LateBarrier(list, work, back ? src : dst, uav);
     LateBarrier(list, t.color, back ? dst : src, state);
 }
+
+#include "late_lens.inl"
 
 void LateRecord(const LateTag& t)
 {
@@ -242,8 +247,8 @@ void LateRecord(const LateTag& t)
         if (execute) { g_nr.guideGap = true; late.previous = false; }
         LateNote(reason);
     };
-    if (!t.volatileNow || t.ambiguous || t.ui || t.distorted)
-        return reject("tag is immutable, ambiguous, distorted or accompanied by UI");
+    if (!t.volatileNow || t.ambiguous || t.ui)
+        return reject("tag is immutable, ambiguous or accompanied by UI");
 
     ID3D12Device* device = nullptr;
     if (FAILED(t.color->GetDevice(IID_PPV_ARGS(&device))) || !device) return reject("no D3D12 device");
@@ -264,6 +269,12 @@ void LateRecord(const LateTag& t)
     if (late.mode != lateInfo.candidate) return reject("declared transfer and format disagree");
     if (!t.backbuffer && !KnownPresentationImage(t.color))
         return reject("HUD-less target not proven to feed UI");
+    D3D12_RESOURCE_DESC lens{};
+    if (t.distorted)
+    {
+        const char* reason = CheckLens(t, late.eval.frame, lens);
+        if (reason) return reject(reason);
+    }
     if (late.format != fmt)
     {
         D3D12_FEATURE_DATA_FORMAT_SUPPORT support{fmt};
@@ -293,14 +304,18 @@ void LateRecord(const LateTag& t)
     s.inputType = InputType::Auto;
     s.whiteSource = WhiteSource::Manual;
     s.whiteEV = std::log2(203.0f / 80.0f);
-    if (!late.previous) NoteReset(kResetEncode);
+    if (t.distorted && !AlignGuides(list, t, lens, f))
+        return reject("no lens alignment workspace");
+    if (!late.previous || late.wasWarped != t.distorted) NoteReset(kResetEncode);
     const auto before = g_nr.frames.load();
     LateTransfer(list, t, false);
-    Run(list, f, s, late.feature, late.preview);
+    Run(list, f, s, late.feature, late.preview, nullptr, f.lensAligned ? &late.alignedMask : nullptr);
+    if (f.lensAligned) LensAccess(list, false);
     if (g_nr.frames.load() != before)
     {
         LateTransfer(list, t, true);
         late.previous = true;
+        late.wasWarped = t.distorted;
         late.eval.lateStage = late.mode;
         if (++late.completed == 1 || late.completed % 600 == 0)
             Log("Late NR: applied %u; frame %u viewport %u; %ux%u %s; UI has not been drawn",

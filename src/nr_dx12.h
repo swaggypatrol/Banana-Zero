@@ -55,6 +55,7 @@ struct NrStatusState
 {
     bool observed;         // includes incomplete input and a bypassed pass
     unsigned lateStage{}, lateCandidate{}; // actual display pass vs a format that the user may confirm
+    bool lensAligned{};
     unsigned materialAvailable{}, materialUsed{}, adaptiveFlags{}, adaptiveFX{};
     bool secondActive{}, secondFailed{}, preFGSeen{}, preFGUsed{};
     unsigned uiRole{}; // verified SL coverage channel, zero when not using native UICorrection
@@ -70,6 +71,7 @@ struct NrStatusState
     bool haveFeature;      // the model's feature exists
     unsigned creates;      // CreateFeature calls so far (at most 64)
     ModelCapabilities model;
+    NrRuntime driverCaps{}, modelStats{};
     unsigned requestedPreset, activePreset; // request and known resolved preset; 0 resolved means unknown
     bool presetPending;
     uint64_t frames;       // frames the model delivered

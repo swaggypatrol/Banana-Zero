@@ -11,6 +11,9 @@ struct LateTest
     unsigned w{}, h{}, bpp{};
     std::string mode;
     std::string coverage;
+    std::string lens;
+    ID3D12Resource* fields[2]{};
+    Staging lensData[2]{};
     ID3D12Resource* mask{};
     D3D12_CPU_DESCRIPTOR_HANDLE maskView{};
     ID3D12Resource* secondary{};
@@ -59,6 +62,35 @@ struct LateTest
             install(&callback);
         }
         w = width; h = height; original = sr;
+        if (GetEnvironmentVariableA("BZ_TEST_LENS", kind, sizeof kind))
+        {
+            lens = kind;
+            const unsigned fw = w / 2, fh = h / (lens == "invalid" ? 4 : 2);
+            for (unsigned i = 0; i < 2; ++i)
+            {
+                fields[i] = MakeTexture(DXGI_FORMAT_R16G16B16A16_FLOAT, fw, fh, D3D12_RESOURCE_FLAG_NONE,
+                                        D3D12_RESOURCE_STATE_COPY_DEST);
+                auto& staging = lensData[i];
+                if (!fields[i] || !MakeStaging(fields[i], D3D12_HEAP_TYPE_UPLOAD, &staging)) return false;
+                uint8_t* data{};
+                if (FAILED(staging.buffer->Map(0, nullptr, reinterpret_cast<void**>(&data)))) return false;
+                for (unsigned y = 0; y < fh; ++y)
+                {
+                    uint16_t* row = reinterpret_cast<uint16_t*>(data + staging.footprint.Offset +
+                        size_t(y) * staging.footprint.Footprint.RowPitch);
+                    const float xShift = i ? 0.012f * std::sin(6.2831853f * (float(y) + 0.5f) / float(fh)) : 0;
+                    for (unsigned x = 0; x < fw; ++x)
+                    {
+                        row[4*x] = FloatToHalf(xShift);
+                        row[4*x+2] = FloatToHalf(-xShift);
+                        row[4*x+1] = row[4*x+3] = 0;
+                    }
+                }
+                staging.buffer->Unmap(0, nullptr);
+                CopyBetween(fields[i], staging, true);
+                Barrier(fields[i], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
+        }
         const auto fmt = mode == "scrgb" ? DXGI_FORMAT_R16G16B16A16_FLOAT :
                          mode == "sdr" ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R10G10B10A2_UNORM;
         bpp = mode == "scrgb" ? 8u : 4u;
@@ -228,9 +260,13 @@ float4 hud(float4 p:SV_Position):SV_Target {return float4(0.25,0.5,0.75,p.x<128?
             Barrier(screen,D3D12_RESOURCE_STATE_COPY_SOURCE,rt);
         }
         sl::Resource live(sl::ResourceType::eTex2d,duplicate ? duplicate : screen,rt);
+        sl::Resource distortion(sl::ResourceType::eTex2d,fields[lens == "dynamic" ? (n & 1u) : 0u],
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         sl::Extent extent{0,0,w,h};
+        sl::Extent lensExtent{0,0,w/2,h/(lens == "invalid" ? 4u : 2u)};
         sl::ResourceTag batch[]={{&live,sl::kBufferTypeHUDLessColor,sl::eOnlyValidNow,&extent},
-                                  {&live,sl::kBufferTypeBackbuffer,sl::eOnlyValidNow,&extent}};
+                                  {&live,sl::kBufferTypeBackbuffer,sl::eOnlyValidNow,&extent},
+                                  {&distortion,sl::kBufferTypeBidirectionalDistortionField,sl::eOnlyValidNow,&lensExtent}};
         const bool negative = mode=="gaps" && (n >= 16 && n < 24);
         if (negative && n==17) token.value--;
         if (negative && n==18) batch[0].lifecycle=sl::eValidUntilPresent;
@@ -264,7 +300,9 @@ float4 hud(float4 p:SV_Position):SV_Target {return float4(0.25,0.5,0.75,p.x<128?
             }
             else {
             if (mode=="stable") batch[0].lifecycle=sl::eValidUntilPresent;
-            const uint32_t size=duplicate || mode=="implicit" ? 1 : 2;
+            if (lens=="split" && !sdk.check("separate lens",tag(*sdk.token,vp,batch+2,1,g.list))) return;
+            const bool withField = !lens.empty() && lens!="split" && (lens!="drop" || n<20);
+            const uint32_t size=duplicate || mode=="implicit" ? 1 : withField ? 3 : 2;
             if (mode!="notag" && !sdk.check("display tags",tag(*sdk.token,vp,batch,size,g.list))) return;
             }
         }

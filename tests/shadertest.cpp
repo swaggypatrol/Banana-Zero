@@ -50,6 +50,7 @@
 
 #include "list_state.h"
 #include "nr_fit_shader.h"
+#include "nr_warp_shader.h"
 #include "nr_output.h"
 #include "nr_white.h"
 #include "nr_shader.h"
@@ -503,6 +504,7 @@ struct Gpu
     ID3D12PipelineState* nr = nullptr;
     ID3D12PipelineState* stats = nullptr;
     ID3D12PipelineState* fit = nullptr;
+    ID3D12PipelineState* warp = nullptr;
     ID3D12DescriptorHeap* heap = nullptr;
     UINT increment = 0;
     unsigned nextTable = 0;
@@ -601,6 +603,8 @@ void Init(bool software)
          "CreateComputePipelineState(nr_stats)");
     pipeline.CS = { nr_fit_cso, sizeof nr_fit_cso };
     Must(g.device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&g.fit)), "CreateComputePipelineState(nr_fit)");
+    pipeline.CS = { nr_warp_cso, sizeof nr_warp_cso };
+    Must(g.device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&g.warp)), "CreateComputePipelineState(nr_warp)");
 
     D3D12_DESCRIPTOR_HEAP_DESC heap = {};
     heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -4108,6 +4112,8 @@ void TestGameContrast(const Format& f)
 // The native UI path uses t3 for the second pass and u2 for the pre-FG copy.
 // A probe must use the production mix, skip even translucent UI and leave both
 // full-size render targets byte-for-byte untouched.
+#include "lens_test.inl"
+
 void TestWhiteUI()
 {
     constexpr UINT w = 256, h = 128, n = w * h;
@@ -5529,6 +5535,7 @@ int main(int argc, char** argv)
     }
     TestListState();
     TestMarker();
+    TestLens();
     D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
     g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof options);
     Say("shadertest: nr_cso %zu bytes, nr_stats_cso %zu bytes, nr_fit_cso %zu bytes, typed UAV loads of the "

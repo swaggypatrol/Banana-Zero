@@ -4,6 +4,7 @@
 #include <unordered_map>
 
 #include "model_config.h"
+#include "nr_runtime.h"
 #include "nvsdk_ngx_params.h"
 
 namespace
@@ -26,12 +27,30 @@ struct Parameters : NVSDK_NGX_Parameter
     void Set(const char* k, unsigned v) override { Put(k, 'u', v); }
     void Set(const char* k, int v) override { Put(k, 'i', v); }
     void Set(const char* k, ID3D11Resource*) override { Put(k, 'a', 0); }
-    void Set(const char* k, ID3D12Resource*) override { Put(k, 'b', 0); }
+    void Set(const char* k, ID3D12Resource* resource) override { Put(k, 'b', resource ? 1 : 0); }
     void Set(const char* k, void*) override { Put(k, 'p', 0); }
 #define GET(T) NVSDK_NGX_Result Get(const char*, T*) const override { return NVSDK_NGX_Result_FAIL_UnsupportedParameter; }
-    GET(unsigned long long) GET(float) GET(double) GET(unsigned) GET(int)
-    GET(ID3D11Resource*) GET(ID3D12Resource*) GET(void*)
+    GET(float) GET(double)
+    GET(ID3D11Resource*) GET(ID3D12Resource*)
 #undef GET
+    template<class T> NVSDK_NGX_Result Read(const char* k, T* v, char type) const
+    {
+        auto i = values.find(k);
+        if (i == values.end() || i->second.type != type) return NVSDK_NGX_Result_FAIL_UnsupportedParameter;
+        *v = T(i->second.number);
+        return NVSDK_NGX_Result_Success;
+    }
+    NVSDK_NGX_Result Get(const char* k, unsigned* v) const override { return Read(k, v, 'u'); }
+    NVSDK_NGX_Result Get(const char* k, int* v) const override { return Read(k, v, 'i'); }
+    NVSDK_NGX_Result Get(const char* k, unsigned long long* v) const override { return Read(k, v, 'q'); }
+    void* callback{};
+    NVSDK_NGX_Result Get(const char* k, void** v) const override
+    {
+        if (!callback || std::string(k) != "DLSSNRGetStatsCallback")
+            return NVSDK_NGX_Result_FAIL_UnsupportedParameter;
+        *v = callback;
+        return NVSDK_NGX_Result_Success;
+    }
     void Reset() override { values.clear(); }
     bool Is(const char* k, char type, double number) const
     {
@@ -39,10 +58,61 @@ struct Parameters : NVSDK_NGX_Parameter
         return i != values.end() && i->second.type == type && i->second.number == number;
     }
 };
+
+unsigned callbacks{};
+NVSDK_NGX_Result __cdecl FakeStats(NVSDK_NGX_Parameter* p)
+{
+    ++callbacks;
+    p->Set(NVSDK_NGX_Parameter_SizeInBytes, 5ull << 30);
+    p->Set(NVSDK_NGX_Parameter_OptLevel, 40u);
+    p->Set(NVSDK_NGX_Parameter_IsDevSnippetBranch, 0u);
+    return NVSDK_NGX_Result_Success;
+}
+
+void RuntimeTests()
+{
+    Parameters p;
+    const auto missing = ReadNrCaps(&p);
+    Check(missing.available < 0 && missing.update < 0 && !missing.HasMinimum() && !missing.initKnown,
+          "runtime: missing values stay unknown");
+    p.Set("DLSSNR.Available", 0);
+    p.Set("DLSSNR.NeedsUpdatedDriver", 1u);
+    p.Set("DLSSNR.MinDriverVersionMajor", 615u);
+    p.Set("DLSSNR.MinDriverVersionMinor", 0);
+    p.Set("DLSSNR.FeatureInitResult", 0xbad00004u);
+    const auto registry = ReadNrCaps(&p);
+    Check(registry.available == 0 && registry.DriverWarning(false) && !registry.DriverWarning(true) &&
+          registry.HasMinimum() && registry.major == 615 && registry.minor == 0 && registry.initKnown &&
+          registry.init == 0xbad00004u, "runtime: signed/unsigned, registry advisory only");
+    p.Set("DLSSNR.Available", 2u);
+    p.Set("DLSSNR.NeedsUpdatedDriver", -1);
+    p.Set("DLSSNR.MinDriverVersionMinor", -1);
+    const auto bad = ReadNrCaps(&p);
+    Check(bad.available < 0 && bad.update < 0 && !bad.HasMinimum(), "runtime: invalid values ignored");
+    const auto owner = GetModuleHandleW(nullptr);
+    p.callback = &p;
+    Check(!ReadNrStats(&p, owner).statsKnown, "runtime: never call a data address");
+    p.callback = reinterpret_cast<void*>(&FakeStats);
+    Check(!ReadNrStats(&p, nullptr).statsKnown && !ReadNrStats(&p, GetModuleHandleW(L"kernel32.dll")).statsKnown &&
+          callbacks == 0, "runtime: unknown or wrong module cannot be called");
+    const auto measured = ReadNrStats(&p, owner);
+    Check(callbacks == 1 && measured.statsKnown && measured.bytesKnown && measured.MiB() == 5120 &&
+          measured.opt == 40 && measured.dev == 0, "runtime: validated callback and 64-bit allocation");
+    BindNrDistortion(&p, {reinterpret_cast<ID3D12Resource*>(&p), 1, 2, 50, 64});
+    Check(p.Is("DLSSNR.BidirectionalDistortionField", 'b', 1) &&
+          p.Is("DLSSNR.BidirectionalDistortionFieldSubrectWidth", 'u', 50), "runtime: typed lens input");
+    BindNrDistortion(&p);
+    Check(p.Is("DLSSNR.BidirectionalDistortionField", 'b', 0) &&
+          p.Is("DLSSNR.BidirectionalDistortionFieldSubrectBaseX", 'u', 0) &&
+          p.Is("DLSSNR.BidirectionalDistortionFieldSubrectBaseY", 'u', 0) &&
+          p.Is("DLSSNR.BidirectionalDistortionFieldSubrectWidth", 'u', 0) &&
+          p.Is("DLSSNR.BidirectionalDistortionFieldSubrectHeight", 'u', 0), "runtime: fully clear a reused block");
+}
 }
 
 int wmain(int argc, wchar_t** argv)
 {
+    RuntimeTests();
     const ModelCapabilities old { 310, 8, 0, 0 }, fresh { 310, 9, 16, 0 }, unknown { 310, 10, 0, 0 };
     Check(old.Known() && !old.MaskBlend() && old.DefaultPreset() == 1, "310.8 legacy capabilities");
     Check(fresh.Known() && fresh.MaskBlend() && fresh.DefaultPreset() == 2, "310.9 capabilities");

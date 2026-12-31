@@ -6,6 +6,20 @@
 
 struct NVSDK_NGX_Parameter;
 
+// The driver feature registry and the separately loaded model can disagree.
+// Values are copied to the menu without sharing parameter blocks or callbacks.
+struct NrRuntime
+{
+    int available = -1, update = -1, major = -1, minor = -1, opt = -1, dev = -1;
+    unsigned init{}, stats{};
+    bool initKnown{}, statsKnown{}, bytesKnown{};
+    unsigned long long bytes{};
+
+    bool HasMinimum() const { return major > 0 && minor >= 0; }
+    bool DriverWarning(bool delivering) const { return update == 1 && !delivering; }
+    double MiB() const { return double(bytes) / (1024.0 * 1024.0); }
+};
+
 // What a model DLL offers, from its file alone (no NVIDIA code is run). Two sources:
 //  - the PE fixed file version: 310.8.0.0 and 310.9.16.0 are the two builds taken apart and tested ("known");
 //  - the file's content: the named RT_RCDATA weight resources (WEIGHTS_HT, WEIGHTS_CC_SMALL_FP8) and the per-frame key

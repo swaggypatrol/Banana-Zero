@@ -33,7 +33,7 @@ def run(folder,n):
     early=(f/('%04d.nr.pfm'%n)).read_bytes()!=(f/('%04d.dlss.pfm'%n)).read_bytes()
     print(f.name,n,'earlyChanged',early,'lateChanged %.2f%%'%(100*diff),'opaque %.3f LSB'%(opaque/step),'blend %.3f LSB'%(blend/step),'peak',round(cd(b[10,10,0]),2) if not sdr else 'SDR')
     assert not (early and diff>0),'double NR'
-    if f.name in ('probe','copy','mismatch','stable','notag'): assert early and diff==0
+    if f.name in ('probe','copy','mismatch','stable','notag','invalid','split'): assert early and diff==0
     elif f.name=='gaps' and 16<=n<27: assert diff==0
     else: assert not early and diff>0.1
 for folder in sys.argv[1:]:

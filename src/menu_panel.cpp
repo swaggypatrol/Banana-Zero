@@ -535,7 +535,7 @@ InputMessage InputSummary(const MenuModel& m, const NrStatusState& st, bool have
         return { "Reduced", i.maskFailed ? "Sky control mask unavailable" :
                             i.dilateFailed ? "Motion dilation unavailable" : "Preview unavailable", MenuTone::Attention };
     if (st.lateStage)
-        return { st.uiRole ? "Native UI" : "Pre-UI", st.lateStage == 1 ? "HDR10 after tone mapping" :
+        return { st.uiRole ? "Native UI" : st.lensAligned ? "Pre-UI + lens" : "Pre-UI", st.lateStage == 1 ? "HDR10 after tone mapping" :
                            st.lateStage == 2 ? "scRGB after tone mapping" : "SDR after tone mapping", MenuTone::Info };
     if (st.linear && i.meterFailed && (m.draft.whiteSource == WhiteSource::Scene ||
         (m.draft.whiteSource == WhiteSource::Auto && !i.texture) || st.white == WhiteSource::Manual) &&
@@ -682,7 +682,7 @@ void Diagnostics(const NrStatusState& st, bool have)
                             "INI override" : i.range == NrRange::ExposureHint ? "inferred" : "assumed";
         if (st.lateStage)
             ImGui::Text("After tone mapping   %s   %s", st.lateStage == 1 ? "HDR10 / PQ" :
-                        st.lateStage == 2 ? "scRGB" : "SDR", !st.uiRole ? "Pre-UI" :
+                        st.lateStage == 2 ? "scRGB" : "SDR", !st.uiRole ? (st.lensAligned ? "Pre-UI + lens" : "Pre-UI") :
                         st.preFGUsed ? "Native UI + Pre-FG" :
                         st.uiRole==69 ? "Native UICorrection / UIAlpha" : "Native UICorrection / UI RGBA");
         else
@@ -699,6 +699,39 @@ void Diagnostics(const NrStatusState& st, bool have)
                             st.model.build, st.model.revision, st.requestedPreset, st.activePreset,
                             ModelPresetName(st.activePreset), st.presetPending ? " pending" :
                             st.model.Known() ? "" : " unverified");
+    const auto& caps = st.driverCaps;
+    const auto& stats = st.modelStats;
+    const bool delivered = st.haveFeature && st.frames && !st.Blocked();
+    if (caps.DriverWarning(delivered))
+    {
+        if (caps.HasMinimum())
+            ImGui::TextColored(MenuToneColour(MenuTone::Warn), "Driver update requested   %u.%02u or later",
+                               unsigned(caps.major), unsigned(caps.minor));
+        else
+            ImGui::TextColored(MenuToneColour(MenuTone::Warn), "NGX requests a driver update");
+    }
+    if (caps.available >= 0 || caps.update >= 0 || caps.initKnown || caps.HasMinimum() || st.haveFeature)
+    {
+        const char* phase = delivered ? "Rendering" : st.Blocked() ? "Unavailable" : "Waiting";
+        if (st.haveFeature && stats.bytesKnown)
+            ImGui::TextDisabled("NR   %s    Allocation %.1f MiB", phase, stats.MiB());
+        else
+            ImGui::TextDisabled("NR   %s    Allocation unavailable", phase);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal) && ImGui::BeginTooltip())
+        {
+            ImGui::Text("NGX registry   %s", caps.available < 0 ? "Unknown" : caps.available ? "Listed" : "Unlisted");
+            if (caps.initKnown) ImGui::Text("Registry result   0x%08X", caps.init);
+            if (caps.HasMinimum()) ImGui::Text("Minimum driver   %u.%02u", unsigned(caps.major), unsigned(caps.minor));
+            if (caps.update >= 0) ImGui::Text("Driver update requested   %s", caps.update ? "Yes" : "No");
+            if (stats.opt >= 0) ImGui::Text("Runtime optimization level   %d", stats.opt);
+            if (stats.dev >= 0) ImGui::Text("Development branch   %s", stats.dev ? "Yes" : "No");
+            ImGui::TextDisabled("A working local model can be absent from the NGX registry.");
+            if (stats.bytesKnown)
+                ImGui::TextDisabled("NR reports allocations at creation. Shared or cached memory\n"
+                                    "can remain allocated after a feature is released.");
+            ImGui::EndTooltip();
+        }
+    }
     if (st.modelWidth && !st.Blocked())
         ImGui::TextDisabled("Input %ux%u   Adaptive %s", st.modelWidth, st.modelHeight, Guidance(st));
     if (st.haveTiming)

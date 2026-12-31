@@ -50,9 +50,11 @@ thread_local LateScope currentSL{};
 #include "log.h"
 #include "ngx_hook.h"
 #include "nr_fit_shader.h"
+#include "nr_warp_shader.h"
 #include "nr_frame.h"
 #include "nr_output.h"
 #include "nr_white.h"
+#include "nr_runtime.h"
 #include "nr_schedule.h"
 #include "nr_shader.h"
 #include "nr_shared.h"
@@ -78,10 +80,10 @@ constexpr unsigned kUav1 = kSrvs + 1;
 constexpr unsigned kUav2 = kSrvs + 2;
 constexpr unsigned kTable = kSrvs + 3;
 #ifdef BZ_CAPTURE
-constexpr unsigned kTablesPerFrame = 20;
+constexpr unsigned kTablesPerFrame = 21;
 #else
-constexpr unsigned kTablesPerFrame = 17;
-#endif      // + UI pack, live check, guarded display composite
+constexpr unsigned kTablesPerFrame = 18;
+#endif      // last table reserved for late guide alignment
 constexpr unsigned kDescriptorsPerFrame = kTable * kTablesPerFrame + AD_DESCRIPTORS;
 constexpr uint64_t kEvaluatesBetweenCreates = 30; // the driver's feature slots
 constexpr unsigned kMaxCreates = 64;
@@ -435,6 +437,9 @@ struct Nr
     ID3D12Device* device = nullptr;
     Bridge bridge;
     ModelCapabilities model;
+    HMODULE modelOwner{};  // borrowed from the already loaded model
+    bool populated{};
+    NrRuntime driverCaps{}, modelStats{};
     unsigned requestedPreset = 0;
     unsigned createdPreset = 0;
     int blendLogged = -1; // the MaskBlendMode last sent, for one log line per change
@@ -446,6 +451,7 @@ struct Nr
     ID3D12PipelineState* pipeline = nullptr;      // nr.hlsl
     ID3D12PipelineState* statsPipeline = nullptr; // nr_stats.hlsl
     ID3D12PipelineState* fitPipeline = nullptr;   // nr_fit.hlsl
+    ID3D12PipelineState* warpPipeline = nullptr;  // lazy, only for a verified distortion tag
     ID3D12DescriptorHeap* heap = nullptr;
     UINT descriptorSize = 0;
     const char* initAttempt = nullptr; // which Init_Ext attempt the model accepted
@@ -826,6 +832,7 @@ bool LoadModel()
         return false;
     }
     g_nr.model = ModelInspectFile(path);
+    g_nr.modelOwner = g_nr.model.Known() ? GetModuleHandleW(path) : nullptr;
     const ModelCapabilities& caps = g_nr.model;
     Log("NR: model %ls, version %u.%u.%u.%u, its six D3D12 entry points found; %s", path,
         caps.major, caps.minor, caps.build, caps.revision,
@@ -920,10 +927,23 @@ bool MakeBlocks(HMODULE core)
     }
     // The model publishes its own callbacks into a block; both blocks get them.
     const int populated = g_nr.bridge.populate(g_nr.createParams);
+    g_nr.populated = populated == NVSDK_NGX_Result_Success;
     const int populatedEval = g_nr.createParams != g_nr.evalParams ? g_nr.bridge.populate(g_nr.evalParams) : populated;
     Log("NR: PopulateParameters_Impl -> 0x%08X %s (create block), 0x%08X %s (evaluate block)", unsigned(populated),
         ResultName(populated), unsigned(populatedEval), ResultName(populatedEval));
     return true;
+}
+
+// The stats API reports a model-wide allocation. A second feature changes
+// the number on BOTH blocks. Snapshot only on creation, never once per frame.
+void SnapshotModelStats(const char* reason)
+{
+    g_nr.modelStats = {};
+    if (!g_nr.ownBlocks || !g_nr.populated || !g_nr.modelOwner) return;
+    const auto r = ReadNrStats(g_nr.createParams, g_nr.modelOwner);
+    g_nr.modelStats = r;
+    Log("NR runtime: %s statsKnown=%d result=0x%08X bytesKnown=%d bytes=%llu opt=%d dev=%d",
+        reason, int(r.statsKnown), r.stats, int(r.bytesKnown), r.bytes, r.opt, r.dev);
 }
 
 bool MakePipelineState(const void* bytecode, size_t size, ID3D12PipelineState** out, const char* what)
@@ -1035,6 +1055,10 @@ bool Initialise(ID3D12GraphicsCommandList* list)
     const auto getCapability = Proc<GetCapabilityParameters>(core, "NVSDK_NGX_D3D12_GetCapabilityParameters");
     if (getCapability != nullptr && getCapability(&g_nr.capability) != NVSDK_NGX_Result_Success)
         g_nr.capability = nullptr;
+    const auto caps = ReadNrCaps(g_nr.capability);
+    g_nr.driverCaps = caps;
+    Log("NR driver registry: available=%d needsUpdate=%d minimum=%d.%d initKnown=%d init=0x%08X (advisory)",
+        caps.available, caps.update, caps.major, caps.minor, int(caps.initKnown), caps.init);
 
     if (!LoadBridge() || !LoadModel() || !InitModel() || !MakeBlocks(core) || !MakePipeline())
         return false;
@@ -1445,6 +1469,7 @@ bool CreateFeature(ID3D12GraphicsCommandList* list, const Frame& f, const ModelS
         return false;
     }
     g_nr.handle = handle;
+    SnapshotModelStats("created");
     g_nr.createdWidth = f.width;
     g_nr.createdHeight = f.height;
     g_nr.createdPreset = ModelRequestedPreset(model);
@@ -2143,6 +2168,9 @@ void FillEvaluate(NVSDK_NGX_Parameter* p, const Frame& f, unsigned modelWidth, u
     p->Set("DLSSNR.Color", g_nr.proxy.resource);
     p->Set("DLSSNR.Depth", depth);
     p->Set("DLSSNR.MVec", motion);
+    // Guides already match the model's colour coordinates. Clear any inherited
+    // field on the shared-block fallback too, so NR cannot correct them twice.
+    if (f.lensAligned || !g_nr.ownBlocks) BindNrDistortion(p);
     p->Set("DLSSNR.Output", g_nr.modelOutput.resource);
     p->Set("DLSSNR.Enabled", 1u);
     p->Set("DLSSNR.Width", modelWidth);
@@ -2328,7 +2356,7 @@ struct UIWork
 #include "prefg_slots.inl"
 #include "comparison.inl"
 void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, unsigned feature, bool previewing,
-         const UIWork* ui=nullptr)
+         const UIWork* ui=nullptr, const Texture* alignedMask=nullptr)
 {
     const uint64_t frameIndex = g_nr.frame++;
     g_bound = {};
@@ -2443,6 +2471,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
                         EnsureGuide(&g_nr.dilated, motionView, f.motionWidth, f.motionHeight, &g_nr.dilatedFailed,
                                     "dilated motion vector");
     const bool material = MaterialCurrent(f);
+    const Texture& control = material && alignedMask ? *alignedMask : g_nr.mask;
     const bool sky = material || (SkyWanted(s) && f.inputs.Mask() &&
                      EnsureGuide(&g_nr.mask, DXGI_FORMAT_R16G16B16A16_FLOAT, f.guideWidth, f.guideHeight,
                                  &g_nr.maskFailed, "control mask"));
@@ -2613,19 +2642,19 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         Transition(&barriers[count++], g_nr.dilated.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (sky)
-        Transition(&barriers[count++], g_nr.mask.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        Transition(&barriers[count++], control.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     list->ResourceBarrier(count, barriers);
     ID3D12Resource* depth = f.depth;
     unsigned depthBaseX = f.depthBaseX, depthBaseY = f.depthBaseY;
-    if (g_nr.depthClone.resource != nullptr)
+    if (!f.lensAligned && g_nr.depthClone.resource != nullptr)
     {
         Clone(list, f.depth, g_nr.depthClone); // the subrect lies where it does in the game's
         depth = g_nr.depthClone.resource;
     }
     ID3D12Resource* motion = f.motion;
     unsigned motionBaseX = f.motionBaseX, motionBaseY = f.motionBaseY;
-    if (g_nr.motionClone.resource != nullptr)
+    if (!f.lensAligned && g_nr.motionClone.resource != nullptr)
     {
         Clone(list, f.motion, g_nr.motionClone);
         motion = g_nr.motionClone.resource;
@@ -2652,7 +2681,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         g_nr.resetsApplied.fetch_add(1, std::memory_order_relaxed);
     FillEvaluate(g_nr.evalParams, f, modelWidth, modelHeight, depth, depthBaseX, depthBaseY, motion, motionBaseX,
                  motionBaseY, reset);
-    FillMask(g_nr.evalParams, sky ? &g_nr.mask : nullptr);
+    FillMask(g_nr.evalParams, sky ? &control : nullptr);
     // T13 verifies both direct inputs. For other supported mask formats,
     // supply normalized FP16 alpha in our packed, read-only backbuffer proxy.
     if(ui)
@@ -2961,10 +2990,10 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Transition(&barriers[count++], g_nr.modelOutput.resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    if (g_nr.depthClone.resource != nullptr)
+    if (!f.lensAligned && g_nr.depthClone.resource != nullptr)
         Transition(&barriers[count++], g_nr.depthClone.resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                    D3D12_RESOURCE_STATE_COPY_DEST);
-    if (g_nr.motionClone.resource != nullptr)
+    if (!f.lensAligned && g_nr.motionClone.resource != nullptr)
         Transition(&barriers[count++], g_nr.motionClone.resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                    D3D12_RESOURCE_STATE_COPY_DEST);
     if (meter)
@@ -2974,7 +3003,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         Transition(&barriers[count++], g_nr.dilated.resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     if (sky)
-        Transition(&barriers[count++], g_nr.mask.resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        Transition(&barriers[count++], control.resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     if (fit)
     {
@@ -3483,6 +3512,7 @@ void PublishStatus(const Evaluation& current, unsigned feature, Skip skip)
     g_status.observed = true;
     const bool recent = now - lateInfo.when < 0.5 && lateInfo.owner == g_nr.sourceId.load();
     g_status.lateStage = live ? current.lateStage : 0;
+    g_status.lensAligned = g_status.lateStage && f.lensAligned;
     g_status.uiRole = live ? current.uiRole : 0;
     g_status.materialAvailable=f.materialAvailable;
     g_status.adaptiveFlags=live && MaterialCurrent(f)?f.adaptiveFlags:0;
@@ -3514,6 +3544,8 @@ void PublishStatus(const Evaluation& current, unsigned feature, Skip skip)
     g_status.haveFeature = g_nr.handle != nullptr;
     g_status.creates = g_nr.creates;
     g_status.model = g_nr.model;
+    g_status.driverCaps = g_nr.driverCaps;
+    g_status.modelStats = g_nr.modelStats;
     g_status.requestedPreset = g_nr.requestedPreset;
     g_status.activePreset = g_nr.handle ? g_nr.model.ResolvePreset(g_nr.createdPreset) : 0;
     g_status.presetPending = g_nr.handle && ModelPresetKey(g_nr.model, g_nr.createdPreset) !=
@@ -3900,6 +3932,7 @@ unsigned ReleaseEverything()
     Texture* const textures[] = { &g_nr.proxy, &g_nr.modelOutput, &g_nr.depthClone, &g_nr.motionClone, &g_nr.preview,
                                   &g_nr.scene, &g_nr.dilated,     &g_nr.mask,       &g_nr.slope,       &g_nr.value,
                                   &g_nr.raw, &late.colour, &late.depth, &late.motion,
+                                  &late.alignedDepth, &late.alignedMotion, &late.alignedMask, &late.previousField,
                                   &uic.scene,&uic.depth,&uic.motion,&uic.work.original,&uic.work.coverage,
                                   &uic.work.packed,&uic.work.check };
     for (Texture* t : textures)
@@ -3977,6 +4010,7 @@ void NrBeforeCoreShutdown()
     Drop(&g_nr.pipeline);
     Drop(&g_nr.statsPipeline);
     Drop(&g_nr.fitPipeline);
+    Drop(&g_nr.warpPipeline);
     Drop(&g_nr.rootSignature);
     Drop(&g_nr.heap);
     Drop(&g_nr.device);
@@ -4108,6 +4142,7 @@ bool NrStatus(NrStatusState* out)
         out->block = NrBlock::Source;
         out->inputs = {};
         out->uiRole = out->lateStage = out->lateCandidate = 0;
+        out->lensAligned = false;
         out->stageNote = nullptr;
         out->adaptive = out->adaptiveDepth = out->adaptiveMotion = out->haveTiming = false;
     }
