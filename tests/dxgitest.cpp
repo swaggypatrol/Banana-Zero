@@ -33,6 +33,7 @@
 
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "user32.lib")
 
 using Microsoft::WRL::ComPtr;
 
@@ -160,10 +161,40 @@ template <typename Function> Function Get(HMODULE module, const char* name)
 {
     return reinterpret_cast<Function>(GetProcAddress(module, name));
 }
+// Windows may use the same native table for several kinds of chain. Check
+// four distinct implementations independently of what this machine exposes.
+void TestDisplayTargets()
+{
+    using Fn=int(*)();
+    DisplayTargets<Fn> targets{};
+    const Fn impl[]={ [](){return 0;}, [](){return 1;}, [](){return 2;}, [](){return 3;} };
+    void* table[5]{};
+    targets.Attach(table,impl[0],[](unsigned){return false;});
+    Check(!targets.original[0].load(),"lost install race leaves slot reusable");
+    unsigned calls=0;
+    for (unsigned i=0; i<4; ++i)
+    {
+        targets.Attach(table+i,impl[i],[&](unsigned slot){
+            ++calls;
+            Check(slot==i && targets.original[slot].load()==impl[i],"slot %u published before observation",i);
+            return true;
+        });
+        targets.Attach(table+i,impl[0],[&](unsigned){++calls;return true;});
+    }
+    targets.Attach(table+4,impl[0],[&](unsigned){++calls;return true;});
+    bool intact=calls==4;
+    for (unsigned i=0;i<4;++i)
+    {
+        const auto fn=targets.original[i].load();
+        intact=intact && fn && fn()==int(i);
+    }
+    Check(intact,"repeated and excess native tables leave all four forwarders intact");
+}
 } // namespace
 
 int main()
 {
+    TestDisplayTargets();
     const std::wstring ourPath = Folder(nullptr) + L"\\dxgi.dll";
     const std::wstring realPath = SystemFolder() + L"\\dxgi.dll";
 
@@ -287,6 +318,33 @@ int main()
                   DisplayTransfer(d.Format,true,stored)==(space==DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020?1u:0u),
                   "observe accepted transfer %d on the native chain, hr=0x%08lx",int(space),hr);
         }
+        // A hidden game window created after the composition/splash chain.
+        // Each chain must keep its own transfer, even on a shared vtable.
+        HWND window=CreateWindowExW(0,L"STATIC",L"",WS_POPUP,0,0,64,64,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+        ComPtr<IDXGIFactory2> secondFactory;
+        ComPtr<IDXGISwapChain1> second;
+        ComPtr<IDXGISwapChain3> game;
+        const auto pq=DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        const auto sdr=DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        auto saved=[](IDXGISwapChain3* c,DXGI_COLOR_SPACE_TYPE wanted){
+            DXGI_COLOR_SPACE_TYPE value{};
+            UINT size=sizeof(value);
+            return SUCCEEDED(c->GetPrivateData(kDisplaySpace,&size,&value)) && size==sizeof(value) && value==wanted;
+        };
+        const bool made=window && SUCCEEDED(create2(0,IID_PPV_ARGS(&secondFactory))) &&
+            SUCCEEDED(secondFactory->CreateSwapChainForHwnd(queue.Get(),window,&d,nullptr,nullptr,&second)) &&
+            SUCCEEDED(second.As(&game));
+        Check(made,"create native HWND chain after composition chain");
+        if (made)
+        {
+            const bool shared=*reinterpret_cast<void***>(chain.Get())==*reinterpret_cast<void***>(game.Get());
+            Check(SUCCEEDED(game->SetColorSpace1(pq)) && saved(game.Get(),pq) && saved(chain.Get(),sdr) &&
+                  SUCCEEDED(chain->SetColorSpace1(pq)) && SUCCEEDED(game->SetColorSpace1(sdr)) &&
+                  saved(game.Get(),sdr) && saved(chain.Get(),pq),
+                  "independent transfer observations on composition and HWND chains (%s tables)",shared?"shared":"distinct");
+        }
+        game.Reset(); second.Reset();
+        if (window) DestroyWindow(window);
     }
 
     std::puts("dlssnr.log");

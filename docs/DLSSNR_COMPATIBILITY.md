@@ -83,7 +83,73 @@ combinations per preset (two modes, five local strengths, six B values) had zero
 both HT and CC Small FP8. This checks the control transfer on synthetic frames. It cannot measure
 whether the game's materials or faces look better.
 
+## CC Small FP8 material response
+
+The 310.9.16.0 default and explicit preset 2 use the [same measured curve](cc-response.json).
+It needs diffuse and roughness guides, including packed roughness. Each pixel still needs valid
+values. Texture support, matte confidence and the existing effect guards limit the change to the
+positive structure gain. The tone and intensity factors, glossy reductions and sky controls retain
+their original values. HT retains its own table. Other versions use the analytic rules.
+
+The lab uses three groups of twelve 384×384 crops from The Witcher 3 and PRAGMATA, with no overlap
+between the sampled regions. A 58-setting sweep resets history for each constant mask, evaluates
+eight static frames, and repeats the neutral mask as a control. The first group chooses candidates.
+The second screens them. The last measures the selected values on different regions of the same
+two games. The comparison holds R and G fixed. Each class uses the nearest sampled baseline B.
+
+| Nominal B | Baseline → selected | Confirmation blocks | Mean brightness drift ×255 | High-frequency change |
+|---|---|---:|---:|---:|
+| 1.18 | 1.1875 → 1.09375 | 283 | 4.61 → 1.71 | +4.60% → +1.60% |
+| 1.40 | 1.40625 → 1.1875 | 247 | 9.10 → 5.37 | +3.86% → +3.63% |
+
+Drift is the absolute change in each 24×24 block's mean display-encoded brightness relative to the
+neutral NR output. The high band uses a 3×3 low-pass residual. Both statistics use 5th and 95th
+percentile winsorization. Lower drift costs some contrast enhancement, particularly at the first
+knot. These numbers cannot measure temporal stability or establish a preference in motion.
+
+To repeat locally, use a fresh directory beneath `lab/` and the matching four-plane captures
+expected by `tools/atlas.py`. Prepare with `python tools/fit_cc.py --prepare <captures>`. For each
+of `fit`, `holdout` and `confirm`, run `nrprobe.exe --model <path> --preset 2 --size 1536x1152
+--response-dir lab/cc/<group>`. Run `python tools/fit_cc.py` after all three sweeps finish.
+Only the aggregate report and the two shader constants are tracked.
+
+## Wide colours on HDR display paths
+
+Only a late HDR10 or scRGB scene has a known display transform here. Sending a new gamut-compressed
+proxy to the network affected other pixels in the frame. The composite therefore keeps the
+existing proxy. In the composite, the range fit, GameLight, SkyLighting, sky-only grading and
+isolated unchanged pixels use the same nonnegative reference that the network saw. The meter keeps
+its original signed input and excludes out-of-range samples.
+
+As the negative channel grows from zero to 2.5% of the peak, the colour result fades to a luminance
+change on the original signed RGB. The relative change `d` is limited by `d / (1 + 4 abs(d))`.
+Opposing neighbours at 1 texel or the scaled display radius must support texture, so fine 2px
+patterns at 4K/8K do not alias away. The gain fades with sky coverage and with peak channel
+brightness from 203 to 406 cd/m². Once the fade to luminance is complete, flat patches and scRGB
+values outside BT.2020 retain the game value. Preserving chromaticity here also limits the effect of
+manual hue changes on these saturated colours. SDR and the SR/RR scene path keep their old behaviour.
+
+`shadertest` compares equal ramps just either side of zero green with range matching active. On an
+RTX 5090, the largest gain step at that boundary fell from 0.5201 to 0.0026 EV for a synthetic
+0.65× model output and from 0.3308 to 0.0021 EV at 1.32×, compared with the 973409f composite.
+The native UI and pre-UI replays also check chromaticity, alpha, flat patches and 600/1000-nit lights.
+
+For an optional local replay, set `BZ_TEST_DISPLAY=hdr10` and `BZ_TEST_PQ_REPLAY=1` in a dedicated
+`nrhost` fixture. Supply one tightly packed R10G10B10A2 PQ frame as `scene.pq10` beside
+`nrhost.exe`, at the SR frame dimensions. The test replaces the display scene before HUD drawing.
+Streamline and the model run live. The depth, motion and HUD are synthetic. With adaptation off,
+four saved 3840×2160 displays from the same two games and both presets gave an absolute change in
+whole-frame mean luminance of at most 0.00025 EV vs 973409f. These static tests cannot establish
+the absence of flicker in gameplay.
+
 ## Runtime diagnostics
+
+The DXGI observer accepts up to four distinct native vtables per observed method. A composition
+chain can appear before the game's HWND chain. Each successful colour-space declaration still
+belongs to its own chain. A full table, a foreign entry point or a failed installation supplies no
+new evidence. In Auto, an unconfirmed 10-bit transfer stays ineligible. The local composition and
+HWND chains shared a table. The separate forwarding targets and capacity limit are tested with
+synthetic tables in `dxgitest`.
 
 The driver registry and a locally loaded model can disagree. The same machine reported
 `DLSSNR.Available=0` in a standalone probe and `1` through Streamline. Both runs produced valid NR
@@ -116,6 +182,15 @@ Alternating the field also gave zero difference in all four cases. These are loc
 Other input sequences or versions could behave differently.
 Run `nrprobe.exe --model <path> --preset 1 --size 1280x720 --runtime-tests` to reproduce the
 HT case. The test reports field response without assuming future builds will also give zero.
+
+T14b in the same command tests the separate question of border motion. A textured plane pans
+1–4 pixels in each direction. Two histories differ only at the exposed edge. The current colour
+is identical. The metric is the mean absolute RGB difference at that edge between those histories.
+Lower values indicate less sensitivity to that perturbation. Across 310.9.16.0 HT and CC Small FP8
+at 1280×720 and 1920×1080, preserving outward motion gave a smaller difference in 28 of 64 cases.
+All four group means were slightly higher with outward motion. Repeated runs from reset agreed.
+This does not establish the model's history-rejection rule or visible ghosting in a game. The
+bounded border fallback stays at zero motion.
 
 The optional pre-UI path aligns copies of the guides in a compute pass before NR. For a displayed UV
 `p`, compute `q = p + field_now.rg(p)`. Sample depth and the material mask at the nearest texel to

@@ -34,6 +34,7 @@ struct LateTest
     ID3D12DescriptorHeap* rtv{};
     ID3D12DescriptorHeap* srv{};
     Staging images[3];
+    Staging pqReplay{};
     static inline EvaluateFeature real{};
     static inline NVSDK_NGX_Handle* handle{};
     static inline NVSDK_NGX_Parameter* params{};
@@ -127,6 +128,24 @@ struct LateTest
         else
             screen = MakeTexture(fmt, w, h, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
         if (!screen) return false;
+        // Optional exact HDR10 replay of a local display image. The SR frame
+        // and synthetic guides are still evaluated, only the display scene
+        // is replaced. No frame data belongs in the repository.
+        if (GetEnvironmentVariableA("BZ_TEST_PQ_REPLAY",kind,sizeof kind))
+        {
+            if (mode!="hdr10" || !MakeStaging(screen,D3D12_HEAP_TYPE_UPLOAD,&pqReplay)) return false;
+            FILE* f{};
+            if (_wfopen_s(&f,(folder+L"\\scene.pq10").c_str(),L"rb")) return false;
+            uint8_t* data{};
+            const auto layout=pqReplay.footprint;
+            bool ok=SUCCEEDED(pqReplay.buffer->Map(0,nullptr,reinterpret_cast<void**>(&data)));
+            for (unsigned y=0;ok && y<h;++y)
+                ok=fread(data+layout.Offset+size_t(y)*layout.Footprint.RowPitch,4,w,f)==w;
+            if (data) pqReplay.buffer->Unmap(0,nullptr);
+            ok=ok && fgetc(f)==EOF && !ferror(f);
+            fclose(f);
+            if (!ok) return false;
+        }
         for (auto& staging : images) if (!MakeStaging(screen, D3D12_HEAP_TYPE_READBACK, &staging)) return false;
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.NumDescriptors = 3; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
@@ -169,6 +188,10 @@ float4 scene(float4 p:SV_Position):SV_Target {
     float3 rgb = max(color.Load(int3(p.xy,0)).rgb,0);
     float3 mapped = rgb * 2.75 / (1 + rgb/5.0);
     if (p.y < 32) mapped = p.x < 128 ? 12.5 : p.x < 256 ? 7.5 : p.x < 384 ? 2.5375 : 0;
+    // Textured display colours outside 709 with legal BT.2020 primaries.
+    if (DISPLAY!=3 && p.y<32 && p.x>=704 && p.x<1216)
+        mapped=(p.x<960?float3(1.1,-.055,.07):float3(-.17,1.02,.05)) *
+               (.79+.12*sin(.39*p.x)+.09*cos(.64*p.y));
 #if DISPLAY == 1
     float3 v = mul(float3x3(.627404,.329283,.043313,.069097,.919540,.011363,.016391,.088013,.895596),mapped);
     if (p.y < 32 && p.x >= 512 && p.x < 640) v = float3(.01,2.4,.02);
@@ -253,6 +276,12 @@ float4 hud(float4 p:SV_Position):SV_Target {return float4(0.25,0.5,0.75,p.x<128?
         g.list->SetGraphicsRootDescriptorTable(0,srv->GetGPUDescriptorHandleForHeapStart());
         g.list->SetPipelineState(draw);
         g.list->DrawInstanced(3,1,0,0);
+        if (pqReplay.buffer)
+        {
+            Barrier(screen,rt,D3D12_RESOURCE_STATE_COPY_DEST);
+            CopyBetween(screen,pqReplay,true);
+            Barrier(screen,D3D12_RESOURCE_STATE_COPY_DEST,rt);
+        }
         snapshot(0);
         if (duplicate)
         {

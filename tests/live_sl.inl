@@ -8,6 +8,8 @@ struct LiveSdk
     char hints[16]{};
     ID3D12Resource* sample{};
     Staging sampleUpload{};
+    ID3D12Resource* albedo{};
+    Staging albedoUpload{};
     bool prepareHint(unsigned w,unsigned h)
     {
         if(!enabled||!GetEnvironmentVariableA("BZ_SR_HINT",hints,sizeof hints))return true;
@@ -22,6 +24,21 @@ struct LiveSdk
         sampleUpload.buffer->Unmap(0,nullptr);
         CopyBetween(sample,sampleUpload,true);
         Barrier(sample,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if(!strcmp(hints,"matte")){
+            // Albedo must be distinct from scene colour. Give the rough half
+            // of the frame independent texture evidence for the FP8 curve.
+            albedo=MakeTexture(DXGI_FORMAT_R8G8B8A8_UNORM,w,h,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_COPY_DEST);
+            if(!albedo||!MakeStaging(albedo,D3D12_HEAP_TYPE_UPLOAD,&albedoUpload))return false;
+            if(FAILED(albedoUpload.buffer->Map(0,nullptr,reinterpret_cast<void**>(&mapped))))return false;
+            const auto& fp=albedoUpload.footprint;
+            for(unsigned y=0;y<h;++y){
+                auto* p=reinterpret_cast<uint32_t*>(mapped+fp.Offset+UINT64(y)*fp.Footprint.RowPitch);
+                for(unsigned x=0;x<w;++x)p[x]=((x+y)/3)%2?0xff4765ab:0xff192337;
+            }
+            albedoUpload.buffer->Unmap(0,nullptr);
+            CopyBetween(albedo,albedoUpload,true);
+            Barrier(albedo,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
         return true;
     }
     HMODULE interposer{};
@@ -137,6 +154,12 @@ struct LiveSdk
             const auto type=!strcmp(hints,"fx")?sl::kBufferTypeParticleHint:sl::kBufferTypeRoughness;
             sl::Extent region{0,0,!strcmp(hints,"wrong")?w/2:w,h};
             sl::ResourceTag extra{&guide,type,sl::eValidUntilEvaluate,&region};
+            if(albedo){
+                sl::Resource diffuse(tex,albedo,read);
+                sl::ResourceTag tagAlbedo{&diffuse,sl::kBufferTypeAlbedo,sl::eValidUntilEvaluate,&region};
+                const sl::BaseStructure* pair[]={&view,&extra,&tagAlbedo};
+                return check("SR with material",evaluate(sl::kFeatureDLSS,*token,pair,3,g.list));
+            }
             const sl::BaseStructure* withGuide[]={&view,&extra};
             return check("SR with hint",evaluate(sl::kFeatureDLSS,*token,withGuide,2,g.list));
         }
@@ -149,6 +172,8 @@ struct LiveSdk
         check("shutdown",shutdown());
         if(sampleUpload.buffer)sampleUpload.buffer->Release();
         if(sample)sample->Release();
+        if(albedoUpload.buffer)albedoUpload.buffer->Release();
+        if(albedo)albedo->Release();
         return !failed;
     }
 } sdk;

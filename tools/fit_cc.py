@@ -1,0 +1,120 @@
+"""Fit only the structural response of 310.9.16.0 CC Small FP8.
+
+Prepare atlases with --prepare <capture directory>, sweep each directory with
+nrprobe --preset 2 --size 1536x1152 --response-dir <directory>, then run
+this tool without --prepare. The report contains aggregate statistics only.
+"""
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+
+from atlas import BASE, CHECK, GRID, H, TRAIN, W, build
+from response import cache
+
+# A new PRAGMATA frame and disjoint regions of the first Witcher frame.
+# Keep these measurements out of the selection and eligibility functions.
+CONFIRM = [(game, index, x, y) for game, index in [('wt', 1), ('pg', 1)]
+           for y in (600, 1540) for x in (650, 1900, 3140)]
+SETS = {'fit': TRAIN, 'holdout': CHECK, 'confirm': CONFIRM}
+KNOTS = [.70, .91, 1., 1.18, 1.4]
+# Nearest sampled G at each knot for a mirror or a diffuse surface. Compare
+# only masks with the same R and G. Neither is modified by the runtime table.
+TONE = [.84375, .9375, 1., 1.0625, 1.125]
+TARGET = [-1.05, -.55, 0, .64, .9, -.84, -.40, 0, 1.25, 1.10]
+
+
+def read(lab, name):
+    if (lab / name / 'response.txt').read_text().split() != [
+            '310.9.16.0', '2', str(W), str(H), str(len(GRID))]:
+        raise ValueError(f'{name}: expected a complete 310.9.16.0 CC Small FP8 sweep')
+    groups, metrics, _ = cache(name, lab)
+    rows = []
+    for i in range(10):
+        # Do not borrow data across texture levels, even for an empty class.
+        sample = metrics[:, groups == i, :7]
+        n = sample.shape[1]
+        mean = None
+        if n:
+            low, high = np.percentile(sample, [5, 95], axis=1, keepdims=True)
+            mean = np.clip(sample, low, high).mean(axis=1)
+        rows.append((n, mean))
+    return rows
+
+
+def choose(i, fit):
+    r, g, b = np.asarray(GRID[:-1]).T
+    nominal = KNOTS[i % 5]
+    candidates = (r == 1) & (g == TONE[i % 5])
+    base = int(np.argmin(np.where(candidates, abs(b - nominal), np.inf)))
+    if not TARGET[i] or fit[0] < 32:
+        return base, base
+    # Keep the direction of the analytic control. Limit displacement from
+    # the measured baseline and penalize unsupported edges and colour drift.
+    candidates &= ((b - 1) * TARGET[i] > 0) & (abs(b - nominal) <= .25)
+    aligned, hf, mf, drift, noise, chroma, clip = fit[1].T
+    target = TARGET[i]
+    loss = (.53 * abs(aligned - .85 * target) + .47 * abs(hf - target)
+            + .17 * abs(mf - .4 * target) + .065 * drift + .45 * noise
+            + .045 * chroma + .65 * clip)
+    return base, int(np.argmin(np.where(candidates, loss, np.inf)))
+
+
+def eligible(i, row, base, chosen):
+    n, data = row
+    if n < 24 or chosen == base:
+        return False
+    new, old = data[chosen], data[base]
+    return bool(new[0] * TARGET[i] > 0 and new[1] * TARGET[i] > 0
+                and new[3] < old[3] and new[4] <= old[4] + .01 and new[6] <= old[6] + .001)
+
+
+def fit_table(lab):
+    fit = read(lab, 'fit')
+    options = [choose(i, row) for i, row in enumerate(fit)]
+    check = read(lab, 'holdout')
+    # Only temper positive structural overshoot on texture-rich diffuse
+    # surfaces. Never weaken protection or extrapolate across missing classes.
+    use = [i in (8, 9) and all(eligible(i, group[i], *pair) for group in (fit, check))
+           for i, pair in enumerate(options)]
+    values = [GRID[pair[1]][2] if use[i] else KNOTS[i % 5] for i, pair in enumerate(options)]
+    if not all(a <= b for chunk in (values[:5], values[5:]) for a, b in zip(chunk, chunk[1:])):
+        raise ValueError('response must be monotonic')
+    confirm = read(lab, 'confirm')
+    report = {'model': 'CC Small FP8 310.9.16.0', 'tiles': SETS, 'frames_per_setting': 8,
+              'settings': len(GRID), 'metrics': ['aligned %', 'high band %', 'mid band %',
+              'block drift x255', 'unsupported HF x255', 'red-blue drift x255', 'new clipped %'],
+              'method': 'Static game crops, constant masks, zero motion. Fit chooses B, holdout screens, '
+                        'confirm measures separately. Baseline is nearest grid knot, not gameplay or quality ground truth.',
+              'rows': []}
+    for i, (base, chosen) in enumerate(options):
+        record = {'class': i, 'baseline': GRID[base], 'candidate': GRID[chosen], 'enabled': use[i]}
+        for group, name in zip((fit, check, confirm), SETS):
+            n, data = group[i]
+            record[name] = {'blocks': n}
+            if n:
+                record[name].update({k: data[j].round(6).tolist() for k, j in
+                                     [('baseline', base), ('candidate', chosen)]})
+        report['rows'].append(record)
+        print(i, 'B', KNOTS[i % 5], '->', values[i], record['confirm'])
+    if not all(use[8:]) or not (1 < values[8] < KNOTS[3] and values[9] < KNOTS[4]):
+        raise ValueError('insufficient support for the two diffuse knots')
+    shader = ('// Generated by tools/fit_cc.py. Textured diffuse B at 1.18 and 1.40.\n'
+              f'static const float2 kCCMatte = float2({values[8]:.6f}, {values[9]:.6f});\n')
+    (BASE / 'src/cc_response.hlsli').write_text(shader, encoding='ascii')
+    (BASE / 'docs/cc-response.json').write_text(json.dumps(report, indent=2) + '\n', encoding='ascii')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--lab', type=Path, default=BASE / 'lab/cc')
+    parser.add_argument('--prepare', type=Path)
+    args = parser.parse_args()
+    if args.prepare:
+        for key, tiles in SETS.items():
+            if (args.lab / key).exists():
+                raise FileExistsError(args.lab / key)
+            build(args.prepare, key, tiles, args.lab)
+    else:
+        fit_table(args.lab)

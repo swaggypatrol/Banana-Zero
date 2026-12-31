@@ -16,8 +16,8 @@ def bands(y):
     a=uniform_filter(y,3)
     b=uniform_filter(y,13)
     return y-a,a-b
-def parse(name):
-    p=LAB/name
+def parse(name,lab=LAB):
+    p=lab/name
     base=np.fromfile(p/'frame.rgba16','<f2').reshape(H,W,4)[:,:,:3].astype('f4')
     S=areas(np.fromfile(p/'strata.f32','f4').reshape(H,W))
     l=lum(base)
@@ -71,13 +71,20 @@ def summarize(group,results,bright):
         v=np.clip(a,np.percentile(a,5,axis=1,keepdims=True),np.percentile(a,95,axis=1,keepdims=True))
         data.append((int(use.sum()),v.mean(axis=1)))
     return data
-def cache(k):
-    path=LAB/(k+'-metrics.npz')
-    code=''.join(hashlib.sha256((LAB/k/f).read_bytes()).hexdigest() for f in ['frame.rgba16','strata.f32','settings.txt','test1.rgb16','test58.rgb16'])
+def cache(k,lab=LAB):
+    path=lab/(k+'-metrics.npz')
+    if not np.array_equal(np.loadtxt(lab/k/'settings.txt'),GRID):
+        raise ValueError('response grid mismatch')
+    # The two neutral frames are deliberately identical across sweeps.
+    # Key every measurement, including the non-neutral controls in between.
+    digest=hashlib.sha256(Path(__file__).read_bytes())
+    for name in ['frame.rgba16','strata.f32','settings.txt']+[f'test{i+1}.rgb16' for i in range(len(GRID))]:
+        digest.update((lab/k/name).read_bytes())
+    code=digest.hexdigest()
     if path.exists():
         f=np.load(path)
         if f['hash'].item()==code:return [f[n] for n in ['strata','metrics','bright']]
-    x=parse(k)
+    x=parse(k,lab)
     np.savez(path,hash=code,strata=x[0],metrics=x[1],bright=x[2])
     return x
 if __name__=='__main__':

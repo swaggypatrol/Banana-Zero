@@ -16,35 +16,41 @@ bool Native(const void* p)
     return VirtualQuery(p,&info,sizeof(info)) && info.AllocationBase==systemDxgi;
 }
 
-// One native implementation per slot. A skipped observer only reduces
-// available evidence. All factory calls still return the original HRESULT.
+// A skipped observer only reduces available evidence. A distinct entry
+// point per implementation always dispatches to its own original function.
 template<unsigned Slot,typename Fn> struct Method
 {
-    inline static std::atomic<Fn> original{};
-    static void Observe(void** table, Fn observer)
+    inline static DisplayTargets<Fn> targets{};
+    static void Observe(void** table, const Fn (&observers)[DisplayTargets<Fn>::capacity])
     {
-        if (original.load() || !Native(table) || !Native(table[Slot])) return;
-        HMODULE self{};
-        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                                reinterpret_cast<LPCWSTR>(observer),&self)) return;
+        if (!Native(table) || !Native(table+Slot)) return;
+        static const bool pinned=[] {
+            HMODULE self{};
+            return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                      reinterpret_cast<LPCWSTR>(&Native),&self)!=FALSE;
+        }();
+        if (!pinned) return;
+        // Read the function pointer under the same lock as our other installs.
+        // The compare-exchange below still defers to outside writers.
         AcquireSRWLockExclusive(&installLock);
         void** slot=table+Slot;
         void* prior=*slot;
-        DWORD saved{},ignored{};
-        if (!original.load() && Native(prior) && VirtualProtect(slot,sizeof(void*),PAGE_READWRITE,&saved))
-        {
-            original.store(reinterpret_cast<Fn>(prior));
-            InterlockedCompareExchangePointer(slot,reinterpret_cast<void*>(observer),prior);
+        if (Native(prior)) targets.Attach(table,reinterpret_cast<Fn>(prior),[&](unsigned i) {
+            DWORD saved{},ignored{};
+            if (!VirtualProtect(slot,sizeof(void*),PAGE_READWRITE,&saved)) return false;
+            const auto seen=InterlockedCompareExchangePointer(slot,reinterpret_cast<void*>(observers[i]),prior);
             VirtualProtect(slot,sizeof(void*),saved,&ignored);
-        }
+            return seen==prior;
+        });
         ReleaseSRWLockExclusive(&installLock);
     }
 };
 
 using SetSpace = Method<38,HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain3*,DXGI_COLOR_SPACE_TYPE)>;
+template<unsigned Index>
 HRESULT STDMETHODCALLTYPE Set(IDXGISwapChain3* chain, DXGI_COLOR_SPACE_TYPE space)
 {
-    const HRESULT hr=SetSpace::original.load()(chain,space);
+    const HRESULT hr=SetSpace::targets.original[Index].load()(chain,space);
     if (SUCCEEDED(hr))
     {
         DXGI_COLOR_SPACE_TYPE old{};
@@ -60,11 +66,11 @@ HRESULT STDMETHODCALLTYPE Set(IDXGISwapChain3* chain, DXGI_COLOR_SPACE_TYPE spac
 }
 void Chain(IDXGISwapChain* raw)
 {
-    if (SetSpace::original.load() || !raw) return;
+    if (!raw) return;
     IDXGISwapChain3* chain{};
     if (SUCCEEDED(raw->QueryInterface(IID_PPV_ARGS(&chain))) && chain)
     {
-        SetSpace::Observe(*reinterpret_cast<void***>(chain),&Set);
+        SetSpace::Observe(*reinterpret_cast<void***>(chain),{Set<0>,Set<1>,Set<2>,Set<3>});
         chain->Release();
     }
 }
@@ -72,17 +78,18 @@ void Chain(IDXGISwapChain* raw)
 template<unsigned Slot,typename Factory,typename ChainType,typename... Args>
 struct Creation : Method<Slot,HRESULT(STDMETHODCALLTYPE*)(Factory*,IUnknown*,Args...,ChainType**)>
 {
+    template<unsigned Index>
     static HRESULT STDMETHODCALLTYPE Call(Factory* f,IUnknown* q,Args... args,ChainType** out)
     {
-        const HRESULT hr=Creation::original.load()(f,q,args...,out);
+        const HRESULT hr=Creation::targets.original[Index].load()(f,q,args...,out);
         if (SUCCEEDED(hr) && out) Chain(*out);
         return hr;
     }
-    static void Install(void** table) { Creation::Observe(table,&Call); }
+    static void Install(void** table) { Creation::Observe(table,{Call<0>,Call<1>,Call<2>,Call<3>}); }
 };
 HRESULT Factory(HRESULT hr,void** out)
 {
-    if (FAILED(hr) || !out || !*out || SetSpace::original.load()) return hr;
+    if (FAILED(hr) || !out || !*out) return hr;
     IDXGIFactory2* f{};
     if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&f))) && f)
     {

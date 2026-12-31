@@ -43,8 +43,19 @@ bool ResponseSweep(const Model& model,void* handle,NVSDK_NGX_Parameter* block,co
         ok=fwrite(data.data(),2,rgb.size(),dst)==rgb.size();
         if(fclose(dst)!=0)ok=false;
     }
+    if (ferror(cfg) || !feof(cfg)) ok = false;
     if(mask)mask->Release();
     fclose(cfg);
+    if (ok && index)
+    {
+        // Written last. A partial or mixed-preset sweep must never be fitted.
+        FILE* stamp=nullptr;
+        if (_wfopen_s(&stamp,(dir+L"\\response.txt").c_str(),L"wx") || !stamp) return false;
+        const auto& caps=g_modelCapabilities;
+        ok = fprintf(stamp,"%u.%u.%u.%u %u %u %u %u\n",caps.major,caps.minor,caps.build,caps.revision,
+                     caps.ResolvePreset(ModelRequestedPreset(g_requestedModel)), w, h, index)>0;
+        if(fclose(stamp)!=0) ok=false;
+    }
     Say("response: %u eight-frame evaluations, status %d",index,int(ok));
     return ok && index>0;
 }

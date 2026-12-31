@@ -294,9 +294,11 @@ lighting independently.
   A partial set can still influence the estimate.
 - Where the game identifies them, reflections, refraction, transparency, particles, emission, subsurface
   scattering, fog and out-of-focus regions can receive gentler adjustments. This does not identify objects.
-- HT preset 1 on 310.9.16.0 uses a [measured response table](docs/ht-response.json). Twelve static crops
-  informed the table and twelve were held out. These are proxy measurements, with no quality ground truth.
-  Other supported models use analytic rules. The plug-in does not train or ship model weights.
+- On 310.9.16.0, HT uses its [measured response table](docs/ht-response.json). CC Small FP8, including
+  the DLL default, has a [separate curve](docs/cc-response.json) for texture-rich matte surfaces. It
+  trades some added contrast for smaller shifts in average brightness. **FP8 matte** requires diffuse
+  and roughness data. Without those inputs the analytic rules apply. These measurements use static
+  crops and do not establish a visual preference. The plug-in does not train or ship model weights.
 
 #### Display stage and second pass
 
@@ -316,6 +318,10 @@ declaration. A 10-bit texture alone is ambiguous. A matching 8-bit or FP16 prese
 its SDR or scRGB default. An incompatible declaration disqualifies the late pass. Choose **SR/RR**
 to pin the early path, or **HDR10**, **scRGB** or **SDR** to supply a known transfer if discovery fails.
 These overrides still require valid guides and a verified target. Right-click the selector to reset it.
+
+On the late HDR10 and scRGB paths, textured colours beyond Rec.709 can retain NR luminance detail
+on the original colour. Flat patches and protected highlights stay with the game. This uses the
+existing model input. It adds no automatic white balance and no additional model pass.
 
 If a write point disappears after SR/RR, that frame can pass through unchanged. The next evaluation
 tries the next eligible path. An interrupted active route waits 90 rendered frames before reuse.
@@ -561,6 +567,8 @@ Set `BZ_VERIFY_AUTO=1` for automatic stage selection. The UI suite also changes 
 tags during playback. The late suite covers 10-bit SDR, missing transfer and a live PQ-to-SDR switch.
 Set `BZ_VERIFY_LENS=1` for a separate run of `tests/replay_late.py` with zero, changing, missing,
 incompatible and separately submitted lens fields. Combine it with `BZ_VERIFY_DUAL=1` for two passes.
+For the 310.9.16.0 default weights, run `tests/replay_adaptive.py --cut --cc` with
+`BZ_VERIFY_MATERIAL=1` to check complete and partial material inputs and local scale changes.
 The offline table tools take local captures and write measurement data under `lab/`.
 
 ### Regenerating the export stubs
