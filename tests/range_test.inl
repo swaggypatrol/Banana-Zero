@@ -24,7 +24,7 @@ void TestMatchRange(const Format& format, bool linear)
     Say("range: %s, %s", format.name, linear ? "linear HDR" : "display SDR");
     constexpr UINT w = 384, h = 144;
     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    constexpr UINT64 bytes = NR_STABILITY_BYTES + NR_WHITE_BYTES;
+    constexpr UINT64 bytes = NR_STABILITY_BYTES + NR_RANGE_BYTES;
     const auto original = [](UINT x) { return std::exp2(-7.0f + 6.0f * x / float(w-1)); };
     Scene s = MakeSceneOf(format, w, h, 4, [&](UINT x, UINT) {
         const float y = linear ? original(x) : ref::SrgbEncode1(original(x));
@@ -35,7 +35,6 @@ void TestMatchRange(const Format& format, bool linear)
     u.whiteScale = 1.0f;
     u.outputMode = OutputMode::PurePlus;
     u.stability = ExposureStability::Off;
-    u.highlightProtection = 0;
     u.knobs.shoulder = .7f;
     const auto proxy = EncodeAndReadProxy(s, u);
     const auto changed = [](UINT x) { return std::exp2(-7.6f + 7.0f * x / float(w-1)); };
@@ -53,11 +52,8 @@ void TestMatchRange(const Format& format, bool linear)
         Barrier(s.proxy, uav, srv);
         const auto table = Table({}, {s.model, kHalf.dxgi}, {s.proxy, kHalf.dxgi}, {}, OutputView(s), buf, bytes);
         auto c = Constants(s, u, NR_MODE_COMPOSITE);
-        auto r = NrWhite::Probe(c);
-        r.mode = NR_MODE_RANGE_SAMPLE;
-        r.outWidth = NR_RANGE_COLS;
-        r.outHeight = NR_RANGE_ROWS;
-        Dispatch(g.nr, table, r, Groups(2 * r.outWidth, 8), Groups(r.outHeight, 8));
+        auto r = NrWhite::RangeProbe(c);
+        Dispatch(g.nr, table, r, Groups(2 * NrRangeCols(w), 8), Groups(NrRangeRows(h), 8));
         UavBarrier(s.output);
         UavBarrier(buf);
         r.mode = NR_STATS_RANGE;
@@ -95,11 +91,9 @@ void TestMatchRange(const Format& format, bool linear)
         {
             history[NR_REGION_GLOBAL/4 + 2] = reset;
             UploadBuffer(buf, history, uav);
-            auto r = NrWhite::Probe(Constants(s, u, NR_MODE_COMPOSITE));
+            auto r = NrWhite::RangeProbe(Constants(s, u, NR_MODE_COMPOSITE));
             r.mode = NR_STATS_RANGE;
             r.seconds = 1.0f / 60.0f;
-            r.outWidth = NR_RANGE_COLS;
-            r.outHeight = NR_RANGE_ROWS;
             const auto table = Table({}, {}, {}, {}, {}, buf, bytes);
             Dispatch(g.stats, table, r, 1, 1);
             UavBarrier(buf);
@@ -133,6 +127,26 @@ void TestMatchRange(const Format& format, bool linear)
         Check(x == 191 ? (after * prior > 0 && std::abs(after - prior) < 0.045f) : std::abs(after) < .50f * std::abs(prior),
               "range: x=%u original NR %+.3f EV matched %+.3f EV", x, double(prior), double(after));
     }
+    // A one-pixel emitter cannot steer the trimmed fit, but it must still
+    // receive the per-pixel guard. Keep an ordinary lift in the same frame.
+    auto sparks = proxy;
+    Encode(kHalf, {1, 1, 1, 1}, sparks.data() + 40 * kHalf.bytes);
+    const float ordinary = ref::SrgbEncode1(.6f);
+    Encode(kHalf, {ordinary, ordinary, ordinary, 1}, sparks.data() + 379 * kHalf.bytes);
+    const auto without = RunComposite(s, u, sparks);
+    const auto with = run(sparks, false, false);
+    const auto brightness = [&](const auto& pixels, UINT x) {
+        const float r = decode(pixels, x).r;
+        return linear ? r : ref::SrgbDecode1(r);
+    };
+    const float peak = brightness(without, 40);
+    const float guard = brightness(with, 40);
+    const float knee = linear ? 1.0f : .72f;
+    const float expectedPeak = knee + (peak - knee) / (1.0f + (peak - knee) / (.2f * knee));
+    Check(peak > guard && std::abs(guard - expectedPeak) < .009f &&
+          brightness(with, 379) == brightness(without, 379) &&
+          decode(with, 40).a == s.Frame(40, 0).a,
+          "range: isolated peak %.4f -> %.4f, normal NR lift intact (%s)", peak, guard, format.name);
     const auto flat = Encode(std::vector<Pixel>(w*h, Pixel{.5f,.5f,.5f,1}));
     const auto invalid = run(flat, false, true);
     const float expected = linear ? ref::SrgbDecode1(.5f) : .5f;

@@ -34,7 +34,6 @@ void MenuDraw();
 // changed; the close is the panel's own button (the file is written if due, the frame unfrozen).
 struct MenuModel;
 MenuModel& MenuModelLocked();
-void MenuCheckWhiteTimeoutLocked();
 void MenuCommitLocked(const char* why);
 void MenuCloseLocked();
 

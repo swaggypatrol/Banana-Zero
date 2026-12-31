@@ -21,7 +21,6 @@ void MenuModelInit(MenuModel* m, const Settings& current)
     m->generation = current.generation;
     m->abOff = false;
     m->dirty = false;
-    m->whiteStatus = NrWhite::State::Idle;
     m->lastCommitAt = 0.0;
 }
 

@@ -323,15 +323,6 @@ struct Buffer
     uint64_t size = 0;
 };
 
-struct WhiteProbe
-{
-    Buffer read;
-    unsigned generation{}, frame{}, width{}, height{}, flags{};
-    uint64_t recording{}, owner{};
-    bool pending{};
-};
-WhiteProbe whiteProbe;
-
 // A feature and the resources its recorded commands may still reference, released once the recording after the one
 // it was retired in has landed (Landed).
 struct Parked
@@ -1608,49 +1599,12 @@ bool EnsureLighting()
         return true;
     if (g_nr.lightingFailed)
         return false;
-    if (MakeBuffer(&g_nr.lighting, D3D12_HEAP_TYPE_DEFAULT, NR_STABILITY_BYTES + NR_WHITE_BYTES,
-                   "Adaptive history and highlight samples"))
+    if (MakeBuffer(&g_nr.lighting, D3D12_HEAP_TYPE_DEFAULT, NR_STABILITY_BYTES + NR_RANGE_BYTES,
+                   "Adaptive history and range samples"))
         return true;
     g_nr.lightingFailed = true;
     Log("NR: no lighting history buffer, bypassing Adaptive");
     return false;
-}
-
-// Under the render lock. No CPU/GPU wait. Do not reuse a cancelled request's
-// readback until its own command list has finished. The menu owns publication.
-bool WantWhiteProbe(const Settings& s, const NrConstants& c)
-{
-    auto& w = whiteProbe;
-    if (w.pending)
-    {
-        if (!Landed(w.recording)) return false;
-        w.pending = false;
-        if (s.autoWhites && w.generation == s.generation)
-        {
-            const auto* data = reinterpret_cast<const uint32_t*>(w.read.mapped);
-            const unsigned space = NR_FLAG_LINEAR_HDR | NR_FLAG_LATE_HDR | NR_FLAG_UI_NATIVE;
-            if (w.owner != g_nr.sourceId.load() || c.width != w.width || c.height != w.height ||
-                (c.flags & space) != w.flags || data[0] != w.frame || (data[3] & space) != w.flags ||
-                data[1] != NrWhiteCols(w.width) || data[2] != NrWhiteRows(w.height))
-                NrWhite::Submit(w.generation, { NrWhite::State::Unavailable, 0 });
-            else
-            {
-                const auto r = NrWhite::Measure(data + NR_WHITE_HEADER / 4, data[1] * data[2], data[3]);
-                Log("Auto whites: request=%u frame=%u flags=0x%x usable=%u lifted=%u hot=%u flat=%u "
-                    "shoulder=%.3f state=%u protection=%u", w.generation, w.frame, w.flags,
-                    r.valid, r.lifted, r.hot, r.flat, double(r.shoulder), unsigned(r.result.state), r.result.percent);
-                NrWhite::Submit(w.generation, r.result);
-            }
-        }
-    }
-    if (!s.autoWhites || NrWhite::Poll(s.generation).state != NrWhite::State::Idle) return false;
-    if (!g_nr.markers.resource || c.width < 2 || !c.height || !EnsureLighting() ||
-        (!w.read.resource && !MakeBuffer(&w.read, D3D12_HEAP_TYPE_READBACK, NR_WHITE_BYTES, "highlight readback")))
-    {
-        NrWhite::Submit(s.generation, { NrWhite::State::Unavailable, 0 });
-        return false;
-    }
-    return true;
 }
 
 // The scene meter's texture and histogram. Should they fail, WhiteSource scene falls back to the game's exposure.
@@ -2433,7 +2387,6 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     NrConstants constants = FrameConstants(f, s, source, frameIndex, modelWidth, modelHeight);
     if(ui)constants.flags|=NR_FLAG_UI_NATIVE|(ui->red?NR_FLAG_UI_RED:0u);
     const bool stabilize = s.adaptive && constants.detail > 0.0f && EnsureLighting();
-    const bool sampleWhites = WantWhiteProbe(s, constants);
     if (stabilize)
         constants.flags |= NR_FLAG_STABILIZE | NR_FLAG_STABLE_SCENE;
     ID3D12Resource* exposure = nullptr;
@@ -2517,7 +2470,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     const View modelV = { g_nr.modelOutput.resource, g_nr.modelOutput.format };
     const View depthV = { f.depth, depthView, true };
     const Buffer* const statsBuffer = stats ? &g_nr.stats : nullptr;
-    const Buffer* const lightingBuffer = stabilize || sampleWhites ? &g_nr.lighting : nullptr;
+    const Buffer* const lightingBuffer = stabilize ? &g_nr.lighting : nullptr;
     WriteTable(encodeTable, { frameView, none, none, exposureV, none, none, none }, proxyV, statsBuffer);
     if (stats)
         WriteTable(gainTable, { none, modelV, proxyV, none, none, none, none }, none, statsBuffer);
@@ -2901,15 +2854,12 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
 #endif
         if (stabilize && s.matchRange && !scaled && f.width >= 32 && f.height >= 16)
         {
-            // Use the same pre-protection scene as Auto whites. Reuse its
-            // scratch only before the one-shot measurement is recorded.
-            auto r = NrWhite::Probe(constants);
-            r.mode = NR_MODE_RANGE_SAMPLE;
-            r.splitX = 0; // the divider must never influence the curve
+            // Measure the same scene as the composite, including pass weights,
+            // without the split, grade or any writes to the companion image.
+            auto r = NrWhite::RangeProbe(constants);
             r.seconds = rangeSeconds;
-            r.outWidth = Min(NR_RANGE_COLS, f.width / 2u);
-            r.outHeight = Min(NR_RANGE_ROWS, f.height);
-            Dispatch(list, g_nr.pipeline, finalTable, r, Groups(2 * r.outWidth, 8), Groups(r.outHeight, 8));
+            const unsigned cols = NrRangeCols(f.width), rows = NrRangeRows(f.height);
+            Dispatch(list, g_nr.pipeline, finalTable, r, Groups(2 * cols, 8), Groups(rows, 8));
             UavBarrier(&barriers[0], g_nr.lighting.resource);
             UavBarrier(&barriers[1], f.output);
             list->ResourceBarrier(2, barriers);
@@ -2917,25 +2867,6 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
             Dispatch(list, g_nr.statsPipeline, finalTable, r, 1, 1);
             list->ResourceBarrier(1, barriers);
             constants.reserved |= NR_MATCH_RANGE;
-        }
-        if (sampleWhites)
-        {
-            auto& w = whiteProbe;
-            const auto probe = NrWhite::Probe(constants);
-            const unsigned cols = NrWhiteCols(probe.width), rows = NrWhiteRows(probe.height);
-            Dispatch(list, g_nr.pipeline, finalTable, probe, Groups(2 * cols, 8), Groups(rows, 8));
-            UavBarrier(&barriers[0], f.output);
-            list->ResourceBarrier(1, barriers);
-            CopyOut(list, g_nr.lighting, w.read, 0, NR_STABILITY_BYTES,
-                    NR_WHITE_HEADER + 16ull * cols * rows, true);
-            w.generation = s.generation;
-            w.frame = probe.frame;
-            w.width = f.width;
-            w.height = f.height;
-            w.flags = probe.flags & (NR_FLAG_LINEAR_HDR | NR_FLAG_LATE_HDR | NR_FLAG_UI_NATIVE);
-            w.recording = g_nr.recordings;
-            w.owner = g_nr.sourceId.load();
-            w.pending = true;
         }
         Dispatch(list, g_nr.pipeline, finalTable, constants, groupsX, groupsY);
         if (layered)
@@ -4000,8 +3931,6 @@ unsigned ReleaseEverything()
 // keeps its buffers: they are left allocated for the rest of the process rather than pulled from under it.
 void ReleaseBuffers()
 {
-    DropBuffer(&whiteProbe.read);
-    whiteProbe = {};
     DropBuffer(&g_nr.lighting);
     DropBuffer(&g_nr.meter);
     DropBuffer(&g_nr.stats);

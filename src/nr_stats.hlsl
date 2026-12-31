@@ -784,11 +784,12 @@ void ResolveRange(uint gi)
     for (uint i = gi; i < NR_HIST_BINS * 2; i += 256) sHist[i] = 0;
     if (gi == 0) sCount[0] = 0;
     GroupMemoryBarrierWithGroupSync();
-    const uint count = 2 * g.outWidth * g.outHeight;
+    const uint2 grid = uint2(NrRangeCols(g.width), NrRangeRows(g.height));
+    const uint count = 2 * grid.x * grid.y;
     uint usable = 0;
     [loop] for (uint j = gi; j < count; j += 256)
     {
-        const float2 pair = asfloat(gStats.Load2(NR_STABILITY_BYTES + NR_WHITE_HEADER + j * 8));
+        const float2 pair = asfloat(gStats.Load2(NR_STABILITY_BYTES + NR_RANGE_HEADER + j * 8));
         if (!all(isfinite(pair))) continue;
         const uint2 k = uint2(clamp(floor((pair - NR_HIST_EV_MIN) * NR_HIST_PER_EV), 0, NR_HIST_BINS - 1));
         InterlockedAdd(sHist[k.x], 1u);
@@ -801,7 +802,7 @@ void ResolveRange(uint gi)
     const uint n = sCount[0];
     const uint4 stamp = gStats.Load4(NR_STABILITY_BYTES);
     const uint4 prior = gStats.Load4(NR_RANGE_OFFSET);
-    if (n < max(256u, count / 3) || any(stamp.xyz != uint3(g.frame, g.outWidth, g.outHeight)))
+    if (n < max(256u, count / 3) || any(stamp.xyz != uint3(g.frame, grid)))
     {
         gStats.Store4(NR_RANGE_OFFSET, 0u);
         return;
@@ -818,14 +819,23 @@ void ResolveRange(uint gi)
     const float4 delta = ref - nr;
     float4 bias = clamp(delta * smoothstep(0.035, 0.14, abs(delta)) *
                        float4(0.85, 0.18, 0.74, 0.90), -0.95, 0.95);
+    // A small emitter must not set the adaptation of the whole image.
+    // Use the game's trimmed upper tail, bounded in working-white units.
+    const bool hdr = (g.flags & NR_FLAG_LINEAR_HDR) != 0;
+    float tail = clamp(exp2(ref.w), hdr ? 1.0 : 0.72, hdr ? 2.0 : 0.82);
     const uint4 scene = gStats.Load4(NR_REGION_GLOBAL);
     if (prior.x == g.frame - 1 && prior.y == g.flags && g.seconds > 0 && g.seconds <= 0.2 &&
         scene.w == g.frame && !scene.z)
     {
         const float4 old = asfloat(gStats.Load4(NR_RANGE_OFFSET + 32));
         const float4 oldKnots = asfloat(gStats.Load4(NR_RANGE_OFFSET + 16));
-        if (all(isfinite(old)) && all(abs(old) <= 1.0) && all(abs(nr - oldKnots) < 1.25))
-            bias = lerp(bias, old, exp(-g.seconds / 0.22));
+        if (prior.w == 1u && all(isfinite(old)) && all(abs(old) <= 1.0) && all(abs(nr - oldKnots) < 1.25))
+        {
+            const float retain = exp(-g.seconds / 0.22);
+            bias = lerp(bias, old, retain);
+            const float lastTail = asfloat(prior.z);
+            if (lastTail >= 0.72 && lastTail <= 2.0) tail = lerp(tail, lastTail, retain);
+        }
     }
     // Bounded correction differences preserve ordering even if adjacent
     // percentiles coincide. Smoothstep's maximum derivative is 1.5.
@@ -835,7 +845,7 @@ void ResolveRange(uint gi)
     bias.w = clamp(bias.w, bias.z - limit.z, bias.z + limit.z);
     gStats.Store4(NR_RANGE_OFFSET + 16, asuint(nr));
     gStats.Store4(NR_RANGE_OFFSET + 32, asuint(bias));
-    gStats.Store4(NR_RANGE_OFFSET, uint4(g.frame, g.flags, n, 1u));
+    gStats.Store4(NR_RANGE_OFFSET, uint4(g.frame, g.flags, asuint(tail), 1u));
 }
 
 [numthreads(16, 16, 1)]

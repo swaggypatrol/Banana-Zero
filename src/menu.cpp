@@ -108,38 +108,16 @@ void RequestWrite(const Settings& s)
 // Under g_lock. Publishes the draft and logs what changed.
 void CommitLocked(const char* why)
 {
-    // A user edit supersedes a pending reading. A cancelled generation can
-    // never overwrite a later slider drag, A/B toggle or file reload.
-    g_model.whiteStatus = NrWhite::State::Idle;
-    if (g_model.published.autoWhites)
-        g_model.draft.autoWhites = false;
     if (!g_model.open || g_model.abOff || !g_model.draft.enabled || g_model.draft.detailStrength <= 0.0f)
-        g_model.draft.autoWhites = g_model.draft.showSky = false;
+        g_model.draft.showSky = false;
     const Settings before = g_model.published;
     const Settings after = MenuModelCommit(&g_model, LogClock(), &SettingsPublish);
     char diff[512];
     SettingsDiff(before, after, diff, sizeof diff);
-    if (!diff[0] && before.autoWhites != after.autoWhites)
-        Log("menu: auto whites %s (settings #%u)", after.autoWhites ? "requested" : "ended", after.generation);
-    else if (!diff[0] && before.showSky != after.showSky)
+    if (!diff[0] && before.showSky != after.showSky)
         Log("menu: sky overlay %s", after.showSky ? "on" : "off");
     else
         Log("menu%s%s: %s", why != nullptr ? " " : "", why != nullptr ? why : "", diff[0] != '\0' ? diff : "no change");
-}
-
-constexpr double kWhiteTimeout = 5.0;
-
-void ReadWhiteResult(double now)
-{
-    if (!g_model.draft.autoWhites) return;
-    const auto result = now - g_model.lastCommitAt >= kWhiteTimeout
-        ? NrWhite::Result{ NrWhite::State::Timeout, 0 } : NrWhite::Poll(g_model.generation);
-    if (result.state == NrWhite::State::Idle) return;
-    if (result.state == NrWhite::State::Applied)
-        g_model.draft.highlightProtection = float(result.percent);
-    g_model.draft.autoWhites = false;
-    CommitLocked("auto whites");
-    g_model.whiteStatus = result.state;
 }
 
 // A slider being dragged: each step is published as it happens and the drag is logged once, when it ends.
@@ -173,7 +151,7 @@ void SetOpenLocked(bool open, ID3D12GraphicsCommandList* list)
         MenuPanelCancelInput();
         OverlayClose();
         FreezeRequest(false); // a frozen frame never outlives the menu: it would look like a hang
-        if (g_model.draft.showSky || g_model.draft.autoWhites)
+        if (g_model.draft.showSky)
             CommitLocked("test overlay off with the menu");
         if (MenuModelWriteDue(g_model, LogClock()))
         {
@@ -219,18 +197,6 @@ void MenuOnEvaluate(ID3D12GraphicsCommandList* list)
     else if (MenuModelSync(&g_model, current))
         Log("menu: the file was read again, the menu follows it");
 
-#ifdef BZ_CAPTURE
-    // Exercise the same publication, readback and INI writer in the headless nrhost.
-    // No environment trigger or test code in the shipping DLL.
-    static unsigned evals{};
-    if (++evals == 48 && !g_model.open && GetEnvironmentVariableW(L"BZ_TEST_AUTO_WHITES", nullptr, 0))
-    {
-        g_model.draft.autoWhites = true;
-        MenuModelCommit(&g_model, now, &SettingsPublish);
-    }
-#endif
-    ReadWhiteResult(now);
-
     const bool front = InFront();
     bool menuEdge = KeyEdgeUpdate(&g_menuEdge, front && KeyDown(g_model.draft.menuKey));
     bool toggleEdge = KeyEdgeUpdate(&g_toggleEdge, front && KeyDown(g_model.draft.toggleKey));
@@ -271,22 +237,11 @@ void MenuOnEvaluate(ID3D12GraphicsCommandList* list)
 
 MenuModel& MenuModelLocked() { return g_model; }
 
-// The game can still present the menu while paused without evaluating DLSS.
-// Expire the request here too so resuming cannot apply a different scene.
-void MenuCheckWhiteTimeoutLocked()
-{
-    if (!g_model.draft.autoWhites) return;
-    const double now = LogClock();
-    if (now - g_model.lastCommitAt >= kWhiteTimeout && SettingsCurrent().generation == g_model.generation)
-        ReadWhiteResult(now);
-}
 
 void MenuCommitLocked(const char* why) { CommitLocked(why); }
 
 void MenuDragStepLocked()
 {
-    g_model.draft.autoWhites = false;
-    g_model.whiteStatus = NrWhite::State::Idle;
     if (!g_dragging)
     {
         g_dragFrom = g_model.published;
@@ -359,7 +314,7 @@ void MenuBeforeCoreShutdown()
     if (g_inited)
     {
         g_model.open = false;
-        if (g_model.draft.autoWhites || g_model.draft.showSky)
+        if (g_model.draft.showSky)
             CommitLocked("test overlay off with the menu");
         if (g_model.dirty)
         {

@@ -12,9 +12,9 @@ gets one more go at that same frame, at display resolution, and the result goes 
 
 This is a hobby project and it would love some company. See [Help wanted](#help-wanted).
 
-**Upgrading to v0.4.1** · Close the game and replace both Banana-Zero DLLs together. Keep your own model
-and `dlssnr.ini`. To set **Protect whites** from a bright scene, open **Pure NR+** and click **Auto calibrate**.
-The result stays fixed until you move the slider or calibrate again. Existing settings still work.
+**Upgrading** · Close the game and replace both Banana-Zero DLLs together. Keep your own model
+and `dlssnr.ini`. **Pure NR+ → Match game range** now includes automatic protection for extreme NR peaks.
+The old highlight slider and separate calibration are retired.
 See the [中文调整指南](docs/Manual-Colour-zh.md) or [adaptive mask guide](#adaptive-material-mask).
 
 ## What's in the box
@@ -44,7 +44,7 @@ It is NVIDIA's and not ours to hand out, so you bring your own, the way you brin
 | New-model standalone tests | RTX 5090, driver 621.01, model 310.9.16.0, presets 1 and 2; see [compatibility notes](docs/DLSSNR_COMPATIBILITY.md) |
 | Frequency response | One frame in, the same frame out |
 | NR stage | After SR/RR by default. Optional verified Streamline scene before UI, or native UI correction |
-| Output | Full-resolution Pure NR+ with optional adaptive lighting and highlight protection |
+| Output | Full-resolution Pure NR+ with optional Adaptive lighting and range matching |
 
 ### Tested games
 
@@ -76,9 +76,9 @@ Like any good sub, placement matters.
 
 **Optional HDR10 example** · Only use this with HDR10 output and the 310.9.16.0 model. Back up your
 `dlssnr.ini` first. Copy `dlssnr.hdr10.example.ini` to `dlssnr.ini` to try HT, one pass, adaptive lighting,
-material guidance and 70% highlight protection. This example requests the late HDR10 stage and disables
+material guidance and game range matching. This example requests the late HDR10 stage and disables
 the startup square. Press `End` to check the active path. Leave the example alone for SDR or scRGB.
-A fresh installation uses the model's own preset, 50% highlight protection and the SR/RR stage.
+A fresh installation uses the model's own preset, game range matching and the SR/RR stage.
 
 ### RE Engine games and REFramework
 
@@ -132,7 +132,7 @@ Press **`End`**. The menu only opens while the game is actually running DLSS, so
 
 | Tab | Controls |
 |---|---|
-| **Pure NR+** | Adaptive lighting, sky, highlight protection and the three filters |
+| **Pure NR+** | Adaptive lighting, sky, Match game range and the three filters |
 | **Model** | Weights, style, strength, local adjustments, masks and the model's HDR input |
 | **Settings** | Shortcuts, interface, preview, diagnostics and full reset |
 
@@ -171,36 +171,12 @@ A game must first reach a successful D3D12 DLSS SR or RR evaluation to open the 
 ### Pure NR+
 
 This build always uses Pure NR+ at full resolution. It reads older files without asking for an output mode.
-To see the direct model result, turn off **Adaptive** and **Filters** and set **Protect whites** to 0%.
+To see the direct model result, turn off **Adaptive** and **Filters**.
 If an old file has disabled the pass with a zero detail strength, click **Restore NR output**.
 
 The direct path writes display-encoded RGB to an SDR target. For a linear HDR target it decodes sRGB and undoes
 the input shoulder and white-point scaling. A clipped peak has no unique inverse, so very bright lights can change
 substantially. The game can still apply its own post-processing.
-
-**Pure NR+** uses a smooth curve on the brightest linear RGB channel and scales all three channels together.
-The curve starts at 40% of the working white point in linear light. For an already brighter pixel, only
-the extra light above the original peak is compressed. Brighter peaks receive stronger protection. Below the threshold, with
-manual colour and exposure stability off, the result is identical to Pure NR. The curve samples no neighbouring pixels. It reduces
-contrast in highlights and cannot restore detail already clipped in the model's output.
-
-#### Calibrating added highlights in Pure NR+
-
-Keep your game's HDR calibration. Look at a representative scene with bright clouds, lit stone or water
-reflections, then select **Pure NR+ → Auto calibrate**. Wait for **Fixed at …**. The button measures
-one frame and saves just **Protect whites**. Moving to another scene or restarting the game leaves it fixed.
-You can adjust the slider at any time, right-click to restore 50%, or set it to 0% to bypass protection.
-
-The probe compares up to 36,864 neighbouring pixel pairs before and after NR in the same frame,
-using the active white source, pass mix and Adaptive corrections. It bypasses the current slider and
-manual filters. The split divider, original side and identified UI coverage are excluded. A scene without
-enough usable added highlights keeps the previous setting. Editing a control, switching tabs, closing
-the menu or clicking **Cancel** cancels a pending reading.
-
-The estimate uses the original scene's bright tail and local contrast lost in NR highlights. It scores
-all 101 slider positions against the added light, balancing highlight compression with retention of
-ordinary NR lighting. The probe runs at the active NR stage. Later game tone mapping, display processing
-and monitor clipping can still affect what you see. Check the result in gameplay.
 
 #### Matching the game's lighting range (optional)
 
@@ -209,20 +185,26 @@ and monitor clipping can still affect what you see. Check the result in gameplay
   grading. The curve follows the shadow floor, bright shoulder and upper tail more closely than
   midtones. It scales linear RGB together, limits the change to 0.95 EV and smooths the corrections
   across compatible frames. Flat or invalid frames skip the fit. A single hot pixel cannot set white.
-- Set `MatchRange=0` to bypass the fit. It adds no NR inference. The reference is the game's scene
+- On the same switch, a per-pixel check also catches small sources missed by the grid. The knee is
+  the higher of the scene's bright tail and 135% of the original pixel's largest linear channel.
+  The scene threshold stays within 1–2 working whites for HDR and 0.72–0.82 for SDR. If a frame
+  has too few useful samples or too little contrast, the global fit is skipped and the local check
+  uses 1.50 for HDR or 0.80 for SDR. Only excesses above this knee roll off. All channels scale
+  together before manual grading. The check cannot recover detail already clipped in the model.
+- Set `MatchRange=0` to bypass the fit and peak guard together. No extra model pass is needed.
+  The reference is the game's scene
   at the NR stage. Display-encoded SDR is decoded to linear light for the comparison and encoded
-  again for output. A game presenting SDR may instead
-  supply a linear HDR scene to DLSS before tone mapping. In that case the fit uses that HDR scene.
+  again for output. When a game presenting SDR supplies a linear HDR scene to DLSS before tone
+  mapping, the fit uses that HDR scene.
   Later game tone mapping and display processing can still change apparent brightness.
 - **Model → HDR input → Fit EV** is a separate one-shot estimate of input headroom from a recent
   linear HDR scene. Pick representative lighting. The button saves a fixed White point that can
   still be edited. A higher value gives the model a dimmer input. It does not raise display exposure.
-  If you change White point, run **Auto calibrate** for Protect whites afterwards.
 
 #### Adaptive lighting
 
 **Adaptive** is on by default. Compare it on and off while walking past a lamp. Watch a distant wall,
-a shaded area, and the sky. Highlight protection and manual colour work with the checkbox in either state.
+a shaded area, and the sky. Disabling Adaptive also bypasses range matching and its peak guard. Manual colour remains independent.
 
 - The meter compares 4,096 points to detect cuts and account for shifts of the HDR white point.
   Changes in the input's brightness pass through. A nearby torch no longer adjusts the whole picture.
@@ -251,7 +233,7 @@ uses both. **Depth**, **Motion only** and **Regions only** indicate which inputs
 #### Filters
 
 Use **Freeze** to compare the same frame. Toggle **Filters** to bypass all three sliders together.
-**Reset filters** puts them at zero and keeps the saved mix available. Adaptive and highlight protection
+**Reset filters** puts them at zero and keeps the saved mix available. Adaptive and range matching
 stay independent.
 
 | Filter | Range | Effect |
@@ -325,7 +307,7 @@ late stage. The [compatibility notes](docs/DLSSNR_COMPATIBILITY.md#lens-alignmen
 **Model → Pass 2** is optional. It needs additional GPU time and a second history at full resolution.
 It uses the selected weights again. **Fine detail** controls the extra texture, while **Broad lighting**
 defaults to zero so the first pass controls overall lighting. If pass 2 is unavailable, pass 1 stays active.
-Highlight protection and manual grading are applied once.
+Range matching, its peak guard and manual grading are applied once after the pass mix.
 
 #### Depth and sky
 
@@ -341,7 +323,7 @@ from the nearer surface at edges. Test this while panning past thin branches aga
 #### HDR input
 
 This section is grey for display-encoded input. These settings control what the model sees.
-Use **Protect whites** for highlights added at the output.
+Use **Match game range** for extreme highlights added at the output.
 
 | Control | Effect |
 |---|---|
@@ -378,7 +360,7 @@ writes it for you; this is for people who like to open the back panel.
 | Key | Values | Default | In the menu |
 |---|---|---|---|
 | `Enabled` | 1 / 0 | 1 | NR on |
-| `HighlightProtection` | 0 to 100% | 50 | Protect whites |
+| `MatchRange` | 1 / 0 | 1 | Match game range including extreme highlights. Requires Adaptive. |
 | `ExposureStability` | `scene` or `off` | `scene` | Adaptive. Legacy enabled values including `game` and `nr` map to `scene`. |
 | `NRSky` | 0 / 1 | 1 | Keep NR sky. Requires Adaptive and sky depth. |
 | `DetailStrength` | 0 to 2 | 1 | Legacy zero bypasses the pass. Any positive setting uses full strength. |
@@ -426,8 +408,8 @@ writes it for you; this is for people who like to open the back panel.
 
 The file accepts wider ranges than the sliders. An absent `Colour` uses the original values of `Tint`,
 `Vibrance`, `Foliage`, `Firelight`, `WaterSky` and `Stone` directly. With a saved mix, `Colour=0` disables
-that mix without erasing it. `ColourStrength` is unrelated to the new slider. Freeze, A/B, the highlight
-test and the sky overlay are temporary. Obsolete `Card` and `CardCorner` keys are ignored and removed
+that mix without erasing it. `ColourStrength` is unrelated to the new slider. Freeze, A/B and the sky overlay
+are temporary. Obsolete `HighlightProtection`, `HighlightTest`, `Card` and `CardCorner` keys are ignored and removed
 when the menu saves changes.
 
 When the menu cannot write the file next to the game (a read-only folder, the file held open by another program, or a
@@ -446,7 +428,7 @@ file next to the game (that one is not picked up then, and the menu's next save 
 | `End` does nothing | The game is not running DLSS at that moment (main menu, loading screen), or another tool uses End. Rebind `MenuKey` |
 | The game crashes at start | Another `dxgi.dll` or overlay is fighting for the same spot. Try with only Banana-Zero |
 | Resident Evil Requiem closes a few seconds in, NR on or off | The game's tamper check. Install [REFramework](#re-engine-games-and-reframework) |
-| Halos, noise, white fringes | Check Protect whites and Model → Intensity |
+| Halos, noise, white fringes | Check Match game range and Model → Intensity |
 | Colours look off | Freeze a frame. Toggle Filters and compare Hue, Warmth and Colour one at a time. |
 | Menu too dark or washed out in HDR | Set Menu output by hand and adjust HDR menu |
 | Menu changes do not reach `dlssnr.ini` next to the game, or are gone after a restart | Read `dlssnr.log`. `could not write ... (error 5 at the replace)` means the file is read-only, or Windows or a security tool refused the game the file; `(error 5 at the write)` means the game may not write that folder; `(error 32 at the replace)` means another program holds the file open (in GTA V something does while the game runs). In each case the menu saves its own copy instead, and the next start reads it (see [dlssnr.ini](#dlssnrini)). To keep the file next to the game after error 5 from a security tool, allow the game's `.exe` in that tool. `could not write ... either` means the copy failed too, and the changes are lost |
@@ -499,7 +481,7 @@ file next to the game (that one is not picked up then, and the menu's next save 
 - After a successful SR or RR evaluation, the default path runs NR at display size on the same command list.
   An eligible late stage can instead process the tone-mapped scene using matching frame and viewport data.
 - Pure NR+ decodes the full-resolution output, optionally applies the Adaptive corrections,
-  protects new highlights and applies manual colour once. Only the NR side of a split is changed.
+  matches the game range with a local peak guard and applies manual colour once. Only the NR side of a split is changed.
 - The adaptive path derives per-pixel controls from the guides the game supplies to NGX and Streamline.
 - The NR pass binds descriptor heaps, a compute root signature and pipelines of its own on the game's command list.
   Banana-Zero follows what the game has bound (through the command list's function table, or each list's own where

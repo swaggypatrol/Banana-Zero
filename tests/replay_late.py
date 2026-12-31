@@ -31,7 +31,7 @@ for mode in modes:
     space={"sdr":"sdr","scrgb":"scrgb","mismatch":"scrgb","probe":"probe"}.get(mode,"hdr10")
     cmd=[str(root/"nrhost.exe"),"--snippets",str(root),"--out",str(root/mode),"--frames","40","--fps","45",
          "--set","Preset=1","--set","StatsLog=1","--set","LateNR="+space,"--set","Warmth=0.07",
-         "--set","HighlightProtection=70","--exposure","1.2","--pre-exposure","1.05","--capture","39",str(root/"lamp.pfm")]
+         "--set","MatchRange=1","--exposure","1.2","--pre-exposure","1.05","--capture","39",str(root/"lamp.pfm")]
     if verify_lens:
         # Adaptive uses wall time, so use fixed exposure for the bitwise controls.
         cmd[1:1] = ["--set", "ExposureStability=off"]

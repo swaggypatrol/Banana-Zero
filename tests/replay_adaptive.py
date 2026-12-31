@@ -26,7 +26,7 @@ def test(mode):
     cmd=[str(root/'nrhost.exe'),'--snippets',str(root),'--out',str(path),'--frames','48','--fps','45',
          '--set','Preset=1','--set','StatsLog=1','--set','LateNR=hdr10','--set','MaterialMask='+str(int(mode not in ('off','disabled'))),
          '--set','AutoMask=0','--set','SecondPass=0','--set','ExposureStability=off',
-         '--set','HighlightProtection=70','--exposure','1.2','--pre-exposure','1.05','--capture','47',str(root/'lamp.pfm')]
+         '--set','MatchRange=1','--exposure','1.2','--pre-exposure','1.05','--capture','47',str(root/'lamp.pfm')]
     # A real cut restarts the wall-time-based exposure history. Without a cut,
     # two independently scheduled processes do not receive the same dt.
     if cut:

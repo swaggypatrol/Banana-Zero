@@ -98,8 +98,6 @@ struct Settings
     float shoulder = 0.70f;                      // Shoulder: 0.50 .. 0.95
 
     // Pure NR+ is the only output. Older settings are accepted for upgrades.
-    float highlightProtection = 50.0f; // Pure NR+ highlight protection, percent
-    bool autoWhites = false;        // one-shot request, never stored or read from the INI
     bool adaptive = true;     // regional, depth-aware NR stability
     bool matchRange = true;   // Anchor NR shadows and highlight roll-off to the game
     bool nrSky = true;        // Stabilise NR lighting on the sky. Off restores the original sky.

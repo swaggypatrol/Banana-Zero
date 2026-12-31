@@ -987,8 +987,7 @@ struct Setup
     ExposureStability stability = ExposureStability::Scene;
     float nrContrast = 90.0f;
     bool nrSky = true;
-    float highlightProtection = 50.0f;
-    bool autoWhites = false;
+    bool matchRange = false;
     UINT splitX = 0;
 };
 
@@ -1016,8 +1015,6 @@ NrConstants Constants(const Scene& s, const Setup& u, uint32_t mode)
     settings.grade = u.grade;
     settings.adaptive = u.stability == ExposureStability::Scene || u.stability == ExposureStability::Game;
     settings.nrSky = u.nrSky;
-    settings.highlightProtection = u.highlightProtection;
-    settings.autoWhites = u.autoWhites;
     NrSetOutput(c, settings);
     // Generate old flags only for reference comparisons, using the same compiled shaders.
     if (u.outputMode != OutputMode::PurePlus)
@@ -1160,31 +1157,29 @@ std::vector<Pixel> MakeModel(const std::vector<Pixel>& proxy, const std::functio
 }
 
 // Runs encode, the given model output, and the composite; returns the Output texture's bytes.
-std::vector<uint8_t> RunComposite(Scene& s, const Setup& u, const std::vector<uint8_t>& modelBytes,
-                                  NrWhite::Reading* reading = nullptr)
+std::vector<uint8_t> RunComposite(Scene& s, const Setup& u, const std::vector<uint8_t>& modelBytes)
 {
     Reset(s, u);
     RecordEncode(s, u);
     Upload(s.model, modelBytes, 8, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Barrier(s.proxy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    constexpr UINT64 bytes = NR_STABILITY_BYTES + NR_WHITE_BYTES;
-    auto* probes = u.autoWhites ? MakeBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT) : nullptr;
+    constexpr UINT64 bytes = NR_STABILITY_BYTES + NR_RANGE_BYTES;
+    auto* probes = u.matchRange ? MakeBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT) : nullptr;
     const unsigned table = Table({}, { s.model, DXGI_FORMAT_R16G16B16A16_FLOAT }, { s.proxy, DXGI_FORMAT_R16G16B16A16_FLOAT },
                                  ExposureView(s, u), OutputView(s), probes, bytes);
-    const auto c = Constants(s, u, NR_MODE_COMPOSITE);
+    auto c = Constants(s, u, NR_MODE_COMPOSITE);
     if (probes)
     {
-        const auto probe = NrWhite::Probe(c);
-        const unsigned cols = NrWhiteCols(c.width), rows = NrWhiteRows(c.height);
+        auto probe = NrWhite::RangeProbe(c);
+        const auto cols = NrRangeCols(c.width), rows = NrRangeRows(c.height);
         Barrier(probes, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         Dispatch(g.nr, table, probe, Groups(2 * cols, 8), Groups(rows, 8));
         UavBarrier(s.output);
-        const auto data = ReadBuffer(probes, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        const auto* header = data.data() + NR_STABILITY_BYTES / 4;
-        Check(header[0] == c.frame && header[1] == cols && header[2] == rows &&
-              header[3] == probe.flags, "auto whites: %s current GPU readback", s.format->name);
-        if (reading)
-            *reading = NrWhite::Measure(header + NR_WHITE_HEADER / 4, cols * rows, probe.flags);
+        UavBarrier(probes);
+        probe.mode = NR_STATS_RANGE;
+        Dispatch(g.stats, table, probe, 1, 1);
+        UavBarrier(probes);
+        c.reserved |= NR_MATCH_RANGE;
     }
     Dispatch(g.nr, table, c, Groups(s.width, 8), Groups(s.height, 8));
     Barrier(s.proxy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -3107,7 +3102,6 @@ void TestExposureStability(const Format& f)
     u.useExposure = f.linear;
     u.whiteScale = 1.0f;
     u.exposure = 16.0f;
-    u.highlightProtection = 74;
     u.frame = 1;
     const float base = f.linear ? 0.016f : 0.085f;
     const UINT64 size = NR_STABILITY_BYTES;
@@ -3508,7 +3502,6 @@ void TestExposureStability(const Format& f)
     u.nrSky = true;
     u.whiteScale = 2.0f;
     u.exposure = 31.0f;
-    u.highlightProtection = 66.0f;
     u.grade.enabled = true;
     u.grade.waterSky = 0.32f;
     u.grade.warmth = -0.07f;
@@ -3553,7 +3546,6 @@ void TestRegionalLighting(const Format& f)
     u.useExposure = f.linear;
     u.whiteScale = 2.0f;
     u.exposure = 24.0f;
-    u.highlightProtection = 65.0f;
     constexpr UINT w = 512, h = 64;
     constexpr float pi = 3.14159265f;
     const float value = f.linear ? WhiteOf(u) * 0.028f : ref::SrgbEncode1(0.085f);
@@ -3721,7 +3713,6 @@ void TestDawn()
     u.whiteScale = 2.0f;
     u.useExposure = true;
     u.exposure = 24.0f;
-    u.highlightProtection = 70;
     Scene s = MakeSceneOf(kHalf, w, h, 4, [](UINT, UINT) { return Pixel{0, 0, 0, 0.75f}; });
     auto* history = MakeBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT);
     auto* z = MakeTexture(DXGI_FORMAT_R32_FLOAT, gw + 4, gh + 2, srv);
@@ -3948,7 +3939,6 @@ void TestRegionalGrid()
     u.outputMode = OutputMode::PurePlus;
     u.stability = ExposureStability::Scene;
     u.whiteScale = 1.0f;
-    u.highlightProtection = 65.0f;
     Scene s = MakeSceneOf(kHalf, w, h, 4, [](UINT, UINT) { return Pixel{ 0.03125f, 0.03125f, 0.03125f, 0.75f }; });
     auto* history = MakeBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT);
     std::vector<uint8_t> model(size_t(w) * h * 8);
@@ -4024,7 +4014,6 @@ void TestGameContrast(const Format& f)
     u.useExposure = f.linear;
     u.whiteScale = 2.0f;
     u.exposure = 24.0f;
-    u.highlightProtection = 66.0f;
     const float v = f.linear ? WhiteOf(u) * 0.012f : ref::SrgbEncode1(0.09f);
     Scene s = MakeSceneOf(f, w, h, 4, [&](UINT, UINT) { return Pixel { v, v, v, 0.75f }; });
     const auto proxy = EncodeAndReadProxy(s, u);
@@ -4116,7 +4105,7 @@ void TestGameContrast(const Format& f)
 
 #include "range_test.inl"
 
-void TestWhiteUI()
+void TestRangeUI()
 {
     constexpr UINT w = 256, h = 128, n = w * h;
     constexpr auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -4150,7 +4139,7 @@ void TestWhiteUI()
     Dispatch(g.nr, pack, Constants(s, u, NR_MODE_UI_PACK), Groups(w, 8), Groups(h, 8));
     Barrier(ui, uav, srv);
     Upload(companion, sentinel, 8, uav);
-    constexpr UINT64 bytes = NR_STABILITY_BYTES + NR_WHITE_BYTES;
+    constexpr UINT64 bytes = NR_STABILITY_BYTES + NR_RANGE_BYTES;
     auto* buf = MakeBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT);
     Barrier(buf, D3D12_RESOURCE_STATE_COMMON, uav);
     const unsigned table = Table({}, { s.model, kHalf.dxgi }, { s.proxy, kHalf.dxgi },
@@ -4162,103 +4151,23 @@ void TestWhiteUI()
     c.reserved |= NR_COMBINE_LAYERS | NR_SHARE_SCENE;
     c.outWidth = 1250;
     c.outHeight = 75;
-    const auto p = NrWhite::Probe(c);
-    const unsigned cols = NrWhiteCols(w), rows = NrWhiteRows(h);
+    const auto p = NrWhite::RangeProbe(c);
+    const unsigned cols = NrRangeCols(w), rows = NrRangeRows(h);
     Dispatch(g.nr, table, p, Groups(2 * cols, 8), Groups(rows, 8));
     const auto data = ReadBuffer(buf, bytes, uav);
-    const auto* taps = data.data() + (NR_STABILITY_BYTES + NR_WHITE_HEADER) / 4;
-    const auto r = NrWhite::Measure(taps, cols * rows, p.flags);
-    const float peak = NrWhite::Decode(taps + 4 * (cols - 1)).peak;
-    Check(r.valid == n / 2 && taps[0] == 0xffffffffu && peak > 0.69f && peak < 0.74f,
-          "auto whites: translucent UI excluded, pass mix retained (%u, %.4f)", r.valid, double(peak));
+    const auto* taps = data.data() + (NR_STABILITY_BYTES + NR_RANGE_HEADER) / 4;
+    unsigned valid = 0;
+    for (unsigned i = 0; i < cols * rows * 2; ++i)
+        valid += taps[2*i] != 0xffffffffu;
+    float value;
+    std::memcpy(&value, &taps[4*(cols-1)+1], sizeof(value));
+    const float level = std::exp2(value);
+    Check(valid == cols * rows && taps[0] == 0xffffffffu && level > 0.69f && level < 0.74f &&
+          p.outWidth == c.outWidth && p.outHeight == c.outHeight,
+          "range: translucent UI excluded, pass mix retained (%u, %.4f)", valid, double(level));
     Check(Read(companion, 8, uav) == sentinel && Read(s.output, 8, uav) == s.bytes,
-          "auto whites: no writes to native UI scene or frame generation copy");
+          "range: no writes to native UI scene or frame generation copy");
     for (auto* resource : { layer, ok, back, mask, ui, companion, buf }) resource->Release();
-    Drop(s);
-}
-
-void TestAutoWhites(const Format& f)
-{
-    using ref::F3;
-    if (f.dxgi == kHalf.dxgi) TestWhiteUI();
-    Scene s = MakeSceneOf(f, 400, 320, 4, [&](UINT, UINT) {
-        const float value = f.linear ? 0.84f : ref::SrgbEncode1(0.42f);
-        return Pixel { value, value, value, 0.75f };
-    });
-    Setup u;
-    u.outputMode = OutputMode::PurePlus;
-    u.linear = f.linear;
-    u.whiteScale = f.linear ? 4.0f : 1.0f;
-    u.useExposure = f.linear;
-    u.exposure = 2.0f;
-    u.knobs.shoulder = 0.65f;
-    const auto proxy = EncodeAndReadProxy(s, u);
-    u.autoWhites = true;
-    Check(EncodeAndReadProxy(s, u) == proxy, "auto whites: %s never enters the model input", f.name);
-    NrWhite::Reading reading;
-    CheckUntouched(s, RunComposite(s, u, proxy, &reading), "auto whites: no scene light on passthrough");
-    Check(reading.result.state == NrWhite::State::NoLift, "auto whites: %s identity keeps old value", f.name);
-    const auto model = Encode(MakeModel(DecodeAll(kHalf, proxy), [&](F3, size_t i) {
-        const unsigned x = unsigned(i % s.width);
-        const float hdr = x < 100 ? 0.71f : x < 200 ? 1.20f : x < 300 ? 1.60f : 4.0f;
-        const float m = f.linear ? ref::Shoulder(hdr, u.knobs.shoulder) :
-                                   (x < 100 ? 0.55f : x < 200 ? 0.72f : x < 300 ? 0.90f : 1.0f);
-        return F3 { m, m, m };
-    }));
-    u.grade.tint = 0.2f;
-    u.grade.warmth = -0.15f;
-    u.grade.foliage = 0.8f;
-    u.splitX = 200;
-    const auto graded = RunComposite(s, u, model, &reading);
-    u.autoWhites = false;
-    Check(graded == RunComposite(s, u, model) && graded != s.bytes && reading.valid == 198 * NR_WHITE_ROWS,
-          "auto whites: %s grading and split identical, divider and original side excluded (%u)",
-          f.name, reading.valid);
-    u.grade = {};
-    u.splitX = 0;
-    u.outputMode = OutputMode::PureNR;
-    const auto direct = RunComposite(s, u, model);
-    u.outputMode = OutputMode::PurePlus;
-    const auto at = [&](const auto& image, UINT x) {
-        const size_t off = (size_t(s.baseY + 160) * s.textureWidth + s.baseX + x) * f.bytes;
-        const float r = Decode(f, image.data() + off).r;
-        return f.linear ? r / WhiteOf(u) : ref::SrgbDecode1(r);
-    };
-    const float source = at(s.bytes, 50);
-    float prior[4] = { 100, 100, 100, 100 };
-    unsigned fixed = 0;
-    for (float percent : { 0.0f, 25.0f, 50.0f, 75.0f, 87.0f, 100.0f })
-    {
-        u.autoWhites = true;
-        u.highlightProtection = percent;
-        const auto samples = RunComposite(s, u, model, &reading);
-        if (percent == 0) fixed = reading.result.percent;
-        Check(fixed > 0 && reading.result.state == NrWhite::State::Applied && reading.result.percent == fixed &&
-              reading.valid == 400 * NR_WHITE_ROWS && reading.hot > 0,
-              "auto whites: %s same %u%% from %.0f%%, %u usable, %u hot", f.name, reading.result.percent,
-              percent, reading.valid, reading.hot);
-        u.autoWhites = false;
-        Check(samples == RunComposite(s, u, model) && (percent != 0 || samples == direct),
-              "auto whites: %s %.0f%% no test pixels in scene, 0%% preserves Pure NR", f.name, percent);
-        bool ok = true;
-        for (UINT i = 0; i < 4; ++i)
-        {
-            const UINT x = i * 100 + 50;
-            const float peak = at(direct, x);
-            const float slope = percent / std::max(1.0f, 100.0f - percent);
-            const float expected = source + (peak - source) /
-                (1.0f + slope * (peak - 0.40f) / (f.linear ? 1.40f : 0.90f));
-            const float actual = at(samples, x);
-            ok &= actual < prior[i] && actual >= source && std::fabs(actual - expected) <
-                  (f.dxgi == kSmall.dxgi ? 0.022f : f.linear ? 0.004f : 0.009f);
-            prior[i] = actual;
-        }
-        Check(ok, "highlights: %s %.0f%% in-scene peaks %.4f %.4f %.4f %.4f, source %.4f",
-              f.name, percent, prior[0], prior[1], prior[2], prior[3], source);
-    }
-    u.autoWhites = true;
-    u.knobs.detail = 0.0f;
-    CheckUntouched(s, RunComposite(s, u, model), "auto whites: zero strength");
     Drop(s);
 }
 
@@ -4303,6 +4212,8 @@ void TestPurePlus(const Format& f)
     const auto direct = RunComposite(s, u, bytes);
     u.outputMode = OutputMode::PurePlus;
     CheckUntouched(s, RunComposite(s, u, proxy), "Pure NR+: identity even above white");
+    Check(RunComposite(s, u, bytes) == direct, "range: %s bypass preserves all Pure NR peaks", f.name);
+    u.matchRange = true;
     const auto safe = RunComposite(s, u, bytes);
     const auto at = [&](UINT x, UINT y) { return (size_t(s.baseY + y) * s.textureWidth + s.baseX + x) * f.bytes; };
     const auto read = [&](const auto& image, UINT x) {
@@ -4325,21 +4236,19 @@ void TestPurePlus(const Format& f)
     }
     const float hot = read(safe, 47).r;
     const float top = read(direct, 47).r / WhiteOf(u);
-    const float delta = top - 0.40f;
-    const float expected = top - delta * delta / ((f.linear ? 1.40f : 0.90f) + delta);
-    Check(ramp && steps >= 14 && hot < read(direct, 47).r &&
+    // Too few nonblack samples for a global fit. Isolated peaks still
+    // receive the local check, using the conservative fallback knee.
+    const float knee = f.linear ? 1.50f : 0.80f;
+    const float excess = top - knee;
+    const float expected = knee + excess / (1.0f + excess / (0.20f * knee));
+    Check(ramp && steps >= 8 && hot < read(direct, 47).r &&
               std::fabs(hot / WhiteOf(u) - expected) < (f.dxgi == kSmall.dxgi ? 0.025f : 0.01f),
-          "Pure NR+: %s smooth highlights, colour ratios intact, %u distinct steps, peak %g", f.name, steps, hot);
+          "range: %s smooth extreme ramp, colour ratios intact, %u steps, peak %g", f.name, steps, hot);
     Check(!std::memcmp(safe.data() + at(56, 0), direct.data() + at(56, 0), 8 * f.bytes) &&
               read(safe, 56).r == s.Frame(56, 0).r, "Pure NR+: %s existing bright peak retained", f.name);
-    u.highlightProtection = 100.0f;
-    const auto strong = RunComposite(s, u, bytes);
     const float source = f.linear ? s.Frame(54, 0).r : ref::SrgbDecode1(s.Frame(54, 0).r);
-    Check(read(strong, 54).r >= source && read(strong, 54).r < read(safe, 54).r &&
-              read(strong, 47).r < read(safe, 47).r &&
-              !std::memcmp(strong.data() + at(0, 0), direct.data() + at(0, 0), 32 * f.bytes),
-          "auto whites: %s strongest setting trims only extra light, preserves detail and original peak", f.name);
-    u.highlightProtection = 50.0f;
+    Check(read(safe, 54).r >= source && read(safe, 54).r <= read(direct, 54).r,
+          "range: %s the local guard never lowers a new peak below its source", f.name);
     u.grade.hue = 24.0f;
     u.grade.warmth = 0.11f;
     u.grade.tint = -0.10f;
@@ -4458,7 +4367,7 @@ void TestOutputModes(const Format& f)
 
     TestPurePlus(f);
     TestColourCorrection(f, OutputMode::PurePlus);
-    TestAutoWhites(f);
+    if (f.dxgi == kHalf.dxgi) TestRangeUI();
     TestExposureStability(f);
     TestRegionalLighting(f);
     if (f.dxgi == kHalf.dxgi)

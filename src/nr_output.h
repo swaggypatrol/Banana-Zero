@@ -9,7 +9,6 @@ inline void NrSetOutput(NrConstants& c, const Settings& s)
     c.flags &= ~(NR_FLAG_UNRESTRICTED | NR_FLAG_GAME_LIGHT | NR_FLAG_NR_SKY |
                  NR_FLAG_GRADE | NR_FLAG_BANDS | NR_FLAG_CAST);
     c.flags |= NR_FLAG_PURE | NR_FLAG_PROTECT;
-    c.highlightCompression = NrHighlightCompression(s.highlightProtection);
     c.nrContrast = 0.0f;
     c.lightCols = c.lightRows = 0;
     if (s.adaptive && s.detailStrength > 0.0f)

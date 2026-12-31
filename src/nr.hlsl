@@ -343,20 +343,30 @@ float3 SkyLighting(float3 source, float3 proxy, float3 model, bool linearHdr)
     return lerp(source, sky, confidence);
 }
 
-// One monotone luminance curve for all depths. No source RGB is blended
-// into model detail. Above the last measured band, keep the endpoint gain.
-float3 MatchRange(float3 light, float white, bool linearHdr)
+// A single gain for all three channels. Even emitters smaller than a
+// sampling cell get the per-pixel check. With no usable histogram use a
+// conservative fixed knee, never the previous frame's fit.
+float3 MatchRange(float3 light, float3 source, float white, bool linearHdr)
 {
-    if (!(g.reserved & NR_MATCH_RANGE) || any(light < 0.0)) return light;
+    if (!(g.reserved & NR_MATCH_RANGE) || any(light < 0.0) || any(source < 0.0)) return light;
+    const float peak = Max3(light);
+    if (!(peak > 0.0) || !isfinite(peak)) return light;
     const uint4 stamp = gDump.Load4(NR_RANGE_OFFSET);
-    if (stamp.x != g.frame || stamp.w != 1u) return light;
-    const float4 x = asfloat(gDump.Load4(NR_RANGE_OFFSET + 16));
-    const float4 y = asfloat(gDump.Load4(NR_RANGE_OFFSET + 32));
-    const float level = log2(max(1e-8, dot(light, kLuma) / white));
-    const float3 t = saturate((level - x.xyz) / max(0.001, x.yzw - x.xyz));
-    const float ev = y.x + dot(y.yzw - y.xyz, t*t*(3.0 - 2.0*t));
-    const float scale = min(exp2(ev), (linearHdr ? kMaxOutput : 1.0) / max(1e-8, Max3(light)));
-    return light * scale;
+    float tail = linearHdr ? 1.50 : 0.80;
+    float gain = 1.0;
+    if (stamp.x == g.frame && stamp.w == 1u)
+    {
+        const float4 x = asfloat(gDump.Load4(NR_RANGE_OFFSET + 16));
+        const float4 y = asfloat(gDump.Load4(NR_RANGE_OFFSET + 32));
+        const float level = log2(max(1e-8, dot(light, kLuma) / white));
+        const float3 t = saturate((level - x.xyz) / max(0.001, x.yzw - x.xyz));
+        gain = exp2(y.x + dot(y.yzw - y.xyz, t*t*(3.0 - 2.0*t)));
+        tail = asfloat(stamp.z);
+    }
+    const float matched = peak * gain;
+    const float rolled = NrRangePeak(matched, Max3(source), tail * white);
+    const float limited = min(rolled, linearHdr ? kMaxOutput : 1.0);
+    return light * (limited < matched ? limited / peak : gain);
 }
 
 // A bright light keeps its immediate response. Both lighting paths meet in linear light.
@@ -377,21 +387,13 @@ float3 ProtectOutput(float3 direct, float3 frame, float white, bool linearHdr, f
         light *= factor;
     }
     const float3 uncorrected = light;
-    light = MatchRange(light, white, linearHdr);
-    const float peak = Max3(light);
-    const float rolled = NrProtectedPeak(peak, Max3(source), white, linearHdr, g.highlightCompression);
-    if (rolled < peak)
-        light *= rolled / peak;
-    else if (sky == 0.0 && factor == 1.0 && all(light == uncorrected) &&
+    light = MatchRange(light, source, white, linearHdr);
+    if (sky == 0.0 && factor == 1.0 && all(light == uncorrected) &&
              (g.flags & (NR_FLAG_GRADE | NR_FLAG_BANDS)) == 0)
         return direct; // preserve even the SDR code values exactly
     if (sky > 0.0)
     {
-        skyLight = MatchRange(skyLight, white, linearHdr);
-        const float skyPeak = Max3(skyLight);
-        const float protectedPeak = NrProtectedPeak(skyPeak, Max3(source), white, linearHdr, g.highlightCompression);
-        if (protectedPeak < skyPeak)
-            skyLight *= protectedPeak / skyPeak;
+        skyLight = MatchRange(skyLight, source, white, linearHdr);
         light = sky >= 1.0 ? skyLight : lerp(light, skyLight, sky);
     }
     return ManualColour(light, source, white, linearHdr);
@@ -815,13 +817,11 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
 
     // A separate sparse dispatch uses the *same* current scene, pass mix, regional
     // corrections and sky as the composite. Never write u0 (scene) or u2 (pre-FG).
-    const bool rangeSample = g.mode == NR_MODE_RANGE_SAMPLE;
-    const bool measuring = rangeSample || g.mode == NR_MODE_WHITE_SAMPLE;
+    const bool measuring = g.mode == NR_MODE_RANGE_SAMPLE;
     uint tap = 0;
     if (measuring)
     {
-        const uint2 grid = rangeSample ? uint2(g.outWidth, g.outHeight) :
-                           uint2(NrWhiteCols(g.width), NrWhiteRows(g.height));
+        const uint2 grid = uint2(NrRangeCols(g.width), NrRangeRows(g.height));
         if (id.x >= 2 * grid.x || id.y >= grid.y) return;
         const uint2 cell = uint2(id.x / 2, id.y);
         const uint2 size = uint2(g.width, g.height);
@@ -832,7 +832,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         hash = (hash ^ (hash >> 16)) * 0x85ebca6bu;
         const uint2 step = (hash & 1) && b.y > a.y + 1 ? uint2(0, 1) : uint2(1, 0);
         const uint2 start = a + uint2(hash >> 16, hash & 65535u) % (b - a - step);
-        tap = NR_STABILITY_BYTES + NR_WHITE_HEADER + (index * 2 + (id.x & 1)) * 8;
+        tap = NR_STABILITY_BYTES + NR_RANGE_HEADER + (index * 2 + (id.x & 1)) * 8;
         if (all(id.xy == 0)) gDump.Store4(NR_STABILITY_BYTES, uint4(g.frame, grid, g.flags));
         gDump.Store2(tap, uint2(0xffffffffu, 0xffffffffu)); // invalid, including early exits
         id.xy = start + (id.x & 1) * step;
@@ -1006,17 +1006,10 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         const float3 b = linearHdr ? result.rgb / white : SrgbDecode(saturate(result.rgb));
         if (!all(isfinite(a)) || !all(isfinite(b)) || min(min(a.r, a.g), a.b) < -0.0001 ||
             ((g.flags & NR_FLAG_LATE_HDR) && Max3(a) >= 2.0)) return;
-        const float2 peaks = float2(Max3(a), Max3(b));
+        // Exclude true black bars. Keep real shadow crush in either image.
         const float2 luma = float2(dot(a, kLuma), dot(b, kLuma));
-        if (rangeSample)
-        {
-            // Exclude true black bars. Keep real shadow crush in either image.
-            if (luma.x > 1.0e-5 && all(isfinite(luma)))
-                gDump.Store2(tap, asuint(log2(max(luma, 1.0e-6))));
-            return;
-        }
-        gDump.Store2(tap, uint2(clamp(round(peaks * NR_WHITE_SCALE), 0, 65534)) |
-                         (uint2(clamp(round(luma * NR_WHITE_SCALE), 0, 65534)) << 16));
+        if (luma.x > 1.0e-5 && all(isfinite(luma)))
+            gDump.Store2(tap, asuint(log2(max(luma, 1.0e-6))));
         return;
     }
 

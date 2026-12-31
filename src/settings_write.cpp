@@ -149,7 +149,7 @@ Plan MakePlan(const Settings& s)
     AddFloat(&plan, "Shoulder", s.shoulder, d.shoulder);
     // Keep old installations readable by the previous DLL without offering output selection.
     Add(&plan, "OutputMode", nullptr, false, "pureplus");
-    AddFloat(&plan, "HighlightProtection", s.highlightProtection, d.highlightProtection);
+    Omit(&plan, "HighlightProtection");
     Add(&plan, "ExposureStability", nullptr, !s.adaptive, s.adaptive ? "scene" : "off");
     Omit(&plan, "NRContrast");
     AddBool(&plan, "NRSky", s.nrSky, d.nrSky);

@@ -27,7 +27,7 @@ def check(mode):
     choice={'probe':'probe','mismatch':'scrgb'}.get(kind,display)
     cmd=[str(root/"nrhost.exe"),"--snippets",str(root),"--out",str(path),"--frames","40","--fps","45",
          "--set","Preset=1","--set","StatsLog=1","--set","LateNR="+choice,"--set","Warmth=0.07",
-         "--set","HighlightProtection=70","--exposure","1.2","--pre-exposure","1.05","--capture","39",str(root/"lamp.pfm")]
+         "--set","MatchRange=1","--exposure","1.2","--pre-exposure","1.05","--capture","39",str(root/"lamp.pfm")]
     if os.environ.get('BZ_VERIFY_DUAL')=='1':
         cmd[1:1]=["--set","SecondPass=1","--set","PassDetail=1.0","--set","PassLight=0"]
     if kind=="split":cmd[1:1]=["--set","Compare=1","--set","CompareSplit=40"]

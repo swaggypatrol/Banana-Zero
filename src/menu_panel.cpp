@@ -767,7 +767,7 @@ void SkyAutoMask(Settings& d, const NrStatusState& st, bool* commit)
         ImGui::TextDisabled("Active blend   %s", ModelBlendName(ModelMaskBlendMode(st.model, mm, sky)));
 }
 
-bool PurePage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
+void PurePage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
 {
     Settings& d = m.draft;
     const Settings& def = g_defaults;
@@ -783,26 +783,11 @@ bool PurePage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
         Record("RestoreStrength");
         Explain("The old DetailStrength setting is zero. Restore the full NR result.");
     }
-    ImGui::Separator();
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("Lighting");
-    AlignRight(8.5f * fs);
-    const bool canSample = live && have && st.haveFeature && st.frames && !st.presetPending;
-    ImGui::BeginDisabled(!canSample && !d.autoWhites);
-    if (ImGui::Button(d.autoWhites ? "Cancel" : "Auto calibrate", ImVec2(8.5f * fs, 0)))
-    {
-        d.autoWhites = !d.autoWhites;
-        commit = true;
-    }
-    Record("AutoWhites");
-    Explain(canSample ? "Measure one scene with bright clouds or reflections. Only Protect whites changes.\n"
-                        "The result stays fixed until you adjust it or calibrate again."
-                      : "Requires live NR output. Wait for the model to start.");
-    ImGui::EndDisabled();
+    ImGui::SeparatorText("Lighting");
     ImGui::BeginDisabled(st.inputs.lightingFailed);
     commit |= Bool("ExposureStability", "Adaptive", &d.adaptive, def.adaptive);
     Explain("Reduce sudden NR brightness changes by region and depth.\n"
-            "Game lighting, highlight protection and filters remain independent.");
+            "Match game range also uses Adaptive. Filters work independently.");
     if (d.adaptive)
     {
         const bool status = live && have && st.haveFeature && !st.off;
@@ -824,22 +809,9 @@ bool PurePage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
     ImGui::EndDisabled();
     ImGui::BeginDisabled(!d.adaptive || st.inputs.lightingFailed || !have || st.Blocked());
     commit |= Bool("MatchRange", "Match game range", &d.matchRange, def.matchRange);
-    Explain("Follow the game's shadow floor, shoulder and bright tail. Keep NR midtones and colour.\n"
-            "Needs Adaptive. A flat or invalid frame passes through without range matching.");
+    Explain("Match game shadows and highlights. Soften extreme new NR peaks.\n"
+            "Needs Adaptive. Keeps the original bright lights and NR midtone detail.");
     ImGui::EndDisabled();
-    commit |= Float("HighlightProtection", "Protect whites", &d.highlightProtection, 0, 100, 101, false,
-                    def.highlightProtection, "%.0f%%");
-    Explain("Protection for new NR highlights. Higher values soften bright peaks more.\n"
-            "Zero disables protection. The game's HDR calibration stays unchanged.");
-    if (d.autoWhites)
-        ImGui::TextDisabled("Measuring one frame. Manual edits cancel.");
-    else if (m.whiteStatus == NrWhite::State::Applied)
-        ImGui::TextDisabled("Fixed at %.0f%%. Adjust manually at any time.", double(d.highlightProtection));
-    else if (m.whiteStatus == NrWhite::State::NoLift)
-        ImGui::TextWrapped("Too few added highlights. Kept %.0f%%. Try a brighter scene.", double(d.highlightProtection));
-    else if (m.whiteStatus != NrWhite::State::Idle)
-        ImGui::TextWrapped("No usable frame. Kept %.0f%%. Retry during gameplay.", double(d.highlightProtection));
-
     ImGui::Separator();
     commit |= Bool("GradeEnabled", "Filters", &d.grade.enabled, def.grade.enabled);
     Explain("Bypass the three colour controls together. The model and lighting settings stay active.");
@@ -874,7 +846,6 @@ bool PurePage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
                               "Left softens them. Whites stay neutral.");
     }
     ImGui::EndDisabled();
-    return live;
 }
 
 void HdrInput(Settings& d, const NrStatusState& st, bool have, bool& commit)
@@ -912,7 +883,7 @@ void HdrInput(Settings& d, const NrStatusState& st, bool have, bool& commit)
     Explain("Auto uses the game's exposure texture, then the scene meter. Your preference is retained.");
     float suggested = 0.0f;
     const bool canFit = have && !st.Blocked() && !st.pending && d.enabled && d.detailStrength > 0.0f &&
-                        !d.autoWhites && !commit && NrInputEV(d.generation, &suggested);
+                        !commit && NrInputEV(d.generation, &suggested);
     char fit[48] = "Fit EV###FitEV";
     if (canFit) snprintf(fit, sizeof fit, "Fit EV  %+.2f###FitEV", double(suggested));
     const float fitWidth = 7.5f * ImGui::GetFontSize();
@@ -925,14 +896,14 @@ void HdrInput(Settings& d, const NrStatusState& st, bool have, bool& commit)
     }
     Record("FitEV");
     Explain("Use one recent frame to reserve model input headroom. Choose a representative view.\n"
-            "Saves a fixed White point. Calibrate Protect whites afterwards.");
+            "Saves a fixed White point. Match game range follows the current scene.");
     ImGui::EndDisabled();
     commit |= Float("WhiteEV", "White point", &d.whiteEV, -4, 4, 49, true, g_defaults.whiteEV, "%+.2f EV");
     Explain("Higher values lower the light entering NR and leave more highlight headroom.\n"
             "The inverse mapping restores the scale. This does not set display brightness.");
     commit |= Float("Shoulder", "Shoulder", &d.shoulder, 0.50f, 0.95f, 46, false, g_defaults.shoulder, "%.2f");
     Explain("Start compressing highlights at this fraction of input white.\n"
-            "Use Protect whites on Pure NR+ to limit new peaks.");
+            "Match game range on Pure NR+ limits extreme new highlights.");
     ImGui::EndDisabled();
 }
 
@@ -1280,7 +1251,6 @@ void MenuDraw()
 #ifdef BZ_MENU_TEST
     ++g_frame;
 #endif
-    MenuCheckWhiteTimeoutLocked();
     MenuModel& m = MenuModelLocked();
     Settings& d = m.draft;
     const float fs = ImGui::GetFontSize();
@@ -1298,7 +1268,7 @@ void MenuDraw()
     ImGui::SetNextWindowPos(ImVec2(margin, margin), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(width, io.DisplaySize.y - 2.0f * margin));
     const bool open = ImGui::Begin("Banana-Zero", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-    bool whitePage = false, skyVisible = false, close = false;
+    bool skyVisible = false, close = false;
     if (open)
     {
         const Page page = Pages();
@@ -1312,7 +1282,7 @@ void MenuDraw()
         switch (page)
         {
         case Page::Pure:
-            whitePage = PurePage(m, st, haveStatus, commit);
+            PurePage(m, st, haveStatus, commit);
             break;
         case Page::Model:
             skyVisible = ModelPage(m, st, haveStatus, commit);
@@ -1333,10 +1303,9 @@ void MenuDraw()
         g_listening = -1;
     ImGui::End();
 
-    if ((!whitePage && d.autoWhites) || (!skyVisible && d.showSky))
+    if (!skyVisible && d.showSky)
     {
-        d.autoWhites = d.autoWhites && whitePage;
-        d.showSky = d.showSky && skyVisible;
+        d.showSky = false;
         commit = true;
     }
     if (commit)
@@ -1347,6 +1316,6 @@ void MenuDraw()
         MenuDragEndedLocked();
     if (close)
         MenuCloseLocked();
-    else if (open && !st.Blocked() && !st.inputs.previewFailed && d.preview != Preview::Off && d.enabled && !m.abOff && !d.autoWhites)
+    else if (open && !st.Blocked() && !st.inputs.previewFailed && d.preview != Preview::Off && d.enabled && !m.abOff)
         PreviewWindow(m);
 }

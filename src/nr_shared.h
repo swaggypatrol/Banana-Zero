@@ -63,7 +63,6 @@
 #define NR_MODE_SKY 6         // the game's depth -> the control mask: the sky sliders on the sky, 1 elsewhere
 #define NR_MODE_UNCOVER 9 // restore scene RGB from UI-corrected pass one
 #define NR_MODE_LAYERS 10 // extract only the second model's change
-#define NR_MODE_WHITE_SAMPLE 13 // read-only scene probes before the real composite
 #define NR_MODE_MAT_VIEW 12 // diagnostic plane, called only in BZ_CAPTURE
 #define NR_MODE_MATERIAL 11 // derive an external ControlMask from validated current-evaluation RR guides
 #define NR_MAT_DIFFUSE 1u
@@ -112,7 +111,7 @@
 #define NR_FLAG_BANDS 0x1000        // manual vibrance and selective colour
 #define NR_FLAG_UNRESTRICTED 0x2000 // apply the full gain without MaxGainEV
 #define NR_FLAG_PURE 0x4000         // 1:1 model RGB instead of the composite
-#define NR_FLAG_PROTECT 0x8000      // Pure NR+: soften new highlights and allow manual colour
+#define NR_FLAG_PROTECT 0x8000      // Pure NR+: Adaptive, optional range matching and manual colour
 #define NR_FLAG_STABILIZE 0x80000     // u1 contains the same-frame correction for Pure NR+
 #define NR_FLAG_STABLE_SCENE 0x100000 // Adaptive: use scene data to validate history, correct NR gain only
 #define NR_FLAG_STABLE_DEPTH 0x200000 // readable depth in t0 for exposure metering and sky compositing
@@ -159,17 +158,12 @@
 #define NR_RANGE_COLS 96u
 #define NR_RANGE_ROWS 54u
 
-// Two adjacent scene pixels per cell. Each pixel carries pre-protection peak and
-// luminance, for both the original and NR. The lighting histories end before this tail.
-#define NR_WHITE_COLS 256
-#define NR_WHITE_ROWS 144
-#define NR_WHITE_HEADER 16
-#define NR_WHITE_BYTES (NR_WHITE_HEADER + NR_WHITE_COLS * NR_WHITE_ROWS * 16)
-#define NR_WHITE_SCALE 4096.0f
-
-// Derive from the image. outWidth/outHeight still carry second-pass weights.
-inline NR_UINT NrWhiteCols(NR_UINT width) { return width / 2u < NR_WHITE_COLS ? width / 2u : NR_WHITE_COLS; }
-inline NR_UINT NrWhiteRows(NR_UINT height) { return height < NR_WHITE_ROWS ? height : NR_WHITE_ROWS; }
+// Each of the two samples per cell stores the game and NR log luminances.
+// This tail is GPU-only. Pass mix weights remain in outWidth/outHeight.
+#define NR_RANGE_HEADER 16
+#define NR_RANGE_BYTES (NR_RANGE_HEADER + NR_RANGE_COLS * NR_RANGE_ROWS * 16)
+inline NR_UINT NrRangeCols(NR_UINT width) { return width / 2u < NR_RANGE_COLS ? width / 2u : NR_RANGE_COLS; }
+inline NR_UINT NrRangeRows(NR_UINT height) { return height < NR_RANGE_ROWS ? height : NR_RANGE_ROWS; }
 
 struct NrConstants
 {
@@ -221,7 +215,7 @@ struct NrConstants
     // 1 - GlobalColour.
     NR_FLOAT castColour;
     NR_FLOAT statsScale; // fixed-point units per sum: NrStatsScale(modelWidth, modelHeight)
-    NR_FLOAT highlightCompression; // Pure NR+ curve coefficient: 0 bypasses, 1 is the default roll-off
+    NR_UINT reservedOutput; // retain the root-constant layout
     NR_FLOAT hueCos;
     NR_FLOAT hueSinScale;
     NR_FLOAT redGain;
@@ -383,24 +377,15 @@ static_assert(NR_STABILITY_BYTES >= NR_S_WORDS * 4);
 #define NR_D_WHITE 1    // the white point used, as float bits
 #define NR_D_EXPOSURE 2 // the exposure texture's value, as float bits (0 when none)
 
-// One response for the scene shader and the menu reference. Both inputs are linear.
-// Weight by the absolute NR level relative to white so a small lift on an already bright
-// cloud responds too. Only the surplus above the source and the onset is compressed.
-// For fixed source, the derivative stays positive at every finite compression.
-inline float NrProtectedPeak(float peak, float original, float white, bool linearHdr, float compression)
+// Range matching only: let NR add light normally up to the scene's bright
+// tail AND at least 35% over this pixel's own peak. Above that point the
+// slope falls smoothly from 1 towards 0, without clipping the game light.
+inline float NrRangePeak(float peak, float original, float tail)
 {
-    const float onset = linearHdr ? 0.40f * white : 0.40f;
-    const float base = original > onset ? original : onset;
-    if (peak <= base || compression <= 0.0f)
-        return peak;
-    const float room = linearHdr ? 1.40f * white : 0.90f;
-    return base + (peak - base) * (room / (room + (peak - onset) * compression));
+    const float local = original * 1.35f;
+    const float knee = local > tail ? local : tail;
+    if (peak <= knee) return peak;
+    const float excess = peak - knee;
+    const float room = 0.20f * knee;
+    return knee + excess * (room / (room + excess));
 }
-
-#ifdef __cplusplus
-inline float NrHighlightCompression(float percent)
-{
-    const float remaining = 100.0f - percent;
-    return percent / (remaining > 1.0f ? remaining : 1.0f);
-}
-#endif

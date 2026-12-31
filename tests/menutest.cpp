@@ -441,8 +441,8 @@ void TestOutputSettings()
         NrSetOutput(c, s);
         Check(c.flags == (NR_FLAG_LINEAR_HDR | NR_FLAG_PURE | NR_FLAG_PROTECT | NR_FLAG_NR_SKY |
                           NR_FLAG_GRADE | NR_FLAG_BANDS) && s.ModelInputPercent() == 100.0f && s.modelScale == 50.0f &&
-                  c.castColour == 0.0f && c.detail == 1.0f && c.colour == 1.0f && c.highlightCompression == 1.0f,
-              "output: legacy '%s' uses Pure NR+ with manual grade and protection", mode);
+                  c.castColour == 0.0f && c.detail == 1.0f && c.colour == 1.0f,
+              "output: legacy '%s' uses Pure NR+ with manual grade and Adaptive", mode);
     }
     Settings s;
     NrConstants c = {};
@@ -502,7 +502,7 @@ void TestExposureStability()
         NrSetOutput(c, s);
         Check(s.adaptive && s.nrSky && c.lightCols == 20 && c.lightRows == 12 && c.nrContrast == 0.0f &&
                   !(c.flags & NR_FLAG_GAME_LIGHT) && (c.flags & NR_FLAG_NR_SKY) &&
-                  s.highlightProtection == 65 && s.grade.waterSky == -1,
+                  s.matchRange && s.grade.waterSky == -1,
               "stability: %s upgrades to regional Adaptive with user's manual settings", mode);
         Check(SettingsWriteIni(g_ini, s, &error) && FileHas("OutputMode = pureplus", 0.0) &&
                   FileHas("ExposureStability = scene", 0.0) && !FileHas("NRContrast", 0.0) &&
@@ -536,7 +536,7 @@ void TestFilterMigration()
     WriteAll(g_ini, prior);
     Settings s = SettingsLoad(g_ini);
     const NrGrade ref = s.grade;
-    Check(!s.showSky && !s.autoWhites && !FreezeWanted() && !ref.colour &&
+    Check(!s.showSky && !FreezeWanted() && !ref.colour &&
               ref.Resolved() == ref && Near(ref.Amount(), 0.60f, 1e-6f),
           "filters: previous INI keeps exact colours without launching retired overlays");
     unsigned long error = 0;
@@ -550,7 +550,7 @@ void TestFilterMigration()
         auto back = SettingsLoad(g_ini);
         Check(back.grade == s.grade && Near(back.grade.Amount(), value, 1e-6f) &&
                   back.grade.Reference() == ref.waterSky && back.grade.warmth == ref.warmth && back.adaptive &&
-                  back.model.preset.value == 1 && back.highlightProtection == 70 && back.whiteEV == 1,
+                  back.model.preset.value == 1 && back.matchRange && back.whiteEV == 1,
               "filters: %+.2f survives reload with saved mix, model and HDR intact", value);
         const auto effective = back.grade.Resolved();
         if (value == 0.30f)
@@ -623,83 +623,40 @@ void TestObserverGate()
           "observer: 200000 unrelated callbacks, %u admitted, %u busy evaluations", admitted, skipped);
 }
 
-void TestHighlightSettings()
+void TestRangeSettings()
 {
-    for (bool hdr : { false, true })
-    {
-        float priorPeak = 2.0f;
-        bool monotone = true;
-        for (int step = 0; step <= 100; ++step)
-        {
-            const float percent = float(step);
-            const float c = NrHighlightCompression(percent);
-            const float peak = NrProtectedPeak(0.71f, 0.56f, 1.0f, hdr, c);
-            monotone &= peak < priorPeak && peak >= 0.56f &&
-                        NrProtectedPeak(0.2f, 0.1f, 1.0f, hdr, c) == 0.2f &&
-                        NrProtectedPeak(0.8f, 0.9f, 1.0f, hdr, c) == 0.8f;
-            priorPeak = peak;
-        }
-        Check(monotone, "highlights: %s protected peaks decline across all 101 settings", hdr ? "HDR" : "SDR");
-    }
-    using namespace NrWhite;
-    NrConstants layers{};
-    layers.width = 3840; layers.height = 2160;
-    layers.outWidth = 1250; layers.outHeight = 75;
-    layers.reserved = NR_COMBINE_LAYERS | NR_SHARE_SCENE;
-    const auto probe = Probe(layers);
-    Check(probe.outWidth == 1250 && probe.outHeight == 75 && probe.reserved == NR_COMBINE_LAYERS &&
-              NrWhiteCols(probe.width) == NR_WHITE_COLS && NrWhiteRows(probe.height) == NR_WHITE_ROWS,
-          "auto whites: preserve pass weights without writing into the frame-generation companion");
-    const auto grey = [](float v) {
-        const unsigned code = unsigned(std::round(v * NR_WHITE_SCALE));
-        return code | (code << 16);
-    };
-    std::vector<uint32_t> values(2048, UINT32_MAX);
-    auto measure = [&] { return Measure(values.data(), unsigned(values.size() / 4), NR_FLAG_LINEAR_HDR); };
-    Check(measure().result.state == State::TooFew, "auto whites: reject missing and UI-only readings");
-    std::fill(values.begin(), values.end(), grey(0.65f));
-    Check(measure().result.state == State::NoLift, "auto whites: leave already bright original unchanged");
-    for (int i = 1; i < 17; i += 2) values[i] = grey(12.0f);
-    Check(measure().result.state == State::NoLift, "auto whites: isolated speculars cannot set the slider");
-    for (size_t i = 1; i < values.size(); i += 2) values[i] = grey(0.78f);
-    const auto soft = measure();
-    for (size_t i = 1; i < values.size(); i += 2) values[i] = grey(1.55f);
-    const auto bright = measure();
-    Check(soft.result.state == State::Applied && soft.result.percent > 0 &&
-              bright.result.percent > soft.result.percent && bright.result.percent < 100,
-          "auto whites: measured scene requests %u%% for modest lifts, %u%% for strong lifts",
-          soft.result.percent, bright.result.percent);
-    for (size_t i = 1; i < 41; i += 2) values[i] = grey(15.0f);
-    Check(std::abs(int(measure().result.percent) - int(bright.result.percent)) <= 1,
-          "auto whites: bright outliers do not set whole frame");
-    for (size_t i = 0; i < values.size(); i += 4)
-    {
-        values[i] = grey(0.64f);
-        values[i + 1] = values[i + 3] = grey(0.80f);
-        values[i + 2] = grey(0.75f);
-    }
-    const auto texture = measure();
-    Check(texture.flat == values.size() / 4 && texture.result.state == State::Applied,
-          "auto whites: recognise recoverable local highlight contrast");
-    Check(Settings{}.highlightProtection == 50.0f && !Settings{}.autoWhites,
-          "highlights: default 50 percent with auto calibration idle");
-    WriteAll(g_ini, "HighlightProtection=-1\r\n");
-    Check(SettingsLoad(g_ini).highlightProtection == 0.0f, "highlights: lower limit");
-    WriteAll(g_ini, "HighlightProtection=110\r\n");
-    Check(SettingsLoad(g_ini).highlightProtection == 100.0f, "highlights: upper limit");
-    WriteAll(g_ini, "OutputMode=pureplus\r\nHighlightProtection=73\r\nHighlightTest=1\r\n");
-    const Settings saved = SettingsLoad(g_ini);
-    Check(saved.highlightProtection == 73.0f && !saved.autoWhites, "highlights: ini cannot start calibration");
-    Settings live = saved;
-    live.autoWhites = true;
-    char diff[128];
-    Check(SettingsDiff(saved, live, diff, sizeof diff) == 0, "highlights: request alone has no writable change");
-    SettingsPublish(live);
+    // A former manual limit must be inert in both positions. A later save
+    // retires only the deprecated controls, preserving the player's input EV.
     unsigned long error = 0;
-    Check(SettingsWriteIni(g_ini, live, &error) && FileHas("HighlightProtection = 73", 0.0) &&
-              !FileHas("HighlightTest", 0.0), "highlights: store protection only");
-    Check(!SettingsReloadIfChanged() && SettingsCurrent().autoWhites, "highlights: own save keeps request pending");
-    Check(!SettingsLoad(g_ini).autoWhites, "highlights: fresh load always starts without a pending request");
+    for (const char* pct : { "0", "50", "100" })
+    {
+        char ini[256];
+        snprintf(ini, sizeof ini, "HighlightProtection=%s\r\nHighlightTest=1\r\nWhiteEV=2\r\nMatchRange=0\r\nOtherKey=stay\r\n", pct);
+        WriteAll(g_ini, ini);
+        const auto s = SettingsLoad(g_ini);
+        Check(!s.matchRange && s.whiteEV == 2.0f && SettingsWriteIni(g_ini, s, &error) &&
+              !FileHas("HighlightProtection", 0.0) && !FileHas("HighlightTest", 0.0) &&
+              FileHas("OtherKey=stay", 0.0) && !SettingsLoad(g_ini).matchRange && SettingsLoad(g_ini).whiteEV == 2.0f,
+              "range: retire legacy protection %s, preserve EV, opt-out and other keys", pct);
+    }
+    for (float tail : { .72f, 1.0f, 2.0f })
+    {
+        bool good = true;
+        for (float original : {0.f, .2f, .75f, 5.f})
+        {
+            const float knee = std::max(original * 1.35f, tail);
+            float previous = 0;
+            for (unsigned i = 0; i < 4001; ++i)
+            {
+                const float peak = i * .005f;
+                const float value = NrRangePeak(peak, original, tail);
+                good &= value >= previous && value <= peak &&
+                        (peak <= knee ? value == peak : (value >= knee && value <= 1.20f * knee));
+                previous = value;
+            }
+        }
+        Check(good, "range: monotone soft shoulder above game pixel and %.2f scene floor", tail);
+    }
 }
 
 void TestMaskSettings()
@@ -1106,7 +1063,7 @@ void TestPanel()
     Frame();
     Frame();
     float x, y;
-    Check(Centre("ExposureStability", &x, &y) && Centre("HighlightProtection", &x, &y) &&
+    Check(Centre("ExposureStability", &x, &y) && Centre("MatchRange", &x, &y) &&
               !Centre("OutputMode", &x, &y), "panel: Pure NR+ opens directly with Adaptive");
     Check(!Centre("Intensity", &x, &y), "panel: model parameters wait on the dedicated Model page");
     Check(Click("TabModel"), "panel: open Model without unfolding Advanced");
@@ -1431,7 +1388,7 @@ void TestPanel()
     ImGui::DestroyContext();
 }
 
-void TestHighlightPanel()
+void TestRangePanel()
 {
     FullInputs();
     g_fakeStatus.haveFeature = true;
@@ -1449,8 +1406,6 @@ void TestHighlightPanel()
     MenuSetOpen(true);
     Frame();
     Frame();
-    const auto start = [] { return Click("AutoWhites") && SettingsCurrent().autoWhites; };
-    const auto stopped = [] { return !SettingsCurrent().autoWhites; };
     const auto clean = [] {
         MenuLock();
         const bool dirty = MenuModelLocked().dirty;
@@ -1460,9 +1415,9 @@ void TestHighlightPanel()
     float x, y;
     const Settings before = SettingsCurrent();
     Check(Click("ExposureStability") && !SettingsCurrent().adaptive && !clean(),
-          "panel: disable Adaptive while retaining protection");
-    Check(!Centre("NRSky", &x, &y) && Centre("HighlightProtection", &x, &y) && Centre("Hue", &x, &y),
-          "panel: sky controls follow Adaptive, grade and protection are independent");
+          "panel: disable Adaptive while retaining the range preference");
+    Check(!Centre("NRSky", &x, &y) && Centre("MatchRange", &x, &y) && Centre("Hue", &x, &y),
+          "panel: sky controls follow Adaptive, grade remains independent");
     Check(Click("ExposureStability", 0.5f, 1) && SettingsCurrent().adaptive && clean(),
           "panel: right click restores Adaptive");
     Check(Click("NRSky") && !SettingsCurrent().nrSky && !clean() && Click("NRSky", 0.5f, 1) &&
@@ -1470,73 +1425,16 @@ void TestHighlightPanel()
     auto restored = SettingsCurrent();
     restored.generation = before.generation;
     Check(restored == before, "panel: toggling Adaptive and sky preserves every other setting");
-    const bool frozen = FreezeWanted();
-    Check(start() && clean() && FreezeWanted() == frozen && SettingsCurrent().highlightProtection == 50.0f,
-          "panel: calibration is live without changing freeze, slider or file");
-    Check(!Centre("HighlightPatch", &x, &y) && Click("AutoWhites") && stopped() && clean(),
-          "panel: cancel stops request without saving or drawing a chart");
-    Check(start(), "panel: start new measurement");
-    const auto oldGeneration = Generation();
-    Check(Click("HighlightProtection", 0.98f) && stopped() && !clean(), "panel: slider wins while pending");
-    NrWhite::Submit(oldGeneration, {NrWhite::State::Applied, 18});
-    MenuOnEvaluate(nullptr);
-    Check(SettingsCurrent().highlightProtection == 100.0f, "panel: stale answer cannot overwrite manual edit");
-    Check(Click("HighlightProtection", 0.5f, 1) && SettingsCurrent().highlightProtection == 50.0f &&
-              stopped() && clean(), "panel: right-click resets to 50 percent");
-    Check(start(), "panel: click to measure");
-    NrWhite::Submit(Generation(), {NrWhite::State::Applied, 72});
-    MenuOnEvaluate(nullptr);
-    const auto fixed = SettingsCurrent();
-    MenuOnEvaluate(nullptr);
-    Check(!fixed.autoWhites && fixed.highlightProtection == 72 && !clean() &&
-          SettingsCurrent().generation == fixed.generation, "panel: one answer fixes slider exactly once");
-    auto adjusted = before;
-    adjusted.generation = fixed.generation;
-    adjusted.highlightProtection = 72;
-    Check(adjusted == fixed, "panel: only Protect whites changed");
-    Check(start(), "panel: retry on another frame");
-    NrWhite::Submit(Generation(), {NrWhite::State::NoLift, 0});
-    MenuOnEvaluate(nullptr);
-    Check(stopped() && SettingsCurrent().highlightProtection == 72, "panel: no highlights keep previous value");
-    Check(start(), "panel: waiting for a frame");
-    MenuLock();
-    MenuModelLocked().lastCommitAt -= 6.0;
-    MenuUnlock();
-    MenuOnEvaluate(nullptr);
-    Check(stopped() && SettingsCurrent().highlightProtection == 72, "panel: timeout preserves value");
-    Check(start(), "panel: waiting while paused");
-    const auto paused = Generation();
-    MenuLock();
-    MenuModelLocked().lastCommitAt -= 6.0;
-    MenuUnlock();
-    Frame();
-    Check(stopped(), "panel: paused scene expires even without DLSS evaluations");
-    NrWhite::Submit(paused, {NrWhite::State::Applied, 8});
-    MenuOnEvaluate(nullptr);
-    Check(SettingsCurrent().highlightProtection == 72, "panel: ignored answer after resuming");
-    MenuSetOpen(false);
-    Check(FileHas("HighlightProtection = 72", 5.0) && !FileHas("AutoWhites", 0.0),
-          "panel: only the fixed slider value survives saving");
-    MenuSetOpen(true);
-    Frame();
-    Frame();
-    Check(start() && Click("AB") && stopped() && Click("AB") && stopped(), "panel: A/B stops calibration");
-    Check(start() && Click("Enabled") && stopped() && Click("Enabled") && stopped(),
-          "panel: NR off stops calibration");
-    Check(start() && Click("TabModel") && Centre("Intensity", &x, &y) && stopped() &&
-              Click("TabPure") && stopped(), "panel: leaving Picture stops calibration");
-    Check(start(), "panel: auto whites starts again on Picture");
-    ImGui::SetWindowCollapsed("Banana-Zero", true);
-    Frame();
-    Check(stopped(), "panel: collapsing the window stops calibration");
-    ImGui::SetWindowCollapsed("Banana-Zero", false);
-    Frame();
-    Check(start() && clean(), "panel: calibration alone never makes the menu dirty");
-    MenuSetOpen(false);
-    Check(stopped(), "panel: closing the menu stops calibration");
-    MenuSetOpen(true);
-    Frame();
-    Check(stopped() && clean(), "panel: reopening leaves auto whites idle");
+    Check(!Centre("AutoWhites", &x, &y) && !Centre("HighlightProtection", &x, &y) &&
+          !Centre("HighlightPatch", &x, &y), "panel: no white test, calibration or separate peak slider");
+    Check(Click("MatchRange") && !SettingsCurrent().matchRange && !clean() &&
+          SettingsCurrent().whiteEV == before.whiteEV && SettingsCurrent().adaptive,
+          "panel: bypass range and peak limit together, leaving EV and Adaptive untouched");
+    Check(Click("MatchRange", 0.5f, 1) && SettingsCurrent().matchRange && clean(),
+          "panel: restore range and peak guard together");
+    Check(Click("TabModel") && Click("HdrInput") && Click("FitEV") &&
+          SettingsCurrent().whiteEV == 1.5f && SettingsCurrent().matchRange,
+          "panel: one-shot input fit remains independent of range matching");
     MenuSetOpen(false);
     ImGui::DestroyContext();
 }
@@ -2394,7 +2292,7 @@ void TestAvailability()
     st.attempted = st.haveFeature = st.adaptive = false;
     Check(locked("Preview") && usable("MenuTheme") && Click("TabPure") && visible("DLSS only") &&
           locked("Freeze") && locked("Compare") && locked("AB") && locked("ExposureStability") &&
-          locked("HighlightProtection") && locked("Hue") && usable("Enabled") && usable("Close") &&
+          locked("MatchRange") && locked("Hue") && usable("Enabled") && usable("Close") &&
           Click("Hue", 0.75f) && Click("ExposureStability"), "status: skipped frame disables output controls only");
     Check(!st.CanFreeze(false) && st.CanFreeze(true) && !st.CanCompare(true, false) && st.CanCompare(false, true),
           "status: unavailable inputs block shortcuts but always allow leaving A/B and unfreezing");
@@ -2468,7 +2366,7 @@ void TestPanelScales()
                   preview->Pos.y + preview->Size.y <= ImGui::GetIO().DisplaySize.y,
                   "layout: %s %dp, preview and histogram fit beside the menu",
                   theme == MenuTheme::Paper ? "paper" : "dark", height);
-            fits &= layout("pure", {"MatchRange", "HighlightProtection", "Hue", "Warmth", "Colour", "Colour/value", "Close"});
+            fits &= layout("pure", {"MatchRange", "Hue", "Warmth", "Colour", "Colour/value", "Close"});
             fits &= Click("TabModel") && Click("DepthSky") && Click("HdrInput");
             fits &= layout("model", {"Preset", "Style", "SkinStructure", "MaskBlendMode", "FitEV", "WhiteEV", "Shoulder",
                                      "ModelDefaults", "Close"});
@@ -2493,7 +2391,6 @@ int Shots(const wchar_t* folder, MenuTheme theme)
     MenuSetOpen(true);
     MenuLock();
     auto& draft = MenuModelLocked().draft;
-    draft.highlightProtection = 70.0f;
     draft.grade.warmth = 0.07f;
     draft.grade.waterSky = 0.60f;
     draft.grade.foliage = -0.06f;
@@ -2546,11 +2443,7 @@ int Shots(const wchar_t* folder, MenuTheme theme)
             Click(fold);
         }
     }
-    if (Click("TabPure") && Click("AutoWhites"))
-    {
-        shot("AutoWhites");
-        Click("AutoWhites");
-    }
+    Click("TabPure");
     g_fakeStatus.inputs.projection = true;
     g_fakeStatus.inputs.flags = NrFlags::Absent;
     shot("Inferred");
@@ -2717,7 +2610,7 @@ int main(int argc, char** argv)
     TestExposureStability();
     TestFilterMigration();
     TestObserverGate();
-    TestHighlightSettings();
+    TestRangeSettings();
     TestMaskSettings();
     TestModelScaleSteps();
     TestReload();
@@ -2728,7 +2621,7 @@ int main(int argc, char** argv)
     TestEvaluateCommit();
     TestShutdownSave();
     TestPanel();
-    TestHighlightPanel();
+    TestRangePanel();
     TestModelPageFirstRun();
     TestAvailability();
     TestPanelScales();
