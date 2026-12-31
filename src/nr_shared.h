@@ -12,7 +12,8 @@
 //   meter resolve     -          -             -          -             -           scene exposure meter       -
 //   encode            read       -             -          read          -           proxy          -           -
 //   fit               -          read          read       -             -           slope          value       raw
-//   composite         (depth)    read          read       read          (read)      game Output    -           -
+//   lighting field    (depth)    read          read       -             -           -              cast        -
+//   composite         (depth)    read          read       read          (read)      game Output    (cast)      -
 //   preview           -          read          read       -             -           preview        -           -
 //   dump (before)     read       read          read       read          -           -              dump        -
 //   dump (after)      read       -             -          -             -           -              dump        -
@@ -28,7 +29,7 @@
 // reads and writes it through u0 instead, in place. "exposure" is the game's exposure texture, or with the scene
 // white point our own 1x1 texture that the meter's resolve pass writes. "depth" is the game's depth texture, read
 // through a view of its depth plane alone, "motion" its motion vectors, both in the NPSR state the game hands them
-// over in; the composite reads the depth only to stripe the sky (NR_FLAG_SHOW_SKY).
+// over in. The composite reads depth for the sky overlay and the Pure NR+ sky bypass.
 //
 // The fit runs only when the model works on a smaller copy of the frame (NR_FLAG_SCALED, ModelScale below 100%):
 // nr_fit.hlsl writes three textures over the model's picture through u0-u2 (u1 is a texture there, not the buffer),
@@ -39,6 +40,8 @@
 // through u1 and divides that much of it out of each pixel's colour change.
 
 #ifdef __cplusplus
+#include "colour_grade.h"
+#include <cmath>
 #include <cstdint>
 #define NR_UINT uint32_t
 #define NR_FLOAT float
@@ -55,6 +58,25 @@
 #define NR_MODE_DUMP_AFTER 4  // frame dump, after the composite: the result
 #define NR_MODE_DILATE 5      // the game's motion vectors -> the same, dilated by depth (DilateMotion)
 #define NR_MODE_SKY 6         // the game's depth -> the control mask: the sky sliders on the sky, 1 elsewhere
+#define NR_MODE_UNCOVER 9 // restore scene RGB from UI-corrected pass one
+#define NR_MODE_LAYERS 10 // extract only the second model's change
+#define NR_MODE_MAT_VIEW 12 // diagnostic plane, called only in BZ_CAPTURE
+#define NR_MODE_MATERIAL 11 // derive an external ControlMask from validated current-evaluation RR guides
+#define NR_MAT_DIFFUSE 1u
+#define NR_MAT_SPECULAR 2u
+#define NR_MAT_NORMALS 4u
+#define NR_MAT_ROUGHNESS 8u
+#define NR_MAT_PACKED 16u
+#define NR_MAT_UNSIGNED 32u
+#define NR_MAT_HIT 64u
+#define NR_MAT_SSS 128u
+#define NR_MAT_DEPTH 256u
+#define NR_MAT_EFFECT 512u
+#define NR_MAT_PRIMARY (NR_MAT_DIFFUSE | NR_MAT_SPECULAR | NR_MAT_NORMALS | NR_MAT_ROUGHNESS)
+#define NR_COMBINE_LAYERS 1u // composite-only bits of reserved
+#define NR_SHARE_SCENE 2u
+#define NR_MODE_UI_PACK 7     // pack display backbuffer proxy and coverage into an FP16 texture
+#define NR_MODE_UI_CHECK 8    // same-frame correspondence check, before any display writes
 
 // nr_stats.hlsl
 #define NR_STATS_CLEAR 0 // zero the statistics buffer and stamp the frame number into both ends
@@ -64,13 +86,15 @@
 #define NR_STATS_RESOLVE 4 // the scene white point from that histogram, eased towards over time; empties the histogram
 #define NR_STATS_CAST 5    // the gain pass's frame-wide sums alone (NR_S_GLOBAL), for the composite of the same frame
 #define NR_STATS_SPREAD 6  // after the gain or cast pass: the greyish pixels' chroma and tint around their means
+#define NR_STATS_STABILIZE 7 // Pure NR+: one group measures the frame and updates the exposure history in u1
+#define NR_STATS_LIGHT_FIELD 8 // reference filter in the shader comparison tests
+#define NR_STATS_REGIONS 9     // Adaptive: measure and update one overlapping region per group
 
 // NrConstants.flags
 #define NR_FLAG_LINEAR_HDR 0x01     // the frame is linear HDR: white point, shoulder, sRGB. Else it is display-encoded
                                     // already and the encode is a copy.
 #define NR_FLAG_EXPOSURE 0x02       // the white point is divided by the exposure texture's value (t3): the game's,
                                     // or ours from the scene meter
-#define NR_FLAG_CARD 0x04           // the calibration card replaces the frame inside its rectangle
 #define NR_FLAG_ZEBRA 0x10          // the preview marks the shoulder and heavy compression
 #define NR_FLAG_PREVIEW_OUTPUT 0x20 // the preview shows the model's output instead of its input
 #define NR_FLAG_SCENE_RESET 0x40    // the scene white point jumps to this frame's instead of easing towards it
@@ -80,6 +104,56 @@
                                     // modelHeight at the top left of the proxy and of the model's output
 #define NR_FLAG_CAST 0x400          // the composite divides the model's white balance out (castColour),
                                     // from the sums the cast pass left in u1
+#define NR_FLAG_GRADE 0x800         // manual hue and balance
+#define NR_FLAG_BANDS 0x1000        // manual vibrance and selective colour
+#define NR_FLAG_UNRESTRICTED 0x2000 // apply the full gain without MaxGainEV
+#define NR_FLAG_PURE 0x4000         // 1:1 model RGB instead of the composite
+#define NR_FLAG_PROTECT 0x8000      // Pure NR+: soften new highlights and allow manual colour
+#define NR_FLAG_HIGHLIGHT_TEST 0x10000 // temporary neutral sun patch on the final output only
+#define NR_FLAG_TEST_U8 0x20000       // the test patch is written to 8-bit UNORM
+#define NR_FLAG_TEST_R11 0x40000      // match all three patch channels to the blue precision
+#define NR_FLAG_STABILIZE 0x80000     // u1 contains the same-frame correction for Pure NR+
+#define NR_FLAG_STABLE_SCENE 0x100000 // Adaptive: use scene data to validate history, correct NR gain only
+#define NR_FLAG_STABLE_DEPTH 0x200000 // readable depth in t0 for exposure metering and sky compositing
+#define NR_FLAG_STABLE_MOTION 0x400000 // stability t4: discount movement relative to camera flow
+#define NR_FLAG_GAME_LIGHT 0x800000   // Pure NR+: keep fine NR detail relative to the game's lighting
+#define NR_FLAG_NR_SKY 0x1000000     // keep the model's sky and stabilise only NR's relative lighting
+#define NR_FLAG_LINEAR_DEPTH 0x2000000   // view-space distance, no device far plane
+#define NR_FLAG_RELATIVE_DEPTH 0x4000000 // direction unknown, separate layers without a sky test
+#define NR_FLAG_LATE_PQ 0x8000000
+#define NR_FLAG_LATE_SCRGB 0x10000000
+#define NR_FLAG_LATE_HDR (NR_FLAG_LATE_PQ | NR_FLAG_LATE_SCRGB)
+#define NR_FLAG_UI_NATIVE 0x20000000u
+#define NR_FLAG_UI_RED 0x40000000u
+#define NR_DEPTH_NO_SKY (NR_FLAG_LINEAR_DEPTH | NR_FLAG_RELATIVE_DEPTH)
+
+// Additional scalar history in the exposure UAV. Read back only with periodic statistics.
+#define NR_SKY_OFFSET 32  // byte offset after gain and history
+#define NR_SKY_WORDS 36   // small diagnostic copy only, never the region histories
+#define NR_SKY_FILTER (NR_SKY_OFFSET + 32)     // trend.xy, baseline.xy
+#define NR_SKY_CORRECTION (NR_SKY_OFFSET + 48) // correction.xy, usable samples, end tag
+#define NR_TONE_FILTER (NR_SKY_OFFSET + 64)    // surface contrast: trend, baseline, input mean, variance
+#define NR_DEPTH_HINT (NR_TONE_FILTER + 8) // Adaptive only: layer distribution and its frame, after the camera motion
+#define NR_TONE_CORRECTION (NR_SKY_OFFSET + 80) // contrast correction, strength, samples, end tag
+#define NR_STABLE_SAMPLES 4096
+#define NR_REGION_GLOBAL (NR_SKY_OFFSET + 96) // white step, input step, restart, frame
+#define NR_REGION_DIAG (NR_SKY_OFFSET + 112)  // usable, tracked, active, peak correction (1/4096 EV)
+#define NR_LAYER_DIAG (NR_SKY_OFFSET + 128)   // valid, tracked, active depth records, cells with >= 3 bands
+
+// Adaptive outputs four floats per band and grid point. The comparison harness also uses
+// this space for the older two-float field. Statistics use a different resource.
+#define NR_LIGHT_OFFSET (NR_SKY_OFFSET + NR_SKY_WORDS * 4)
+#define NR_LIGHT_MAX_COLS 20
+#define NR_LIGHT_MAX_ROWS 12
+
+// A foreground lamp and the mountain behind it can occupy the same cell. Keep their
+// estimates in separate overlapping log-depth bands. Only the counters go to the CPU.
+#define NR_DEPTH_LAYERS 10
+#define NR_REGION_CELLS (NR_LIGHT_MAX_COLS * NR_LIGHT_MAX_ROWS)
+#define NR_REGION_RECORDS (NR_REGION_CELLS * NR_DEPTH_LAYERS)
+#define NR_REGION_BANKS (NR_LIGHT_OFFSET + NR_REGION_RECORDS * 16)
+#define NR_REGION_STRIDE 80
+#define NR_STABILITY_BYTES (NR_REGION_BANKS + 2 * NR_REGION_RECORDS * NR_REGION_STRIDE)
 
 struct NrConstants
 {
@@ -99,17 +173,12 @@ struct NrConstants
     NR_FLOAT maxGain;    // MaxGainEV
     NR_FLOAT peak;       // 2^HighlightColour: the top of the display a colour change is shown on, in white points
 
-    NR_UINT cardX;     // the calibration card's rectangle inside the frame; cardW 0 = no card
-    NR_UINT cardY;
-    NR_UINT cardW;
-    NR_UINT cardH;
-
     NR_UINT part;        // dump: 0 the reduced whole frame, 1 the full-resolution crop from the centre
     NR_UINT scale;       // preview and dump: frame pixels per picture pixel along each axis
-    NR_UINT outWidth;    // preview, dump, dilate and sky: the size of what the pass writes (the dispatch covers it)
+    NR_UINT outWidth;    // size written by preview/dump/dilate/sky, or motion subrect for NR_STATS_STABILIZE
     NR_UINT outHeight;
 
-    NR_FLOAT seconds;  // meter resolve: seconds since the frame metered before this one
+    NR_FLOAT seconds;  // elapsed time for meter resolve or exposure stability (0 starts a fresh history)
     NR_UINT splitX;    // the split screen (Compare): the composite leaves pixels left of this x as DLSS
                        // made them and draws the divider there; 0 = no split (M3)
 
@@ -129,20 +198,58 @@ struct NrConstants
     // maps between the two the same way. Without the flag: the frame's size, and 1.
     NR_UINT modelWidth;
     NR_UINT modelHeight;
-    NR_FLOAT stepX;
+    NR_FLOAT stepX; // NR_STATS_STABILIZE alone: motion vector scales in fractions of the view
     NR_FLOAT stepY;
 
     // How much of the model's white balance the composite divides out of each pixel's colour (NR_FLAG_CAST):
     // 1 - GlobalColour.
     NR_FLOAT castColour;
     NR_FLOAT statsScale; // fixed-point units per sum: NrStatsScale(modelWidth, modelHeight)
-    NR_UINT unused1;
-    NR_UINT unused2;
+    NR_FLOAT highlightCompression; // Pure NR+ curve coefficient: 0 bypasses, 1 is the original roll-off
+    NR_FLOAT hueCos;
+    NR_FLOAT hueSinScale;
+    NR_FLOAT redGain;
+    NR_FLOAT blueGain;
+    NR_FLOAT vibrance;
+    NR_FLOAT foliage;
+    NR_FLOAT firelight;
+    NR_FLOAT waterSky;
+    NR_FLOAT stone;
+    NR_FLOAT nrContrast; // Game light: mix from 5x5 detail to contrast relative to the broad lighting field
+    NR_UINT lightCols;
+    NR_UINT lightRows;
+    NR_UINT reserved;
 };
 
 #ifdef __cplusplus
-static_assert(sizeof(NrConstants) == 160, "NrConstants is passed as root constants: 4-byte scalars, 16-byte multiple");
+static_assert(sizeof(NrConstants) == 192, "NrConstants is passed as root constants: 4-byte scalars, 16-byte multiple");
 #define NR_CONSTANTS_DWORDS (uint32_t(sizeof(NrConstants) / 4))
+
+inline void NrSetColour(NrConstants& c, const NrGrade& filters)
+{
+    c.flags &= ~(NR_FLAG_GRADE | NR_FLAG_BANDS);
+    if (!filters.enabled)
+        return;
+    const NrGrade grade = filters.Resolved();
+    if (grade.hue != 0 || grade.warmth != 0 || grade.tint != 0)
+    {
+        c.flags |= NR_FLAG_GRADE;
+        const float radians = grade.hue * (3.14159265f / 180.0f);
+        c.hueCos = std::cos(radians);
+        c.hueSinScale = std::sin(radians) * 0.57735027f;
+        c.redGain = std::exp2(grade.tint + grade.warmth);
+        c.blueGain = std::exp2(grade.tint - grade.warmth);
+    }
+    if (grade.vibrance != 0 || grade.foliage != 0 || grade.firelight != 0 || grade.waterSky != 0 || grade.stone != 0)
+    {
+        c.flags |= NR_FLAG_BANDS;
+        c.vibrance = grade.vibrance;
+        c.foliage = grade.foliage;
+        c.firelight = grade.firelight;
+        c.waterSky = grade.waterSky;
+        c.stone = grade.stone;
+    }
+}
 #endif
 
 // The scene meter's buffer: a histogram of the frame's luminance in its own units, 1/8 EV bins from
@@ -241,6 +348,9 @@ inline float NrStatsScale(uint32_t width, uint32_t height)
 #define NR_GREY_REACH 128.0
 #define NR_S_TAG_LAST (NR_S_GLOBAL + NR_GLOBALS)       // frame + 1 again
 #define NR_S_WORDS (NR_S_TAG_LAST + 1)
+#ifdef __cplusplus
+static_assert(NR_STABILITY_BYTES >= NR_S_WORDS * 4);
+#endif
 
 // The frame dump (tools/bzdump.py reads it): NR_DUMP_HEADER_BYTES of words, then four pictures of the frame reduced
 // NR_DUMP_SCALE times along each axis, then the same four as a full-resolution crop from the centre, each pixel four

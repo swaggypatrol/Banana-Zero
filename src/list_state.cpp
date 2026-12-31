@@ -1,6 +1,8 @@
 // The game's compute state per command list: see list_state.h.
 
 #include "list_state.h"
+#include "late_pair.h"
+#include "late_sl.h"
 
 #include <atomic>
 #include <cstdio>
@@ -15,6 +17,8 @@ namespace
 // ID3D12GraphicsCommandList4's function table, as d3d12.h lays it out.
 enum Index : unsigned
 {
+    kClose = 9,
+    kResourceBarrier = 26,
     kReset = 10,
     kClearState = 11,
     kSetPipelineState = 25,
@@ -32,7 +36,7 @@ enum Index : unsigned
     kSetPipelineState1 = 75
 };
 
-constexpr Index kWatched[] = { kReset,
+constexpr Index kWatched[] = { kClose, kResourceBarrier, kReset,
                                kClearState,
                                kSetPipelineState,
                                kExecuteBundle,
@@ -205,6 +209,8 @@ bool Seen(ID3D12GraphicsCommandList* list)
 void Clean(ListState* s, ID3D12GraphicsCommandList* list, ID3D12PipelineState* pipeline, bool made = false)
 {
     *s = {};
+    static std::atomic<uint64_t> epoch{};
+    s->epoch = epoch.fetch_add(1, std::memory_order_relaxed) + 1;
     void** const vtable = *reinterpret_cast<void** const*>(list);
     const Table* table = FindTable(vtable);
     s->known = table != nullptr && table->complete.load(std::memory_order_acquire);
@@ -269,6 +275,7 @@ void SetConstants(ListState* s, UINT parameter, UINT offset, UINT count, const u
 HRESULT STDMETHODCALLTYPE HookReset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* allocator,
                                     ID3D12PipelineState* pipeline)
 {
+    LatePair::Stop(list);
     typedef HRESULT(STDMETHODCALLTYPE * Fn)(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*,
                                             ID3D12PipelineState*);
     const HRESULT result = Original<Fn, kReset>(list)(list, allocator, pipeline);
@@ -449,10 +456,26 @@ void STDMETHODCALLTYPE HookSetPipelineState1(ID3D12GraphicsCommandList* list, ID
     Original<Fn, kSetPipelineState1>(list)(list, stateObject);
 }
 
+HRESULT STDMETHODCALLTYPE HookClose(ID3D12GraphicsCommandList* list)
+{
+    if(uiEndInterest.load(std::memory_order_relaxed)==list)NrUIClose(list);
+    LatePair::Stop(list);
+    return Original<decltype(&HookClose),kClose>(list)(list);
+}
+void STDMETHODCALLTYPE OnColourBarriers(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* bs)
+{
+    if(uiEndInterest.load(std::memory_order_relaxed)==list)NrUIBarrier(list,count,bs);
+    if (LatePair::interest.serial)
+        LatePair::Observe(list,count,bs);
+    Original<decltype(&OnColourBarriers),kResourceBarrier>(list)(list,count,bs);
+}
+
 void* HookFor(Index index)
 {
     switch (index)
     {
+    case kClose: return reinterpret_cast<void*>(&HookClose);
+    case kResourceBarrier: return reinterpret_cast<void*>(&OnColourBarriers);
     case kReset: return reinterpret_cast<void*>(&HookReset);
     case kClearState: return reinterpret_cast<void*>(&HookClearState);
     case kSetPipelineState: return reinterpret_cast<void*>(&HookSetPipelineState);
@@ -711,6 +734,14 @@ bool Watch(ID3D12GraphicsCommandList* list)
     return taken == kWatchedCount;
 }
 } // namespace
+
+// Read-only query on the recording thread. Never install a watch here.
+uint64_t ListStateEpochIfTracked(ID3D12GraphicsCommandList* list)
+{
+    auto* s = list ? StateOf(list, false) : nullptr;
+    if (!s || !s->known || !s->epoch || s->table != *reinterpret_cast<void* const*>(list)) return 0;
+    return Seen(list) ? s->epoch : 0;
+}
 
 bool ListStateCapture(ID3D12GraphicsCommandList* list, ListState* out, const char** why)
 {

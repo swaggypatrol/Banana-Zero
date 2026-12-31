@@ -13,7 +13,7 @@ With no argument it reads every .bzdump in %LOCALAPPDATA%\\Banana-Zero\\dumps. F
     <name>.gain.png     the composite's brightness change: red brighter, blue darker, white unchanged (1 EV = full)
 
 from the whole frame reduced 4x, and the same five from the full-resolution crop at the centre (<name>.crop.*.png),
-then prints what the dump says about the frame: the white point and its sources, how the brightness lies relative to
+then prints what the dump says about the frame: the output mode, white point and its sources, how the brightness lies relative to
 it, how much went into the shoulder, and how much the composite changed.
 """
 
@@ -26,6 +26,9 @@ import zlib
 HEADER = struct.Struct("<8sIIQ16I8f64s")  # nr_dx12.cpp DumpHeader, 184 bytes
 FLAG_LINEAR = 0x01
 FLAG_EXPOSURE = 0x02
+FLAG_UNRESTRICTED = 0x2000
+FLAG_PURE = 0x4000
+FLAG_PROTECT = 0x8000
 GPU_HEADER = 64  # NR_DUMP_HEADER_BYTES
 LUMA = (0.2126, 0.7152, 0.0722)
 
@@ -197,14 +200,19 @@ def one(path):
     # The block's exposure is whatever t3 held: the game's exposure texture, or with the scene white point our own.
     source = {0: "exposure", 1: "manual", 2: "scene"}.get(h["whiteSource"], str(h["whiteSource"]))
     exposure = "%.4g" % h["exposure"] if h["flags"] & FLAG_EXPOSURE and source == "exposure" else "-"
+    if h["flags"] & FLAG_PURE:
+        mode = "pureplus" if h["flags"] & FLAG_PROTECT else "pure"
+    else:
+        mode = "unrestricted" if h["flags"] & FLAG_UNRESTRICTED else "composite"
+    limit = "%.2f" % h["maxGain"] if mode == "composite" else "off"
     print("%s: %s frame %d, %s %dx%d, %s; W %.4g (%s, pre-exposure %s, exposure %s, WhiteEV %+.2f), Shoulder %.2f, "
-          "DetailStrength %.2f, ColourStrength %.2f, MaxGainEV %.2f, HighlightRestore %.2f; centre crop %dx%d: largest "
+          "OutputMode %s, DetailStrength %.2f, ColourStrength %.2f, MaxGainEV %s, HighlightRestore %.2f; centre crop %dx%d: largest "
           "channel / W in EV p1 %s p10 %s p50 %s p90 %s p99 %s p99.9 %s; in the shoulder %.2f%%, compressed >3 EV "
-          "%.2f%%; composite change in EV p1 %s p50 %s p99 %s" % (
+          "%.2f%%; output change in EV p1 %s p50 %s p99 %s" % (
               os.path.basename(path), h["exe"], h["frame"], "RR" if h["feature"] == 13 else "SR", h["width"],
               h["height"], "linear HDR" if h["flags"] & FLAG_LINEAR else "display-encoded", h["white"],
               source, pre, exposure, h["whiteEV"], h["shoulder"],
-              h["detail"], h["colour"], h["maxGain"], h["highlight"], h["cropWidth"], h["cropHeight"],
+              mode, h["detail"], h["colour"], limit, h["highlight"], h["cropWidth"], h["cropHeight"],
               *summary["peaks"], summary["shoulder"], summary["heavy"], *summary["gain"]))
 
 

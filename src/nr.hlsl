@@ -9,6 +9,7 @@
 // Precompiled: the build turns this file into nr_shader.h (array nr_cso).
 
 #include "nr_common.hlsli"
+#include "late_colour.hlsli"
 
 Texture2D<float4> gSlope : register(t4); // ModelScale: the fit's three textures (nr_fit.hlsl), the model's picture
                                          // at their top left
@@ -18,94 +19,44 @@ RWTexture2D<float4> gTarget : register(u0); // encode: the proxy. composite: the
 RWByteAddressBuffer gDump : register(u1);   // the frame dump; for the composite, the cast pass's sums (NR_FLAG_CAST)
 
 // ---------------------------------------------------------------------------------------------------------------
-// The calibration card: a test chart drawn from formulas, in units of the white point, so that it goes
-// through the encode, the model and the composite like the scene around it. Three rows: a grey scale from 8 EV below
-// the white point to 4 above, with a banana a third of an EV brighter than its cell in each cell above white; mid
-// grey (0.18), white (1) and a bright dot (+6 EV) on black; red, green and blue at white and 2 EV above.
-
-bool InCard(uint2 q) { return (g.flags & NR_FLAG_CARD) != 0 && q.x - g.cardX < g.cardW && q.y - g.cardY < g.cardH; }
-
-float3 Card(uint2 q)
-{
-    const float2 p = float2(q - uint2(g.cardX, g.cardY)) + 0.5;
-    const float w = float(g.cardW);
-    const float h = float(g.cardH);
-    const float gap = max(2.0, floor(w / 240.0));
-    const float row1 = floor(h * 0.40);
-    const float row2 = floor(h * 0.70);
-    float x0, x1, y0, y1; // the cell p is in
-    float3 value;
-    if (p.y < row1)
-    {
-        const float cell = w / 13.0;
-        const float i = min(floor(p.x / cell), 12.0);
-        x0 = i * cell;
-        x1 = x0 + cell;
-        y0 = 0.0;
-        y1 = row1;
-        const float ev = i - 8.0;
-        value = exp2(ev) * float3(1.0, 1.0, 1.0);
-        if (ev >= 1.0)
-        {
-            // The banana: inside one circle and outside a smaller one set off towards the top right.
-            const float2 centre = float2(x0 + x1, y0 + y1) * 0.5;
-            const float r = 0.30 * min(cell, row1);
-            const float2 d1 = p - centre;
-            const float2 d2 = p - (centre + float2(0.30, -0.30) * r);
-            if (dot(d1, d1) < r * r && dot(d2, d2) >= 0.64 * r * r)
-                value *= exp2(1.0 / 3.0);
-        }
-    }
-    else if (p.y < row2)
-    {
-        const float cell = w / 3.0;
-        const float i = min(floor(p.x / cell), 2.0);
-        x0 = i * cell;
-        x1 = x0 + cell;
-        y0 = row1;
-        y1 = row2;
-        if (i < 0.5)
-            value = float3(0.18, 0.18, 0.18);
-        else if (i < 1.5)
-            value = float3(1.0, 1.0, 1.0);
-        else
-        {
-            const float2 d = p - float2(x0 + x1, y0 + y1) * 0.5;
-            const float r = 0.08 * h;
-            value = (dot(d, d) < r * r ? 64.0 : 0.0) * float3(1.0, 1.0, 1.0);
-        }
-    }
-    else
-    {
-        const float cell = w / 6.0;
-        const float i = min(floor(p.x / cell), 5.0);
-        x0 = i * cell;
-        x1 = x0 + cell;
-        y0 = row2;
-        y1 = h;
-        const float level = i < 2.5 ? 1.0 : 4.0;
-        const float k = i < 2.5 ? i : i - 3.0;
-        value = level * float3(k < 0.5 ? 1.0 : 0.0, k > 0.5 && k < 1.5 ? 1.0 : 0.0, k > 1.5 ? 1.0 : 0.0);
-    }
-    if (p.x < x0 + gap || p.x >= x1 - gap || p.y < y0 + gap || p.y >= y1 - gap)
-        value = float3(0.0, 0.0, 0.0);
-    return value;
-}
-
-// ---------------------------------------------------------------------------------------------------------------
 // What the game's depth adds (DilateMotion, the sky sliders, Show sky). The depth comes through t0, read through a
 // view of its depth plane alone (its first channel), the motion vectors through t1, each at its own subrect. Both are
 // at the render resolution in the two tested games; the passes do not count on it.
-
-// How close to the far end of the depth range a pixel must be to count as sky: where games draw the sky, or what they
-// clear the depth to and leave there. Anything real is much nearer: with the near plane at 10 cm, 1e-6 is 100 km away.
-static const float kSkyDepth = 1.0e-6;
 
 bool DepthInverted() { return (g.flags & NR_FLAG_DEPTH_INVERTED) != 0; }
 
 float GuideDepth(uint2 q) { return gFrame.Load(int3(q + uint2(g.depthBaseX, g.depthBaseY), 0)).x; }
 
-bool IsSky(float d) { return DepthInverted() ? d <= kSkyDepth : d >= 1.0 - kSkyDepth; }
+// Filter the binary coverage, never the depth or colour. The render-sized depth may have a
+// subrect inside a larger allocation. The fully covered interior uses only the sky path.
+float SkyCoverage(uint2 pixel, out float surfaceDepth)
+{
+    const uint2 guide = uint2(g.guideWidth, g.guideHeight);
+    if (g.flags & NR_DEPTH_NO_SKY)
+    {
+        const uint2 q = min((2 * pixel + 1) * guide / (2 * uint2(g.width, g.height)), guide - 1);
+        surfaceDepth = GuideDepth(q);
+        return 0.0;
+    }
+    const float2 uv = (float2(pixel) + 0.5) * float2(guide) / float2(g.width, g.height) - 0.5;
+    const float2 q = clamp(uv, 0.0, float2(guide - 1));
+    const uint2 a = uint2(q), b = min(a + 1, guide - 1);
+    const float2 f = frac(q);
+    const float4 d = float4(GuideDepth(a), GuideDepth(uint2(b.x, a.y)),
+                            GuideDepth(uint2(a.x, b.y)), GuideDepth(b));
+    const float tl = IsSky(d.x) ? 1.0 : 0.0;
+    const float tr = IsSky(d.y) ? 1.0 : 0.0;
+    const float bl = IsSky(d.z) ? 1.0 : 0.0;
+    const float br = IsSky(d.w) ? 1.0 : 0.0;
+    // Retain the existing sky blend. Choose an actual covered surface for the rest of
+    // the pixel. Interpolating device Z here would place branches at fictitious depths.
+    const float4 w = float4(1.0 - f.x, f.x, 1.0 - f.x, f.x) * float4(1.0 - f.y, 1.0 - f.y, f.y, f.y)
+                     * (1.0 - float4(tl, tr, bl, br));
+    // On exact half-texel ties choose right/bottom to match the centre rule in Regions.
+    // At 3:2 scale every third output column and row hits such a tie.
+    surfaceDepth = max(w.x, w.y) > max(w.z, w.w) ? (w.x > w.y ? d.x : d.y) : (w.z > w.w ? d.z : d.w);
+    return lerp(lerp(tl, tr, f.x), lerp(bl, br, f.x), f.y);
+}
 
 // Whether depth a is closer to the camera than depth b. Every comparison with a NaN is false: a NaN is never taken,
 // and a texel whose own depth is NaN keeps its own motion.
@@ -136,9 +87,363 @@ float Shown(float3 c, float white)
     return m > g.shoulder ? Shoulder(m, g.shoulder) / m : 1.0;
 }
 
+// Shorten the colour vector towards grey until every channel fits. Clipping one channel instead would turn
+// the hue again. The vector has zero luminance, so this leaves y alone.
+float3 FitColour(float y, float3 offset, float top)
+{
+    const float lowRoom = y / max(Max3(-offset), 1.0e-20);
+    const float highRoom = (top - y) / max(Max3(offset), 1.0e-20);
+    return y + offset * saturate(min(lowRoom, highRoom));
+}
+
+float CastSum(uint i) { return float(asint(gDump.Load((NR_S_GLOBAL + i) * 4))); }
+
+// Soft colour ranges in peak-normalised linear RGB. For positive adjustments the original full-resolution
+// pixel can identify washed-out colours. It has no influence over a strongly coloured result in another band.
+float3 Bands(float3 v)
+{
+    const float green = smoothstep(0.045, 0.24, v.g - v.b) * smoothstep(-0.15, 0.08, v.g - v.r);
+    const float warm = smoothstep(0.025, 0.19, v.r - v.b) * smoothstep(-0.035, 0.055, v.r - v.g) *
+                       smoothstep(0.005, 0.12, v.g - v.b);
+    const float blue = smoothstep(0.05, 0.28, v.b - v.r) * smoothstep(-0.16, 0.05, v.b - v.g) *
+                       smoothstep(-0.06, 0.11, v.g - v.r);
+    return float3(green, warm, blue);
+}
+
+float3 SelectiveColour(float3 c, float3 source, float white, float top)
+{
+    const float y = dot(c, kLuma);
+    if (!(y > 1.0e-20) || any(c < 0.0) || Max3(c) > top)
+        return c;
+
+    const float light = smoothstep(0.003, 0.038, y / white);
+    const float peak = Max3(c);
+    float3 v = c / peak;
+    const float sat = 1.0 - min(v.r, min(v.g, v.b));
+    const float3 src = max(source, 0.0) / max(Max3(source), 1.0e-20);
+    const float3 controls = float3(g.foliage, g.firelight, g.waterSky);
+    const float3 here = Bands(v);
+    const float3 faded = Bands(src) * (1.0 - smoothstep(0.06, 0.42, sat)) * (controls > 0.0);
+    const float highlight = smoothstep(0.55, 0.98, peak / white);
+    const float3 weight = max(here, faded) * controls * float3(1.0, highlight, 1.0) * light;
+
+    // Restore some chroma only where the source had evidence. White on both sides stays white.
+    const float recover = saturate(dot(faded * max(controls, 0.0), float3(1.0, highlight, 1.0)));
+    v = lerp(v, src, 0.65 * light * recover);
+    const float green = max(weight.x, 0.0);
+    v.r -= 0.75 * green * max(0.0, v.r - lerp(v.b, v.g, 0.53));
+    const float fire = max(weight.y, 0.0);
+    v = lerp(v, float3(1.0, 0.48, 0.09), 0.60 * fire * (1.0 - smoothstep(0.55, 0.95, sat)));
+    // Stone removes a green/magenta cast on muted surfaces. Leave the red-blue difference and selected
+    // colours alone, including a pale flame just recovered from the input.
+    const float muted = (1.0 - smoothstep(0.10, 0.48, sat)) * (1.0 - Max3(abs(weight)));
+    v.rb -= g.stone * light * muted * (0.5 * (v.r + v.b) - v.g);
+
+    const float boost = 0.90 * g.vibrance * (1.0 - sat) * light + 0.68 * (weight.x + weight.z) +
+                        0.85 * min(0.0, weight.y);
+    // Almost-white SDR flames need a little headroom for orange. No roll-off on neutral whites or in HDR.
+    const float outY = y * (1.0 - 0.15 * fire * smoothstep(0.60, 1.0, y / top));
+    const float3 offset = v * (outY / max(dot(v, kLuma), 1.0e-20)) - outY;
+    return FitColour(outY, offset * max(0.0, 1.0 + boost), top);
+}
+// Manual balance and hue in linear light. Rotate around (1,1,1) with positive angles going red -> green.
+// The component along grey drops out when we restore Rec. 709 luminance. Leave signed HDR undershoots alone.
+float3 GradeColour(float3 c, float top)
+{
+    const float y = dot(c, kLuma);
+    if (!(y > 1.0e-20) || any(c < 0.0) || Max3(c) > top)
+        return c;
+    const float3 balanced = c * float3(g.redGain, 1.0, g.blueGain);
+    const float3 v = balanced * (y / dot(balanced, kLuma));
+    const float3 rotated = (v - y) * g.hueCos + (v.zxy - v.yzx) * g.hueSinScale;
+    return FitColour(y, rotated - dot(rotated, kLuma), top);
+}
+
+// Pure NR bypasses the ratio, white balance and manual grade. The SDR model result is display-encoded.
+// For a linear target undo the same peak-based shoulder as EncodeLinear, with one scale for all channels.
+float3 DirectOutput(float3 encoded, float3 proxy, float3 frame, float white, bool linearHdr)
+{
+    if (!linearHdr)
+        return saturate(encoded);
+
+    const float3 rgb = SrgbDecode(saturate(encoded));
+    const float peak = Max3(rgb);
+    if (peak <= g.shoulder)
+        return min(rgb * white, kMaxOutput);
+
+    // 1 has no finite inverse. At the ceiling use the last distinguishable half-float below 1.
+    // If both peaks landed in the same compressed bin, the original peak is more accurate than
+    // expanding that quantised bin (particularly for lights already saturated in the proxy).
+    const float last = SrgbDecode1(1.0 - 1.0 / 2048.0);
+    const float inputPeak = Max3(max(frame, 0.0));
+    const float outputPeak = Max3(saturate(encoded));
+    float expanded = white * ShoulderInverse(min(peak, last), g.shoulder);
+    if (outputPeak == Max3(proxy))
+        expanded = inputPeak;
+    else if (outputPeak == 1.0)
+        // The input may have rounded down to the previous bin. Moving it up to 1 must never dim a light.
+        expanded = max(expanded, inputPeak);
+    return (rgb / peak) * min(expanded, kMaxOutput);
+}
+
+float3 ManualColour(float3 result, float3 source, float white, bool linearHdr)
+{
+    const float top = linearHdr ? kMaxOutput : 1.0;
+    if ((g.flags & NR_FLAG_BANDS) != 0)
+        result = SelectiveColour(linearHdr ? result : saturate(result), source, white, top);
+    if ((g.flags & NR_FLAG_GRADE) != 0)
+        result = GradeColour(linearHdr ? result : saturate(result), top);
+    return linearHdr ? result : SrgbEncode(saturate(result));
+}
+
+// Shared by the frame and its calibration patch. There is no separate opacity control on the symbol.
+float HighlightPeak(float peak, float original, float white, bool linearHdr)
+{
+    const float knee = max(original, linearHdr ? 2.0 * white : 0.80);
+    if (peak <= knee || g.highlightCompression <= 0.0)
+        return peak;
+    // Unit slope at the knee, positive above it. SDR is already bounded, so use a gentler curve
+    // to preserve differences between adjacent 8-bit levels.
+    const float room = linearHdr ? knee : 3.0 * (1.0 - knee);
+    const float extra = peak - knee;
+    return knee + room * (extra / (room + extra * g.highlightCompression));
+}
+
+// Static 8x8 ordered dithering on the test patch only. Rounding each large flat region to one
+// 8-bit code can otherwise make the sun reappear and disappear at successive slider positions.
+// On R11G11B10 use the same representable grey on all three channels to avoid a false blue edge.
+float PatchLevel(float value, uint2 q)
+{
+    if ((g.flags & (NR_FLAG_TEST_U8 | NR_FLAG_TEST_R11)) == 0)
+        return value;
+    const uint i = q.x ^ q.y;
+    const uint rank = ((i & 1) << 5) | ((q.y & 1) << 4) | ((i & 2) << 2) | ((q.y & 2) << 1) |
+                      ((i & 4) >> 1) | ((q.y & 4) >> 2);
+    const float threshold = (float(rank) + 0.5) / 64.0;
+    const bool byteTarget = (g.flags & NR_FLAG_TEST_U8) != 0;
+    const float unit = byteTarget ? 1.0 / 255.0 : exp2(floor(log2(max(value, exp2(-14.0)))) - 5.0);
+    // The largest finite value shared by all three R11G11B10 channels is the blue maximum.
+    return min(byteTarget ? 1.0 : 64512.0, floor(value / unit + threshold) * unit);
+}
+
+// A neutral sun surrounded by brighter white. Both levels represent new highlights over a dark source.
+// Use the current input white point and the game's output format. The model and the manual colour
+// controls never see this pattern, but the game's later tone mapping still acts on it.
+bool HighlightPatch(uint2 q, float white, bool linearHdr, out float value)
+{
+    value = 0.0;
+    const uint start = g.splitX == 0 ? 0 : min(g.width, g.splitX + 2);
+    const uint available = g.width - start;
+    const uint side = min(min(g.width, g.height) / 5, available * 4 / 5);
+    const uint margin = min(side / 2, (available - side) / 2);
+    const uint2 pos = q - uint2(g.width - margin - side, (g.height - side) / 2);
+    if (side < 12 || any(pos >= side))
+        return false;
+
+    // Dark surround. Fold each octant onto the same ray, with a one-pixel edge on the shape.
+    const float2 p = abs(float2(pos) + 0.5 - 0.5 * side);
+    if (max(p.x, p.y) >= 0.46 * side)
+    {
+        value = PatchLevel(linearHdr ? min(0.035 * white, kMaxOutput) : SrgbEncode1(0.035), pos);
+        return true;
+    }
+    const float2 axis = float2(max(p.x, p.y), min(p.x, p.y));
+    const float2 diag = float2(p.x + p.y, abs(p.x - p.y)) * 0.70710678;
+    const float2 ray = axis.y < diag.y ? axis : diag;
+    const float disc = length(p) - 0.15 * side;
+    const float spoke = length(ray - float2(clamp(ray.x, 0.225 * side, 0.310 * side), 0.0)) - 0.026 * side;
+    const float sun = saturate(0.5 - min(disc, spoke));
+    const float peak = linearHdr ? min(lerp(8.0, 4.0, sun) * white, kMaxOutput) : lerp(1.0, 0.95, sun);
+    const float rolled = HighlightPeak(peak, 0.0, white, linearHdr);
+    value = PatchLevel(linearHdr ? rolled : SrgbEncode1(rolled), pos);
+    return true;
+}
+
+// Game light. Only the *change* in log luminance passes through the small spatial filter.
+// The 8x8 tile and its 2-pixel border come from immutable input/model textures. Reading
+// neighbours from the in-place output would race neighbouring threads at tile boundaries.
+groupshared float2 sLighting[12 * 12];
+
+void LoadLighting(int2 origin, uint lane)
+{
+    [loop] for (uint i = lane; i < 144; i += 64)
+    {
+        const int2 q = clamp(origin + int2(i % 12, i / 12) - 2, 0, int2(g.width, g.height) - 1);
+        const float3 p = gProxy.Load(int3(q, 0)).rgb;
+        const float3 o = gModel.Load(int3(q, 0)).rgb;
+        const float yp = dot(ProxyLinear(p), kLuma);
+        const float yo = dot(ProxyLinear(o), kLuma);
+        const bool valid = all(isfinite(p)) && all(isfinite(o)) && min(yp, yo) > 1.0e-6;
+        const float2 ev = log2(max(float2(yp, yo), 1.0e-6));
+        sLighting[i] = valid ? float2(ev.x, ev.y - ev.x) : float2(-100.0, 0.0);
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// Interpolate the moments before normalizing. Never fetch a neighbour's colour or a previous
+// frame's pixels. Adjacent regions share both samples and a continuous lighting estimate.
+float2 BroadLighting(uint2 pixel)
+{
+    const uint2 grid = uint2(g.lightCols, g.lightRows);
+    const float2 uv = (float2(pixel) + 0.5) * float2(grid) / float2(g.width, g.height) - 0.5;
+    const float2 p = clamp(uv, 0.0, float2(grid - 1));
+    const uint2 a = uint2(p), b = min(a + 1, grid - 1);
+    const float2 f = frac(p);
+    const float2 tl = asfloat(gDump.Load2(LightAddress(a)));
+    const float2 tr = asfloat(gDump.Load2(LightAddress(uint2(b.x, a.y))));
+    const float2 bl = asfloat(gDump.Load2(LightAddress(uint2(a.x, b.y))));
+    const float2 br = asfloat(gDump.Load2(LightAddress(b)));
+    return lerp(lerp(tl, tr, f.x), lerp(bl, br, f.x), f.y);
+}
+
+// Interpolate within the pixel's depth layer. A cell containing only sky or an unrelated
+// foreground must contribute neither a correction nor a zero that dilutes an adjacent ridge.
+float2 RegionEV(uint2 cell, uint layer, float inputEV)
+{
+    const float4 r = asfloat(gDump.Load4(RegionOutput(cell, layer)));
+    const float local = r.x + r.y * clamp(inputEV - r.z, -2.5, 2.5);
+    return float2(local * r.w, r.w);
+}
+
+float2 LayerEV(uint2 a, uint2 b, float2 f, uint layer, float x)
+{
+    const float2 tl = RegionEV(a, layer, x);
+    const float2 tr = RegionEV(uint2(b.x, a.y), layer, x);
+    const float2 bl = RegionEV(uint2(a.x, b.y), layer, x);
+    const float2 br = RegionEV(b, layer, x);
+    return lerp(lerp(tl, tr, f.x), lerp(bl, br, f.x), f.y);
+}
+
+float AdaptiveExposure(uint2 pixel, float3 proxy, float surfaceDepth)
+{
+    const uint4 global = gDump.Load4(NR_REGION_GLOBAL);
+    if (global.w != g.frame || global.z != 0 || !all(isfinite(proxy)))
+        return 1.0;
+    const uint2 size = uint2(g.lightCols, g.lightRows);
+    const float2 uv = (float2(pixel) + 0.5) / float2(g.width, g.height);
+    const float2 p = clamp(uv * float2(size) - 0.5, 0.0, float2(size - 1));
+    const uint2 a = uint2(p), b = min(a + 1, size - 1);
+    const float2 f = frac(p);
+    const float x = log2(max(dot(ProxyLinear(proxy), kLuma), 1.0e-6));
+    const uint hint = (g.flags & NR_FLAG_RELATIVE_DEPTH) ? gDump.Load(NR_DEPTH_HINT) : 0;
+    const float z = (g.flags & NR_FLAG_STABLE_DEPTH) && isfinite(surfaceDepth)
+                  ? DepthLayer(SurfaceLogDepth(surfaceDepth, hint)) : 0.0;
+    const uint lo = uint(z);
+    float2 estimate = LayerEV(a, b, f, lo, x);
+    if (frac(z) > 0.0)
+        estimate = lerp(estimate, LayerEV(a, b, f, min(lo + 1u, NR_DEPTH_LAYERS - 1u), x), frac(z));
+    // Never feed the global input meter or a different surface's gain back into the frame.
+    const float delta = estimate.x / max(estimate.y, 1e-5) * smoothstep(0.005, 0.12, estimate.y);
+    return exp2(clamp(delta, -1.0, 1.0));
+}
+
+float3 GameLight(float3 model, float3 source, uint2 pixel, uint2 local, bool linearHdr, bool changed)
+{
+    const int centre = int(local.y + 2) * 12 + int(local.x + 2);
+    const float2 here = sLighting[centre];
+    if (here.x < -90.0 || any(source < 0.0))
+        return source;
+    // Weight by the original scene to avoid importing a torch's gain into a nearby dark wall.
+    // A uniform NR change cancels even when its sign flips every frame. Fine contrast survives.
+    float sum = 0.0, mass = 0.0, variation = 0.0;
+    [unroll] for (int y = -2; y <= 2; ++y)
+    {
+        [unroll] for (int x = -2; x <= 2; ++x)
+        {
+            const float2 v = sLighting[centre + y * 12 + x];
+            const float diff = v.x - here.x;
+            const float weight = v.x < -90.0 ? 0.0 : 1.0 / (1.0 + 4.0 * diff * diff);
+            sum += weight * v.y;
+            mass += weight;
+            variation += weight * min(1.0, abs(diff) + abs(v.y - here.y));
+        }
+    }
+    float detail = clamp(here.y - sum / max(mass, 1.0), -0.5, 0.5);
+    if (g.nrContrast > 0.0 && (g.flags & NR_FLAG_STABILIZE))
+    {
+        const float2 broad = BroadLighting(pixel);
+        const float adjusted = SurfaceDelta(here.x, here.y, asfloat(gDump.Load(NR_TONE_CORRECTION)));
+        const float relative = adjusted - broad.x / max(broad.y, 1.0e-6);
+        // A common exposure swing cancels in both residuals. Mix only those residuals.
+        // Keep full slope through 1.5 stops, then ease towards 2 stops for outliers.
+        const float extra = max(abs(relative) - 1.5, 0.0);
+        const float texture = relative - sign(relative) * extra * (extra / (0.5 + extra));
+        float confidence = smoothstep(0.01, 0.10, broad.y) * smoothstep(-17.0, -12.5, here.x)
+                           * (1.0 - smoothstep(-1.6, -0.55, here.x));
+        // When depth is absent, preserve the old response on bright featureless sky.
+        if (!(g.flags & NR_FLAG_STABLE_DEPTH))
+            confidence *= 1.0 - smoothstep(-4.0, -2.5, here.x)
+                                * (1.0 - smoothstep(0.005, 0.05, variation / max(mass, 1.0)));
+        detail = lerp(detail, texture, g.nrContrast * confidence);
+    }
+    if (!changed && detail == 0.0)
+        return source;
+    const float3 colour = ProxyLinear(model);
+    const float top = linearHdr ? kMaxOutput : 1.0;
+    const float target = min(top, dot(source, kLuma) * exp2(detail));
+    const float3 result = colour * (target / max(dot(colour, kLuma), 1.0e-6));
+    return FitColour(target, result - target, top);
+}
+
+// Current-frame NR sky. Scale only its relative luminance, keeping the model's colour,
+// the game's underlying HDR light and the current spatial pattern of the clouds.
+float3 SkyLighting(float3 source, float3 proxy, float3 model, bool linearHdr)
+{
+    const float3 p = ProxyLinear(proxy), o = ProxyLinear(model);
+    const float yp = dot(p, kLuma), yo = dot(o, kLuma);
+    if (min(yp, yo) < 1.0e-6 || any(source < 0.0))
+        return source;
+    const float2 endpoints = asfloat(gDump.Load2(NR_SKY_CORRECTION));
+    const float correction = lerp(endpoints.x, endpoints.y, SkyBand(yp));
+    if (all(proxy == model) && correction == 0.0)
+        return source;
+    // The saturated sun supplies no reliable exposure reading. Keep its direct emission.
+    const float confidence = 1.0 - smoothstep(0.92, 1.0, Max3(p));
+    const float gain = SkyDeltaEV(p, o, yp, yo) + correction;
+    const float top = linearHdr ? kMaxOutput : 1.0;
+    const float target = min(top, dot(source, kLuma) * exp2(gain));
+    const float3 sky = FitColour(target, o * (target / yo) - target, top);
+    return lerp(source, sky, confidence);
+}
+
+// A bright light keeps its immediate response. Both lighting paths meet in linear light.
+// Their highlights are protected separately and the player's manual grade is applied once.
+float3 ProtectOutput(float3 direct, float3 frame, float white, bool linearHdr, float exposure,
+                     float sky, float3 skyLight)
+{
+    const float3 source = linearHdr ? frame : SrgbDecode(saturate(frame));
+    float3 light = linearHdr ? direct : SrgbDecode(saturate(direct));
+    float factor = 1.0;
+    if (exposure != 1.0)
+    {
+        const float level = max(Max3(source), Max3(light)) / white;
+        // Wide transition keeps the luminance ramp monotone even at the maximum +1 EV.
+        factor = lerp(exposure, 1.0, smoothstep(0.10, 0.72, level));
+        if (!linearHdr)
+            factor = min(factor, 1.0 / max(Max3(light), 1.0e-8));
+        light *= factor;
+    }
+    const float peak = Max3(light);
+    const float rolled = HighlightPeak(peak, Max3(source), white, linearHdr);
+    if (rolled < peak)
+        light *= rolled / peak;
+    else if (sky == 0.0 && factor == 1.0 && (g.flags & (NR_FLAG_GRADE | NR_FLAG_BANDS)) == 0)
+        return direct; // preserve even the SDR code values exactly
+    if (sky > 0.0)
+    {
+        const float skyPeak = Max3(skyLight);
+        const float protectedPeak = HighlightPeak(skyPeak, Max3(source), white, linearHdr);
+        if (protectedPeak < skyPeak)
+            skyLight *= protectedPeak / skyPeak;
+        light = sky >= 1.0 ? skyLight : lerp(light, skyLight, sky);
+    }
+    return ManualColour(light, source, white, linearHdr);
+}
+
 float3 ApplyChange(float3 frame, float change, float3 chroma, float white, bool linearHdr)
 {
-    const float gain = clamp(change * g.detail, -g.maxGain, g.maxGain);
+    const float requested = change * g.detail;
+    const float gain = (g.flags & NR_FLAG_UNRESTRICTED) != 0 ? requested : clamp(requested, -g.maxGain, g.maxGain);
     const float3 c = linearHdr ? frame : SrgbDecode(saturate(frame));
     const float3 scaled = c * exp2(gain);
     const float at = (linearHdr ? Shown(c, white) : 1.0) * dot(max(scaled, 0.0), kLuma);
@@ -146,7 +451,9 @@ float3 ApplyChange(float3 frame, float change, float3 chroma, float white, bool 
     // A colour change may not push a channel below zero, or further below than the frame itself had it; nothing may
     // go above what the Output can store, unless the frame was already there.
     result = clamp(result, min(scaled, 0.0), max(c, kMaxOutput));
-    return linearHdr ? result : SrgbEncode(saturate(result));
+    if ((g.flags & NR_FLAG_UNRESTRICTED) != 0)
+        result = clamp(result, -kMaxOutput, kMaxOutput);
+    return ManualColour(result, c, white, linearHdr);
 }
 
 // GlobalColour (NR_FLAG_CAST): the model's white balance, measured on this frame by the cast pass (nr_stats.hlsl) as a
@@ -157,7 +464,6 @@ float3 ApplyChange(float3 frame, float change, float3 chroma, float white, bool 
 // by several per cent within seconds as the scene changes. The model can white-balance only what its output has room
 // for, so the share divided out fades from all of it below the shoulder to none where the model's input is at its top
 // (a white highlight it left white keeps its colour).
-float CastSum(uint i) { return float(asint(gDump.Load((NR_S_GLOBAL + i) * 4))); }
 
 // The white balance from the cast and spread passes' sums, R and B over G in EV: the intercept b of the tint as a
 // linear function of the greyish pixel's own chroma c (GreyChroma), tint = b + A c, by least squares weighted by
@@ -199,7 +505,7 @@ float2 CastTint(float grey, float prior)
 
 void TakeCastOff(inout float3 chroma, float3 light)
 {
-    if ((g.flags & NR_FLAG_CAST) == 0)
+    if ((g.flags & NR_FLAG_CAST) == 0 || g.castColour == 0.0)
         return;
     const float grey = CastSum(NR_G_GREY);
     const float luminance = dot(light, kLuma);
@@ -220,7 +526,7 @@ void TakeCastOff(inout float3 chroma, float3 light)
 // of the proxy and of its output; each of its texels spans stepX x stepY frame pixels.
 
 // The light the model's input holds for a frame value, before sRGB (what ProxyLinear gives back): the white point and
-// the shoulder for linear HDR, the decoded value for a display-encoded frame. `frame` has the card in it already.
+// the shoulder for linear HDR, the decoded value for a display-encoded frame.
 float3 ProxyLight(float3 frame, float white, bool linearHdr)
 {
     return linearHdr ? min(EncodeLinear(frame, white, g.shoulder), 1.0) : SrgbDecode(saturate(Clean(frame)));
@@ -248,9 +554,7 @@ float3 EncodeScaled(uint2 q, bool linearHdr)
             if (w <= 0.0)
                 continue;
             const uint2 pixel = uint2(x, y);
-            float3 frame = gFrame.Load(int3(pixel + uint2(g.baseX, g.baseY), 0)).rgb;
-            if (linearHdr && InCard(pixel))
-                frame = Card(pixel) * white;
+            const float3 frame = gFrame.Load(int3(pixel + uint2(g.baseX, g.baseY), 0)).rgb;
             sum += w * ProxyLight(frame, white, linearHdr);
             weight += w;
         }
@@ -396,11 +700,53 @@ float4 DumpProxy(uint2 id, bool linearHdr)
 
 // ---------------------------------------------------------------------------------------------------------------
 
+// A previous good frame is not evidence for a new terminal surface. Recheck
+// 256 distributed points this frame before applying any change, on the GPU.
+#include "material.hlsli"
+#include "nr_layers.hlsli"
+groupshared uint2 uiMatches[64];
 [numthreads(8, 8, 1)]
-void CSMain(uint3 id : SV_DispatchThreadID)
+void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex)
 {
     const uint2 base = uint2(g.baseX, g.baseY);
     const bool linearHdr = (g.flags & NR_FLAG_LINEAR_HDR) != 0;
+    if (g.mode == NR_MODE_LAYERS) { ExtractLayers(id.xy,local.xy,lane); return; }
+    if (g.mode == NR_MODE_UNCOVER)
+    {
+        if (id.x<g.width && id.y<g.height)
+            gTarget[id.xy]=float4(Uncover(id.xy,gModel.Load(int3(id.xy,0)).rgb),1);
+        return;
+    }
+    if (g.mode == NR_MODE_UI_CHECK)
+    {
+        uint2 valid = 0;
+        [unroll] for (uint i=0; i<4; ++i)
+        {
+            uint2 xy = local.xy*2 + uint2(i&1, i>>1);
+            int3 uv = int3((2*xy+1)*uint2(g.width,g.height)/32,0);
+            float4 mask = gModel.Load(uv);
+            float a = (g.flags & NR_FLAG_UI_RED) ? mask.r : mask.a;
+            float3 delta = abs(gProxy.Load(uv).rgb - gFrame.Load(uv).rgb);
+            if (!isfinite(a) || a<0 || a>1 || !all(isfinite(delta))) valid.y += 256;
+            else if (a<=0.001)
+            {
+                ++valid.x;
+                if (Max3(delta)>0.0045) ++valid.y;
+            }
+        }
+        uiMatches[lane] = valid;
+        [unroll] for (uint step=32; step>0; step>>=1)
+        {
+            GroupMemoryBarrierWithGroupSync();
+            if (lane<step) uiMatches[lane] += uiMatches[lane+step];
+        }
+        if (lane==0)
+            gTarget[uint2(0,0)] = (uiMatches[0].x>=64 && uiMatches[0].y*100<=uiMatches[0].x) ? 1.0 : 0.0;
+        return;
+    }
+    // Uniform branch, before all per-thread bounds checks, including the split divider.
+    if (g.mode == NR_MODE_COMPOSITE && (g.flags & NR_FLAG_GAME_LIGHT) != 0)
+        LoadLighting(int2(id.xy - local.xy), lane);
 
     if (g.mode == NR_MODE_DILATE)
     {
@@ -424,6 +770,20 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             }
         }
         gTarget[id.xy] = float4(gModel.Load(int3(best + uint2(g.motionBaseX, g.motionBaseY), 0)).xy, 0.0, 0.0);
+        return;
+    }
+    if (g.mode == NR_MODE_MAT_VIEW)
+    {
+        if(id.x<g.width && id.y<g.height)
+        {
+            uint2 q=(2*id.xy+1)*uint2(g.outWidth,g.outHeight)/(2*uint2(g.width,g.height));
+            gTarget[id.xy]=float4(.5*gFrame.Load(int3(q,0)).xyz,1.0);
+        }
+        return;
+    }
+    if (g.mode == NR_MODE_MATERIAL)
+    {
+        if (id.x < g.outWidth && id.y < g.outHeight) gTarget[id.xy] = MaterialControls(id.xy);
         return;
     }
     if (g.mode == NR_MODE_SKY)
@@ -500,6 +860,19 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         return;
     const uint2 pos = id.xy + base;
 
+    if (g.mode == NR_MODE_UI_PACK)
+    {
+        // The old and new model builds both read only UI.a and Backbuffer.rgb.
+        // Never feed raw HDR codes, camera-linear values or premultiplied UI to NR.
+        float3 back = gFrame.Load(int3(pos,0)).rgb;
+        float4 mask = gModel.Load(int3(pos,0));
+        float a = (g.flags & NR_FLAG_UI_RED) ? mask.r : mask.a;
+        float3 encoded = linearHdr ? SrgbEncode(min(EncodeLinear(LateDecode(back), WhitePoint(), g.shoulder), 1.0))
+                                   : saturate(Clean(back));
+        gTarget[pos] = float4(encoded, isfinite(a) && a >= 0.0 && a <= 1.0 ? a : 1.0);
+        return;
+    }
+
     if (g.mode == NR_MODE_ENCODE)
     {
         const float4 frame = gFrame.Load(int3(pos, 0));
@@ -507,8 +880,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         if (linearHdr)
         {
             const float white = WhitePoint();
-            const float3 c = InCard(id.xy) ? Card(id.xy) * white : frame.rgb;
-            proxy = SrgbEncode(min(EncodeLinear(c, white, g.shoulder), 1.0));
+            proxy = SrgbEncode(min(EncodeLinear(LateDecode(frame.rgb), white, g.shoulder), 1.0));
         }
         else
             proxy = saturate(Clean(frame.rgb)); // display-encoded already: the model gets it as it is
@@ -518,59 +890,129 @@ void CSMain(uint3 id : SV_DispatchThreadID)
 
     // The composite, in place: this pixel of the game's Output is read, then written, by this thread alone (a typed
     // UAV load; nr_dx12.cpp checks the format supports it).
-    float4 frame = gTarget[pos];
+    const float4 rawFrame = gTarget[pos];
+    const float4 frame = float4(LateDecode(rawFrame.rgb), rawFrame.a);
+    const bool withUI = (g.flags & NR_FLAG_UI_NATIVE) != 0;
+    const bool share = withUI && (g.reserved & NR_SHARE_SCENE);
+    if (share) gCompanion[id.xy] = rawFrame;
+    const float4 back = withUI ? gValue.Load(int3(pos,0)) : rawFrame;
+    const float4 ui = withUI ? gRaw.Load(int3(pos,0)) : 0.0;
+    const float visible = 1.0 - ui.a;
     const float white = linearHdr ? WhitePoint() : 1.0;
     bool write = false;
-    if (InCard(id.xy))
-    {
-        frame.rgb = Card(id.xy) * white;
-        write = true;
-    }
     float4 result = frame;
-    // The split screen: left of the divider the frame stays as DLSS made it (the card still shows, it is
-    // part of the frozen picture); the divider itself is two pixels, one dark, one white, so it shows on anything.
+    // DLSS on the left, NR on the right. The divider is dark on one side and white on the other.
     const bool left = g.splitX != 0 && id.x < g.splitX;
+    if (withUI)
+    {
+        // A split or unmodified pixel must always come from the real game image.
+        // Refuse untagged UI, opaque edges, out-of-range colours and bright UI.
+        bool unmatched = ui.a <= 0.001 && Max3(abs(back.rgb-rawFrame.rgb)) > 0.005;
+        bool hot = ((g.flags & NR_FLAG_LATE_PQ) && max(Max3(back.rgb),Max3(rawFrame.rgb)) >= 669.5/1023.0) ||
+                   ((g.flags & NR_FLAG_LATE_SCRGB) && max(Max3(back.rgb),Max3(rawFrame.rgb)) >= 406.0/80.0);
+        if (gSlope.Load(int3(0,0,0)).r < 0.5 || unmatched || visible <= 0.01 || hot || !all(isfinite(back)) || !all(isfinite(frame)) ||
+            (left && id.x + 2 < g.splitX))
+        {
+            gTarget[pos] = back;
+            return;
+        }
+    }
     if (g.splitX != 0 && id.x + 2 >= g.splitX && id.x < g.splitX + 2)
     {
         result.rgb = id.x < g.splitX ? float3(0.0, 0.0, 0.0) : float3(white, white, white);
-        gTarget[pos] = result;
+        result.rgb = LateEncode(result.rgb);
+        gTarget[pos] = withUI && ui.a > 0.001 ? back : float4(result.rgb,back.a);
         return;
     }
-    // DetailStrength 0 leaves the pixel exactly as DLSS made it (it is not even written), and so do a model output
-    // identical to its input (around the pixel, with ModelScale) and a frame value that is not a number already.
-    if (!left && g.detail != 0.0 && all(isfinite(frame.rgb)))
+    // Colour correction covers the whole NR side, even where the model did nothing. DetailStrength 0 and non-finite
+    // inputs still bypass the whole composite.
+    const bool active = !left && g.detail != 0.0 && all(isfinite(frame.rgb));
+    if (active && (g.flags & NR_FLAG_PURE) != 0)
     {
-        if (Scaled())
+        // Pure NR always requests a full-size model input. Keep alpha, overlays, and split-screen behaviour.
+        float3 model = gModel.Load(int3(id.xy, 0)).rgb;
+        const float3 proxy = gProxy.Load(int3(id.xy, 0)).rgb;
+        // Native output already includes the game's UI. Recover just the scene
+        // for the nonlinear HDR inverse and manual controls; reapply coverage
+        // exactly once in linear light against the real, untouched backbuffer.
+        if (withUI) model = saturate(proxy + (model - ui.rgb) / max(visible,0.01));
+        if ((g.reserved & NR_COMBINE_LAYERS) != 0) model=ApplyLayers(id.xy,model,withUI);
+        const bool changed = any(model != proxy);
+        const bool protect = (g.flags & NR_FLAG_PROTECT) != 0;
+        const bool grade = (g.flags & (NR_FLAG_GRADE | NR_FLAG_BANDS)) != 0;
+        float exposure = 1.0;
+        const bool gameLight = (g.flags & NR_FLAG_GAME_LIGHT) != 0;
+        float sky = 0.0, surfaceDepth = 0.0;
+        if (protect && (g.flags & NR_FLAG_STABLE_DEPTH) && ((g.flags & NR_FLAG_STABLE_SCENE) || gameLight))
+            sky = SkyCoverage(id.xy, surfaceDepth);
+        if (sky < 1.0 && (g.flags & NR_FLAG_STABILIZE) && !gameLight)
+            exposure = (g.flags & NR_FLAG_STABLE_SCENE) && g.lightCols && g.lightRows
+                     ? AdaptiveExposure(id.xy, proxy, surfaceDepth) : asfloat(gDump.Load(0));
+        const bool useSky = sky > 0.0 && (g.flags & NR_FLAG_NR_SKY) && (g.flags & NR_FLAG_STABILIZE);
+        if (sky >= 1.0 && !useSky)
         {
-            float change;
-            float3 chroma;
-            const float3 light = ProxyLight(frame.rgb, white, linearHdr);
-            if (ScaledChange(id.xy, Guide(light), change, chroma))
+            // SkyTone and SkyStructure are only model inputs. Guarantee an actual bypass here,
+            // including clipped highlights and the midtone exposure correction.
+            if (grade)
             {
-                TakeCastOff(chroma, light);
-                result.rgb = ApplyChange(frame.rgb, change, chroma, white, linearHdr);
+                const float3 source = linearHdr ? frame.rgb : ProxyLinear(frame.rgb);
+                result.rgb = ManualColour(source, source, white, linearHdr);
                 write = true;
             }
+        }
+        else if (all(isfinite(model)) && (changed || useSky || (protect && (grade || exposure != 1.0 || g.nrContrast > 0.0))))
+        {
+            float3 direct = frame.rgb;
+            const float3 source = linearHdr ? frame.rgb : ProxyLinear(frame.rgb);
+            float3 skyLight = source;
+            if (useSky)
+                skyLight = SkyLighting(source, proxy, model, linearHdr);
+            if (sky < 1.0 && gameLight && (changed || g.nrContrast > 0.0))
+            {
+                const float3 light = GameLight(model, source, id.xy, local.xy, linearHdr, changed);
+                direct = linearHdr ? light : SrgbEncode(saturate(light));
+            }
+            else if (sky < 1.0 && changed)
+                direct = DirectOutput(model, proxy, frame.rgb, white, linearHdr);
+            result.rgb = protect ? ProtectOutput(direct, frame.rgb, white, linearHdr, exposure, sky, skyLight) : direct;
+            write = true;
+        }
+    }
+    else if (active)
+    {
+        float change = 0.0;
+        float3 chroma = 0.0;
+        bool changed;
+        if (Scaled())
+        {
+            const float3 light = ProxyLight(frame.rgb, white, linearHdr);
+            changed = ScaledChange(id.xy, Guide(light), change, chroma);
+            if (changed)
+                TakeCastOff(chroma, light);
         }
         else
         {
             const float3 proxyEncoded = gProxy.Load(int3(id.xy, 0)).rgb;
             const float3 modelEncoded = gModel.Load(int3(id.xy, 0)).rgb;
-            if (any(modelEncoded != proxyEncoded))
+            changed = any(modelEncoded != proxyEncoded);
+            if (changed)
             {
                 const float3 p = ProxyLinear(proxyEncoded);
                 const float3 o = ModelLinear(modelEncoded, proxyEncoded);
-                const float change = ModelGain(p, o);
-                float3 chroma = ModelChroma(p, o);
+                change = ModelGain(p, o);
+                chroma = ModelChroma(p, o);
                 TakeCastOff(chroma, p);
-                result.rgb = ApplyChange(frame.rgb, change, chroma, white, linearHdr);
-                write = true;
             }
+        }
+        if (changed || (g.flags & (NR_FLAG_GRADE | NR_FLAG_BANDS)) != 0)
+        {
+            result.rgb = ApplyChange(frame.rgb, change, chroma, white, linearHdr);
+            write = true;
         }
     }
 
     // Show sky: purple stripes over what counts as sky, on both sides of the split screen, as bright as the white point.
-    if ((g.flags & NR_FLAG_SHOW_SKY) != 0 && ((id.x + id.y) / 8) % 2 == 0 && !InCard(id.xy))
+    if ((g.flags & NR_FLAG_SHOW_SKY) != 0 && ((id.x + id.y) / 8) % 2 == 0)
     {
         if (IsSky(GuideDepth(DepthTexel(id.xy, uint2(g.width, g.height)))))
         {
@@ -591,6 +1033,47 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             write = true;
         }
     }
+    if ((g.flags & NR_FLAG_HIGHLIGHT_TEST) != 0)
+    {
+        float level;
+        if (HighlightPatch(id.xy, white, linearHdr, level))
+        {
+            result.rgb = level.xxx;
+            write = true;
+        }
+    }
+    if (withUI)
+    {
+        float3 raw = back.rgb;
+        if (write && all(isfinite(result.rgb)))
+        {
+            if (g.flags & NR_FLAG_LATE_HDR)
+            {
+                float3 mapped = LateResult(rawFrame.rgb,frame.rgb,result.rgb,white);
+                if (share) gCompanion[id.xy]=float4(mapped,rawFrame.a);
+                if (any(mapped != rawFrame.rgb))
+                {
+                    float3 scene = LateDecode(mapped);
+                    float3 shown = LateDecode(back.rgb);
+                    float3 candidate = shown + visible*(scene-frame.rgb);
+                    float limit = max(Max3(shown),2.0*white);
+                    candidate *= min(1.0,limit/max(1e-6,Max3(candidate)));
+                    if (all(isfinite(candidate))) raw = all(back.rgb == rawFrame.rgb) && ui.a == 0.0 ? mapped : LateEncode(candidate);
+                }
+            }
+            else
+            {
+                if (share) gCompanion[id.xy]=float4(saturate(result.rgb),rawFrame.a);
+                raw = saturate(back.rgb + visible*(result.rgb-rawFrame.rgb));
+            }
+        }
+        gTarget[pos]=float4(raw,back.a);
+        return;
+    }
     if (write)
+    {
+        if (g.flags & NR_FLAG_LATE_HDR)
+            result.rgb = LateResult(rawFrame.rgb, frame.rgb, result.rgb, white);
         gTarget[pos] = result;
+    }
 }

@@ -15,13 +15,8 @@
 //   - menu_model.cpp: the draft, A/B, when the file is due, a reload behind the menu
 //   - menu.cpp: an evaluation waiting for the menu follows a commit made by the present, keeping A/B and the save due
 //   - the panel: a slider dragged with the mouse publishes every step at once and logs the drag once, when the mouse
-//     lets go; a right-click puts the default back; a box commits at once; the card freezes the frame and the freeze
-//     box unfreezes it, unticking the card undoes the freeze it made; skin structure takes no input until the auto
-//     mask is on; "all defaults"; the Model page's depth and sky part: a sky slider away from 1 greys out the auto mask until it is back,
-//     the stripes and the dilation commit at once; the Picture page: the model's input size publishes at once, a
-//     right-click puts 100% back, a drag across and back moves in its steps, holds at its stops and finds every
-//     step one way or the other, the pass's model size and GPU time are drawn; closing the menu writes the file,
-//     and so does a second after a commit while it is open
+//     lets go. The three tabs share a comparison bar. Filter mix, calibration overlays, model controls,
+//     conditional controls, resets, automatic saves and a settings reload all use the real panel.
 //   - menu_input.cpp, on a hidden window with a loop of its own on a thread of its own, as a game's: one hook on its
 //     thread, which sees our own message posted to the window; the raw mouse and keyboard data registered to a window
 //     of ours on a thread of ours, the mouse with no window messages (RIDEV_NOLEGACY), and reaching it (F24, which no
@@ -61,19 +56,42 @@
 #include "imgui.h"
 #include "imgui_internal.h" // the input queue, to see what the menu told ImGui
 #include "keys.h"
+#include "late_tags.h"
+#include "late_pair.h"
 #include "log.h"
 #include "menu.h"
 #include "menu_input.h"
 #include "menu_model.h"
 #include "menu_style.h"
 #include "nr_dx12.h"
+#include "nr_output.h"
 #include "nr_schedule_test.h"
+#include "nr_inputs_test.h"
 #include "overlay_dx12.h"
 #include "settings.h"
 #include "settings_write.h"
 
 // What the DLL has and this test stands in for: the overlay (overlay_dx12.cpp) and the NR pass (nr_dx12.cpp).
 NrStatusState g_fakeStatus = {};
+NrPreviewState g_fakePreview = {};
+void FullInputs()
+{
+    g_fakeStatus.observed = g_fakeStatus.attempted = true;
+    g_fakeStatus.inputs = {};
+    auto& i = g_fakeStatus.inputs;
+    i.flags = NrFlags::Creation;
+    i.range = NrRange::Flag;
+    i.depth = NrDepth::Hardware;
+    i.motion = NrMotion::Scaled;
+    i.inverted = i.texture = i.lowResMotion = true;
+    i.renderWidth = i.depthWidth = i.motionWidth = 2560;
+    i.renderHeight = i.depthHeight = i.motionHeight = 1440;
+    g_fakeStatus.block = NrBlock::None;
+    g_fakeStatus.white = WhiteSource::Exposure;
+    g_fakeStatus.linear = g_fakeStatus.hdr = true;
+    g_fakeStatus.exposureTexture = true;
+    g_fakeStatus.adaptive = g_fakeStatus.adaptiveDepth = g_fakeStatus.adaptiveMotion = true;
+}
 bool OverlayOpen(ID3D12GraphicsCommandList*) { return true; }
 void OverlayClose() {}
 void OverlayRelease() {}
@@ -87,12 +105,12 @@ const char* OverlayState() { return "menutest"; }
 bool NrStatus(NrStatusState* out)
 {
     *out = g_fakeStatus;
-    return g_fakeStatus.attempted;
+    return g_fakeStatus.observed;
 }
 bool NrPreview(NrPreviewState* out)
 {
-    *out = {};
-    return false;
+    *out = g_fakePreview;
+    return out->haveStats;
 }
 void NrRetire(ID3D12Resource* const* resources, unsigned count)
 {
@@ -246,7 +264,9 @@ void TestWrite()
                        "Preset=3\r\n"
                        "Foo = bar\r\n"
                        "StatsLog = 2\r\n"
-                       "ColorStrength = 0.5\r\n";
+                       "ColorStrength = 0.5\r\n"
+                       "AutoColor = 0.3\r\n"
+                       "FaceLock = 1\r\n";
     Settings s;
     s.enabled = false;
     s.model.preset.set = false;
@@ -254,6 +274,7 @@ void TestWrite()
     s.model.intensity.value = 0.8f;
     s.statsSeconds = 0.0f;
     s.colourStrength = 1.25f;
+    s.grade = { false, 4.5f, -0.07f, 0.03f, 0.08f, 0.4f, 0.55f, -0.18f, 0.5f };
     s.globalColour = 0.35f;
     s.highlightColour = 1.5f;
     s.menuKey = 0x7B; // F12
@@ -266,6 +287,7 @@ void TestWrite()
     Check(strstr(merged, "Enabled = 0  ; keep this comment\r\n") != nullptr, "write: Enabled updated, comment kept");
     Check(strstr(merged, "Preset") == nullptr, "write: a model parameter back to the model's default loses its line");
     Check(strstr(merged, "Foo = bar\r\n") != nullptr, "write: an unknown key stays");
+    Check(!strstr(merged, "AutoColor") && !strstr(merged, "FaceLock"), "write: retired controls are removed");
     Check(strstr(merged, "StatsLog = 2\r\n") != nullptr, "write: StatsLog is never touched");
     Check(strstr(merged, "ColourStrength = 1.25\r\n") != nullptr && strstr(merged, "ColorStrength") == nullptr,
           "write: a line under the other spelling of a key becomes the key's own line");
@@ -290,13 +312,16 @@ void TestWrite()
     Check(Near(loaded.globalColour, 0.35f, 1e-6f) && Near(loaded.highlightColour, 1.5f, 1e-6f),
           "write: GlobalColour and HighlightColour read back");
     Check(loaded.menuKey == 0x7B, "write: MenuKey F12 read back");
+    Check(loaded.grade == s.grade, "write: the saved reference mix survives saving with filters off");
+    Check(loaded.ModelInputPercent() == 100.0f, "write: full resolution is the only output");
 
     // A new file: the header and only the keys away from their defaults.
     Settings fresh;
+    Check(fresh.grade == NrGrade{} && fresh.globalColour == 1.0f, "defaults: no automatic correction");
     fresh.whiteEV = -1.5f;
     merged = SettingsMergeIni(nullptr, fresh, &length);
     Check(merged != nullptr && merged[0] == ';' && strstr(merged, "WhiteEV = -1.5\r\n") != nullptr &&
-              strstr(merged, "Enabled") == nullptr,
+              strstr(merged, "Enabled") == nullptr && strstr(merged, "OutputMode") == nullptr,
           "write: a new file gets a header and WhiteEV only");
     delete[] merged;
 
@@ -307,12 +332,12 @@ void TestWrite()
     full.model.skinStructure = { true, -1.0f };
     full.model.autoMask = { true, 0 };
     full.model.maskBlendMode = { true, 3 };
+    full.lateNR = 2;
     full.inputType = InputType::LinearHdr;
     full.whiteSource = WhiteSource::Manual;
     full.shoulder = 0.85f;
     full.preview = Preview::Output;
     full.zebra = false;
-    full.cardCorner = Corner::TopRight;
     full.compare = true;
     full.compareSplit = 33.0f;
     full.toggleKey = 0x70; // F1
@@ -328,9 +353,12 @@ void TestWrite()
     Check(SettingsWriteIni(g_ini, full, &error), "write: SettingsWriteIni (error %lu)", error);
     loaded = SettingsLoad(g_ini);
     Check(loaded.model == full.model, "write: the model parameters read back the same");
+    Check(loaded.lateNR == 2 && Settings{}.lateNR == 0, "write: explicit scRGB round trips, default remains probe");
+    Check(loaded.ModelInputPercent() == 100.0f && loaded.modelScale == full.modelScale,
+          "write: Pure NR+ uses full input without overwriting old ModelScale");
     Check(loaded.inputType == full.inputType && loaded.whiteSource == full.whiteSource &&
               Near(loaded.shoulder, full.shoulder, 1e-6f) && loaded.preview == full.preview &&
-              loaded.zebra == full.zebra && loaded.cardCorner == full.cardCorner,
+              loaded.zebra == full.zebra,
           "write: the encode, composite and aid keys read back the same");
     Check(loaded.compare == full.compare && Near(loaded.compareSplit, full.compareSplit, 1e-6f) &&
               loaded.toggleKey == full.toggleKey && loaded.freezeKey == full.freezeKey &&
@@ -393,8 +421,176 @@ void TestWrite()
           ignoredBefore, ignoredAfter);
 }
 
-// ModelScale's steps: a third, each whole percent from 34, two thirds in place of 67; anything else goes to the
-// nearest, the file's value too.
+void TestOutputSettings()
+{
+    for (const char* mode : { "", "bad", "composite", "Pure", "PUREPLUS", "unrestricted", "0", "1", "2", "3" })
+    {
+        char ini[512];
+        snprintf(ini, sizeof ini, "OutputMode=%s\r\nModelScale=50\r\nColourStrength=0\r\nDetailStrength=0.35\r\n"
+                 "GlobalColour=0\r\nHue=9\r\nFirelight=0.5\r\n", mode);
+        WriteAll(g_ini, ini);
+        Settings s = SettingsLoad(g_ini);
+        NrConstants c = {};
+        c.flags = NR_FLAG_LINEAR_HDR | NR_FLAG_UNRESTRICTED | NR_FLAG_GAME_LIGHT | NR_FLAG_CAST;
+        NrSetOutput(c, s);
+        Check(c.flags == (NR_FLAG_LINEAR_HDR | NR_FLAG_PURE | NR_FLAG_PROTECT | NR_FLAG_NR_SKY |
+                          NR_FLAG_GRADE | NR_FLAG_BANDS) && s.ModelInputPercent() == 100.0f && s.modelScale == 50.0f &&
+                  c.castColour == 0.0f && c.detail == 1.0f && c.colour == 1.0f && c.highlightCompression == 1.0f,
+              "output: legacy '%s' uses Pure NR+ with manual grade and protection", mode);
+    }
+    Settings s;
+    NrConstants c = {};
+    s.detailStrength = 0;
+    NrSetOutput(c, s);
+    Check(c.detail == 0.0f && !c.lightCols && !c.lightRows, "output: zero strength still bypasses");
+    s.detailStrength = 1;
+    s.grade.enabled = false;
+    NrSetOutput(c, s);
+    Check(c.flags == (NR_FLAG_PURE | NR_FLAG_PROTECT | NR_FLAG_NR_SKY), "output: no grading when disabled");
+}
+
+void TestPassSettings()
+{
+    Check(WriteAll(g_ini, "Intensity=1\nExposureStability=scene\n"), "passes: legacy file");
+    Settings v=SettingsLoad(g_ini);
+    Check(v.materialMask && !v.secondPass && v.preFG && !v.lateNR && v.passLight==0 && v.passDetail==1 && v.adaptive,
+          "passes: upgrading retains single pass, safe probe and adaptive lighting");
+    Check(WriteAll(g_ini,"LateNR=hdr10\nPreFG=0\nMaterialMask=0\nSecondPass=1\nPassDetail=1.45\nPassLight=0.65\n"
+                         "PassTone=0.61\nPassStructure=1.08\nPassIntensity=0.93\nHighlightProtection=70\n"
+                         "ExposureStability=scene\n"), "passes: comparison profile");
+    v=SettingsLoad(g_ini);
+    DWORD error=0;
+    Check(SettingsWriteIni(g_ini,v,&error), "passes: save comparison profile");
+    v=SettingsLoad(g_ini);
+    Check(!v.materialMask && v.secondPass && !v.preFG && v.lateNR==1 && v.adaptive &&
+          Near(v.passLight,.65f,1e-5f) && Near(v.passDetail,1.45f,1e-5f) && Near(v.passTone,.61f,1e-5f) &&
+          Near(v.passStructure,1.08f,1e-5f) && Near(v.passIntensity,.93f,1e-5f),
+          "passes: independent controls survive round trip");
+    v.materialMask=true;v.secondPass=false;v.preFG=true;v.lateNR=0;
+    Check(SettingsWriteIni(g_ini,v,&error), "passes: return to probe");
+    v=SettingsLoad(g_ini);
+    Check(v.materialMask && !v.secondPass && v.preFG && v.lateNR==0 && Near(v.passDetail,1.45f,1e-5f),
+          "passes: disabling preserves the mix");
+}
+
+void TestExposureStability()
+{
+    unsigned long error = 0;
+    Check(Settings{}.adaptive && Settings{}.nrSky, "stability: default to Adaptive with NR sky");
+    for (const char* mode : { "nr", "scene", "Game", "adaptive", "1", "2", "3" })
+    {
+        char ini[512];
+        snprintf(ini, sizeof ini, "OutputMode=composite\r\nExposureStability=off\r\nExposureStability=%s\r\n"
+                 "NRContrast=90\r\nHighlightProtection=65\r\nWaterSky=-1\r\nSkyTone=1\r\nSkyStructure=1\r\n", mode);
+        WriteAll(g_ini, ini);
+        const auto s = SettingsLoad(g_ini);
+        NrConstants c = {};
+        c.width = 3840;
+        c.height = 2160;
+        NrSetOutput(c, s);
+        Check(s.adaptive && s.nrSky && c.lightCols == 20 && c.lightRows == 12 && c.nrContrast == 0.0f &&
+                  !(c.flags & NR_FLAG_GAME_LIGHT) && (c.flags & NR_FLAG_NR_SKY) &&
+                  s.highlightProtection == 65 && s.grade.waterSky == -1,
+              "stability: %s upgrades to regional Adaptive with user's manual settings", mode);
+        Check(SettingsWriteIni(g_ini, s, &error) && FileHas("OutputMode = pureplus", 0.0) &&
+                  FileHas("ExposureStability = scene", 0.0) && !FileHas("NRContrast", 0.0) &&
+                  SettingsLoad(g_ini).adaptive, "stability: %s saves canonical settings", mode);
+    }
+    for (const char* mode : { "off", "0" })
+    {
+        char ini[128];
+        snprintf(ini, sizeof ini, "ExposureStability=%s\r\nExposureStability=invalid\r\nNRSky=0\r\n", mode);
+        WriteAll(g_ini, ini);
+        auto s = SettingsLoad(g_ini);
+        NrConstants c = {};
+        c.width = 3840;
+        c.height = 2160;
+        NrSetOutput(c, s);
+        Check(!s.adaptive && !s.nrSky && c.lightCols == 0 && c.lightRows == 0 && !(c.flags & NR_FLAG_NR_SKY),
+              "stability: %s respects explicit bypass", mode);
+        s.adaptive = true;
+        NrSetOutput(c, s);
+        Check(!(c.flags & NR_FLAG_NR_SKY) && c.lightCols && SettingsWriteIni(g_ini, s, &error) &&
+                  !SettingsLoad(g_ini).nrSky, "stability: preserve independent sky preference");
+    }
+}
+
+void TestFilterMigration()
+{
+    const char* prior =
+        "Warmth=0.06999999\r\nFoliage=-0.060000002\r\nFirelight=0.27999997\r\nWaterSky=0.5999999\r\n"
+        "HighlightProtection=70\r\nWhiteEV=1\r\nExposureStability=scene\r\nPreset=1\r\n"
+        "Card=1\r\nCardCorner=tr\r\nHighlightTest=1\r\nShowSky=1\r\nOtherSetting=keep\r\n";
+    WriteAll(g_ini, prior);
+    Settings s = SettingsLoad(g_ini);
+    const NrGrade ref = s.grade;
+    Check(!s.showSky && !s.highlightTest && !FreezeWanted() && !ref.colour &&
+              ref.Resolved() == ref && Near(ref.Amount(), 0.60f, 1e-6f),
+          "filters: previous INI keeps exact colours without launching retired overlays");
+    unsigned long error = 0;
+    Check(SettingsWriteIni(g_ini, s, &error) && !FileHas("Card", 0.0) && !FileHas("ShowSky", 0.0) &&
+              !FileHas("HighlightTest", 0.0) && FileHas("OtherSetting=keep", 0.0) &&
+              SettingsLoad(g_ini).grade == ref, "filters: remove retired chart keys, keep unrelated lines and exact mix");
+    for (float value : { 0.30f, 0.0f, -0.20f, 1.0f, 0.60f })
+    {
+        s.grade.SetAmount(value);
+        Check(SettingsWriteIni(g_ini, s, &error), "filters: write %+.2f", value);
+        auto back = SettingsLoad(g_ini);
+        Check(back.grade == s.grade && Near(back.grade.Amount(), value, 1e-6f) &&
+                  back.grade.Reference() == ref.waterSky && back.grade.warmth == ref.warmth && back.adaptive &&
+                  back.model.preset.value == 1 && back.highlightProtection == 70 && back.whiteEV == 1,
+              "filters: %+.2f survives reload with saved mix, model and HDR intact", value);
+        const auto effective = back.grade.Resolved();
+        if (value == 0.30f)
+            Check(Near(effective.firelight, 0.14f, 1e-6f) && Near(effective.foliage, -0.03f, 1e-6f) &&
+                      Near(effective.waterSky, 0.30f, 1e-6f), "filters: same ratios at half level");
+        if (value == 0.0f)
+            Check(effective.Reference() == 0 && FileHas("Colour = 0", 0.0),
+                  "filters: neutral survives reopening an old INI");
+        if (value == 0.60f)
+            Check(effective == ref && !FileHas("Colour =", 0.0), "filters: original notch restores the exact saved mix");
+    }
+    for (const char* text : { "Colour=0\nWaterSky=0.65\n", "WaterSky=0.65\nColor=0\n" })
+    {
+        WriteAll(g_ini, text);
+        auto grade = SettingsLoad(g_ini).grade;
+        Check(grade.Amount() == 0 && grade.Reference() == 0.65f && grade.Resolved().waterSky == 0,
+              "filters: explicit zero wins regardless of key order or spelling");
+    }
+    WriteAll(g_ini, "Colour=-0.4\nWaterSky=-0.8\nFirelight=0.2\nTint=-0.1\nStone=0.25\n");
+    const auto signedMix = SettingsLoad(g_ini).grade.Resolved();
+    Check(Near(signedMix.waterSky, -0.4f, 1e-6f) && Near(signedMix.firelight, 0.1f, 1e-6f) &&
+              Near(signedMix.tint, -0.05f, 1e-6f) && Near(signedMix.stone, 0.125f, 1e-6f),
+          "filters: signed reference keeps tint and stone in range");
+    WriteAll(g_ini, "Colour=2\nColor=nan\n");
+    const NrGrade fresh = SettingsLoad(g_ini).grade;
+    Check(fresh.Amount() == 1 && fresh.Resolved().vibrance > 0 && fresh.Resolved().firelight > 0,
+          "filters: clamp out-of-range, reject non-finite, supply default mix");
+}
+
+void TestHighlightSettings()
+{
+    Check(Settings{}.highlightProtection == 50.0f && !Settings{}.highlightTest,
+          "highlights: default 50 percent with pattern off");
+    WriteAll(g_ini, "HighlightProtection=-1\r\n");
+    Check(SettingsLoad(g_ini).highlightProtection == 0.0f, "highlights: lower limit");
+    WriteAll(g_ini, "HighlightProtection=110\r\n");
+    Check(SettingsLoad(g_ini).highlightProtection == 100.0f, "highlights: upper limit");
+    WriteAll(g_ini, "OutputMode=pureplus\r\nHighlightProtection=73\r\nHighlightTest=1\r\n");
+    const Settings saved = SettingsLoad(g_ini);
+    Check(saved.highlightProtection == 73.0f && !saved.highlightTest, "highlights: ini cannot start the pattern");
+    Settings live = saved;
+    live.highlightTest = true;
+    char diff[128];
+    Check(SettingsDiff(saved, live, diff, sizeof diff) == 0, "highlights: pattern alone has no writable change");
+    SettingsPublish(live);
+    unsigned long error = 0;
+    Check(SettingsWriteIni(g_ini, live, &error) && FileHas("HighlightProtection = 73", 0.0) &&
+              !FileHas("HighlightTest", 0.0), "highlights: store protection only");
+    Check(!SettingsReloadIfChanged() && SettingsCurrent().highlightTest, "highlights: own save keeps pattern running");
+    Check(!SettingsLoad(g_ini).highlightTest, "highlights: fresh load always starts without a pattern");
+}
+
 void TestMaskSettings()
 {
     WriteAll(g_ini, "Style=1\r\nStyle=99\r\nMaskBlendMode=3\r\nMaskBlendMode=4\r\nStatsLog=0\r\n");
@@ -430,6 +626,8 @@ void TestMaskSettings()
     }
 }
 
+// ModelScale's steps: a third, each whole percent from 34, two thirds in place of 67; anything else goes to the
+// nearest, the file's value too.
 void TestModelScaleSteps()
 {
     struct Case
@@ -726,6 +924,26 @@ bool Click(const char* key, float atX = 0.5f, int button = 0)
     return true;
 }
 
+// Enter a number through ImGui only. Never synthesize system keyboard input.
+bool TypeValue(const char* key, const char* digits)
+{
+    if (!Click(key))
+        return false;
+    Frame();
+    Frame();
+    ImGuiIO& io = ImGui::GetIO();
+    if (!io.WantTextInput)
+        return false;
+    io.AddInputCharactersUTF8(digits);
+    Frame();
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    Frame();
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    Frame();
+    Frame();
+    return true;
+}
+
 // The Model page with its depth and sky part unfolded (the fold stays as it was left).
 bool DepthSky()
 {
@@ -760,7 +978,7 @@ void TestPanel()
     io.Fonts->AddFontDefault();
 
     g_fakeStatus = {};
-    g_fakeStatus.attempted = true;
+    FullInputs();
     g_fakeStatus.haveFeature = true;
     g_fakeStatus.ready = true;
     g_fakeStatus.model = { 310, 8, 0, 0 };
@@ -777,7 +995,8 @@ void TestPanel()
     Frame();
     Frame();
     float x, y;
-    Check(Centre("DetailStrength", &x, &y), "panel: the strength slider was drawn");
+    Check(Centre("ExposureStability", &x, &y) && Centre("HighlightProtection", &x, &y) &&
+              !Centre("OutputMode", &x, &y), "panel: Pure NR+ opens directly with Adaptive");
     Check(!Centre("Intensity", &x, &y), "panel: model parameters wait on the dedicated Model page");
     Check(Click("TabModel"), "panel: open Model without unfolding Advanced");
     Check(Centre("Intensity", &x, &y), "panel: the Intensity slider was drawn");
@@ -843,30 +1062,20 @@ void TestPanel()
     Check(Click("AB"), "panel: click A/B again");
     Check(Generation() == g1 + 4 && SettingsCurrent().enabled, "panel: A/B back");
 
-    // The card freezes; the freeze box unfreezes and takes the card with it. The card is on the compare page.
-    Check(!FreezeWanted(), "panel: not frozen to begin with");
-    Check(!Centre("Card", &x, &y), "panel: the card is not there while the Model page shows");
-    Check(Click("TabCompare"), "panel: open the compare page");
-    Check(!Centre("Intensity", &x, &y), "panel: the Model page is hidden now");
-    Check(Click("Card"), "panel: click the card");
-    Check(FreezeWanted() && SettingsCurrent().card && Generation() == g1 + 5, "panel: the card freezes the frame");
-    Check(Click("Freeze"), "panel: click the freeze box");
-    Check(!FreezeWanted(), "panel: unfrozen");
-    Check(Generation() == g1 + 6 && !SettingsCurrent().card, "panel: the card went with the freeze");
-    // Unticking the card undoes the freeze it made; a freeze made by hand stays.
-    Check(Click("Card"), "panel: click the card again");
-    Check(FreezeWanted() && SettingsCurrent().card && Generation() == g1 + 7, "panel: the card freezes again");
-    Check(Click("Card"), "panel: untick the card");
-    Check(!FreezeWanted() && !SettingsCurrent().card && Generation() == g1 + 8,
-          "panel: the card off undoes the freeze it made");
-    Check(Click("Freeze") && FreezeWanted(), "panel: freeze by hand");
-    Check(Click("Card") && SettingsCurrent().card && Generation() == g1 + 9,
-          "panel: the card on a frame frozen by hand");
-    Check(Click("Card") && !SettingsCurrent().card && Generation() == g1 + 10, "panel: the card off again");
-    Check(FreezeWanted(), "panel: the freeze made by hand stays");
-    Check(Click("Freeze") && !FreezeWanted(), "panel: unfrozen by hand");
-    Check(Click("TabModel"), "panel: back to the Model page");
-    Check(Centre("Intensity", &x, &y), "panel: the Model page shows again");
+    // The shared comparison row works from any page, without activating overlays or changing NR.
+    Check(!FreezeWanted() && !Centre("Card", &x, &y) && !Centre("CardCorner", &x, &y) &&
+              !Centre("TabCompare", &x, &y), "panel: no old card, corner selector or Compare page");
+    Check(Click("Freeze") && FreezeWanted() && Generation() == g1 + 4, "panel: freeze without a settings edit");
+    Check(!Centre("CompareSplit", &x, &y) && Click("Compare") && SettingsCurrent().compare &&
+              Centre("CompareSplit", &x, &y), "panel: split reveals its divider from Model");
+    Check(Click("CompareSplit", 0.75f) && SettingsCurrent().compareSplit > 50 &&
+              Click("TabPure") && Centre("CompareSplit", &x, &y) && FreezeWanted(),
+          "panel: split and freeze survive a page switch");
+    Check(Click("TabSettings") && Click("CompareSplit", 0.5f, 1) && SettingsCurrent().compareSplit == 50 &&
+              Click("Compare") && !SettingsCurrent().compare && !Centre("CompareSplit", &x, &y),
+          "panel: split reset and switch off from Settings");
+    Check(Click("Freeze") && !FreezeWanted() && Click("TabModel") && Centre("Intensity", &x, &y),
+          "panel: freeze releases independently of the active page");
 
     // A choice commits at once and a reload behind the menu is followed.
     WriteAll(g_ini, "Enabled = 1\r\nIntensity = 0.3\r\nWhiteEV = 2\r\nStatsLog = 0\r\nDumpEvery = 0\r\n");
@@ -882,10 +1091,8 @@ void TestPanel()
     }
     const unsigned g2 = Generation();
 
-    // Skin structure reaches the model only with the auto mask on: greyed out, it takes no clicks until then.
-    Check(Centre("SkinStructure", &x, &y), "panel: the skin structure slider was drawn");
-    Check(Click("SkinStructure", 0.8f) && Generation() == g2 && !SettingsCurrent().model.skinStructure.set,
-          "panel: skin structure takes no click while the auto mask is off");
+    Check(!Centre("SkinStructure", &x, &y) && !SettingsCurrent().model.skinStructure.set,
+          "panel: hide skin structure until the auto mask is on");
     {
         MenuLock();
         MenuModelLocked().draft.model.autoMask = { true, 1u };
@@ -915,7 +1122,8 @@ void TestPanel()
               drawn.right, drawn.bottom, double(size.x), double(size.y));
     }
     // All defaults, through the confirmation.
-    Check(Click("Defaults"), "panel: click all defaults");
+    Check(!Centre("Defaults", &x, &y) && Click("TabSettings") && Click("Defaults"),
+          "panel: all defaults only on Settings");
     Frame();
     {
         const ImVec2 size = ImGui::GetIO().DisplaySize;
@@ -933,7 +1141,7 @@ void TestPanel()
     // The Model page's depth and sky part. A sky slider away from 1 gives the model a control mask, and with one the model keeps its own
     // auto mask off: the auto mask takes no input until both sky sliders are back at 1.
     const unsigned g3 = Generation();
-    Check(!Centre("SkyStructure", &x, &y), "panel: the sky sliders wait in the Model page's depth and sky part");
+    Check(Click("TabModel") && !Centre("SkyStructure", &x, &y), "panel: the sky sliders wait in the Model page's depth and sky part");
     Check(DepthSky(), "panel: open the depth and sky part of the Model page");
     Check(!Centre("DetailStrength", &x, &y), "panel: the tuning page is hidden now");
     Check(Click("SkyStructure", 0.1f), "panel: click sky local structure near its left end");
@@ -952,125 +1160,83 @@ void TestPanel()
           "panel: dilate by depth on, published at once");
     Check(Click("TabModel"), "panel: back to the Model page");
 
-    // The Picture page: the model's input size is a slider like the others, under it the size the pass gives the model
-    // and its time on the GPU, as the pass reports them.
-    const unsigned g4 = Generation();
-    g_fakeStatus.modelWidth = 2560;
-    g_fakeStatus.modelHeight = 1440;
-    g_fakeStatus.haveTiming = true;
-    g_fakeStatus.gpuMs = 4.1f;
-    g_fakeStatus.modelMs = 3.8f;
-    Check(!Centre("ModelScale", &x, &y), "panel: the model's input size waits on the Picture page");
-    Check(Click("TabPicture"), "panel: the model's input size on the Picture page");
-    Check(Click("ModelScale", 0.1f), "panel: click the model's input size near its left end");
-    Check(Generation() == g4 + 1 && SettingsCurrent().modelScale < 60.0f,
-          "panel: the click publishes the size under the mouse at once (%.0f%%, generation %u)",
-          double(SettingsCurrent().modelScale), Generation());
-    Check(Click("ModelScale", 0.5f, 1) && Generation() == g4 + 2 && SettingsCurrent().modelScale == 100.0f,
-          "panel: a right-click puts the model's input size back to 100%%");
-    {
-        const bool clicked = Click("ModelScale", 0.5f);
-        const float size = SettingsCurrent().modelScale;
-        Check(clicked && Generation() == g4 + 3 && size == kModelScaleTwoThirds,
-              "panel: a click halfway along is two thirds (%.4g%%)", double(size));
-    }
-
-    // A drag from the left end to the right and back, a quarter of a pixel at a time. Each value is a step and comes
-    // in order; a stop between the ends holds the grab well past where the next step would begin, so the step after
-    // it comes up only on the way back, the one before it only on the way there; every step comes up one way or the
-    // other.
-    {
-        struct Seen
-        {
-            float value;
-            int there, back; // quarter pixels shown, each way
-        };
-        Seen seen[80] = {};
-        int count = 0;
-        bool stepsOnly = true, inOrder = true;
-        float last = 0.0f;
-        auto note = [&](bool there)
-        {
-            const float value = SettingsCurrent().modelScale;
-            stepsOnly &= ModelScaleStep(value) == value;
-            inOrder &= there ? value >= last : value <= last;
-            last = value;
-            int i = 0;
-            while (i < count && seen[i].value != value)
-                ++i;
-            if (i == count && count < 80)
-                seen[count++] = { value, 0, 0 };
-            if (i < count)
-                ++(there ? seen[i].there : seen[i].back);
-        };
-        auto shown = [&](float value, bool there)
-        {
-            for (int i = 0; i < count; ++i)
-            {
-                if (seen[i].value == value)
-                    return there ? seen[i].there : seen[i].back;
-            }
-            return 0;
-        };
-        const int logged = LogCount("menu slider: ModelScale");
-        float left = 0.0f, right = 0.0f;
-        Check(Centre("ModelScale", &left, &y, 0.0f) && Centre("ModelScale", &right, &y, 1.0f),
-              "panel: the model's input size slider's ends");
-        MoveTo(left, y);
-        Button(0, true);
-        last = SettingsCurrent().modelScale;
-        Check(last == kModelScaleThird, "panel: pressed at its left end, the size is a third (%.4g%%)", double(last));
-        for (float at = left; at <= right; at += 0.25f)
-        {
-            MoveTo(at, y);
-            note(true);
-        }
-        Check(last == 100.0f, "panel: dragged to the right end, the size is 100%% (%.4g%%)", double(last));
-        for (float at = right; at >= left; at -= 0.25f)
-        {
-            MoveTo(at, y);
-            note(false);
-        }
-        Button(0, false);
-        Check(stepsOnly && inOrder, "panel: the drag gives only steps, in order (%d values)", count);
-        int missing = 0;
-        for (float step = 34.0f; step <= 100.0f; step += 1.0f)
-        {
-            const float value = step == 67.0f ? kModelScaleTwoThirds : step;
-            missing += shown(value, true) + shown(value, false) == 0 ? 1 : 0;
-        }
-        missing += shown(kModelScaleThird, true) + shown(kModelScaleThird, false) == 0 ? 1 : 0;
-        Check(missing == 0 && count == 68, "panel: every step came up one way or the other (%d missing, %d values)",
-              missing, count);
-        // A plain step's share of the drag, the mean of ten (ImGui takes the mouse to whole pixels, so one alone may
-        // be a pixel more or less), against the stops': a stop holds over about two and a half steps.
-        float plainThere = 0.0f, plainBack = 0.0f;
-        for (float step = 35.0f; step < 45.0f; step += 1.0f)
-        {
-            plainThere += float(shown(step, true)) / 10.0f;
-            plainBack += float(shown(step, false)) / 10.0f;
-        }
-        for (const float stop : { 50.0f, kModelScaleTwoThirds, 80.0f })
-        {
-            Check(float(shown(stop, true)) >= 1.75f * plainThere && float(shown(stop, false)) >= 1.75f * plainBack,
-                  "panel: the stop %.4g%% holds the grab (%d and %d quarter pixels, a plain step %.1f and %.1f)",
-                  double(stop), shown(stop, true), shown(stop, false), double(plainThere), double(plainBack));
-        }
-        Check(shown(49.0f, true) > 0 && shown(49.0f, false) == 0 && shown(51.0f, true) == 0 && shown(51.0f, false) > 0,
-              "panel: 49%% comes up on the way to the stop at 50%%, 51%% on the way back");
-        Check(SettingsCurrent().modelScale == kModelScaleThird && LogCount("menu slider: ModelScale") == logged + 1,
-              "panel: let go at the left end, a third, the drag logged once");
-    }
-    g_fakeStatus.haveTiming = false;
+    Check(Click("TabPure"), "panel: return to Pure NR+");
+    for (const char* hidden : {"Tint", "Vibrance", "Foliage", "Firelight", "WaterSky", "Stone",
+                               "Style", "Preview", "Zebra", "ModelScale", "OutputMode", "NRContrast",
+                               "DetailStrength", "ColourStrength", "Card", "CardCorner", "ShowSky"})
+        Check(!Centre(hidden, &x, &y), "panel: Pure NR+ has no %s control", hidden);
+    Check(!SettingsCurrent().showSky, "panel: leaving Model clears its sky preview");
+    const Settings beforeGrade = SettingsCurrent();
+    Check(Click("Hue", 0.30f) && SettingsCurrent().grade.hue < 0 &&
+              Click("Colour", 0.8f) && SettingsCurrent().grade.Amount() > 0 && Centre("Warmth", &x, &y),
+          "panel: exactly Hue, Warmth and Colour in the filter group");
+    const NrGrade grade = SettingsCurrent().grade;
+    Check(Click("Colour", 0.22f) && SettingsCurrent().grade.Amount() < 0 && Click("Colour", 0.8f) &&
+              SettingsCurrent().grade == grade, "panel: Colour is reversible across neutral");
+    Check(Click("Warmth", 0.7f) && SettingsCurrent().grade.warmth > 0 && Click("Warmth", 0.5f, 1) &&
+              SettingsCurrent().grade == grade, "panel: Pure NR+ manual slider edits and resets");
+    MenuLock();
+    MenuModelLocked().draft.detailStrength = 0.0f;
+    MenuCommitLocked("test");
+    MenuUnlock();
+    Check(Click("RestoreStrength") && SettingsCurrent().detailStrength == 1.0f &&
+              SettingsCurrent().grade == grade, "panel: restoring strength preserves edits in Pure NR+");
+    Check(Click("GradeEnabled") && !SettingsCurrent().grade.enabled && Click("GradeEnabled") &&
+              SettingsCurrent().grade == grade, "panel: bypass preserves manual settings");
+    Check(Click("Colour", 0.5f, 1) && SettingsCurrent().grade.Amount() == 0 &&
+              SettingsCurrent().grade.hue == grade.hue, "panel: right-click resets just one slider");
+    Check(Click("ResetGrade") && SettingsCurrent().grade == NrGrade{} &&
+              SettingsCurrent().modelScale == beforeGrade.modelScale &&
+              SettingsCurrent().colourStrength == beforeGrade.colourStrength,
+          "panel: reset colour leaves the other controls alone");
+    Check(Click("Colour/value") && MenuPanelListening() && !MenuKeyPressedInWindow(VK_ESCAPE) && MenuIsOpen(),
+          "panel: the number box owns Escape and suppresses hotkeys");
     Frame();
-    Check(Click("TabModel"), "panel: back to the Model page");
+    Frame();
+    io.AddInputCharactersUTF8("47");
+    Frame();
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    Frame();
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    Frame();
+    Frame();
+    Check(!MenuPanelListening() && MenuIsOpen() && SettingsCurrent().grade == NrGrade{},
+          "panel: Escape cancels only the number edit");
+    Check(TypeValue("Colour/value", "37") && Near(SettingsCurrent().grade.Amount(), 0.37f, 1e-6f),
+          "panel: clicking a value types Colour in percent");
+    Check(TypeValue("Hue/value", "-2.3") && Near(SettingsCurrent().grade.hue, -2.3f, 1e-6f),
+          "panel: type a hue between notches");
+    Check(TypeValue("Warmth/value", "0.8") && SettingsCurrent().grade.warmth == 0.25f && Click("ResetGrade"),
+          "panel: typed Warmth is clamped");
+    Check(Click("TabSettings") && !Centre("Preview", &x, &y) && Click("Diagnostics") &&
+              Centre("Preview", &x, &y) && !Centre("Zebra", &x, &y),
+          "panel: preview waits in Settings, stripes need input");
+    Check(Choose("Preview", 1) && Centre("Zebra", &x, &y) && Choose("Preview", 2) &&
+              !Centre("Zebra", &x, &y) && Choose("Preview", 0), "panel: stripes only with model input");
+    Check(Choose("MenuColour", 1) && !Centre("MenuNits", &x, &y) && Choose("MenuColour", 0) &&
+              Centre("MenuNits", &x, &y), "panel: hidden HDR brightness on forced SDR");
+    MenuLock();
+    MenuModelLocked().draft.menuKey = VK_F12;
+    MenuCommitLocked("test");
+    MenuUnlock();
+    Check(Click("DefaultMenuKey") && SettingsCurrent().menuKey == VK_END,
+          "panel: resetting the Menu shortcut always leaves a way to reopen it");
+    Check(Click("FreezeKey") && MenuPanelListening() && Click("TabModel") && !MenuPanelListening(),
+          "panel: leaving Settings releases key capture");
+    Check(!Centre("WhiteEV", &x, &y) && Click("HdrInput") && Centre("WhiteSource", &x, &y) &&
+              Centre("WhiteEV", &x, &y) && Centre("Shoulder", &x, &y), "panel: HDR input is on the Model page");
+    g_fakeStatus.linear = false;
+    Check(Centre("HdrInput", &x, &y) && MenuItemDisabled("HdrInput") && !Centre("WhiteEV", &x, &y),
+          "panel: grey HDR input on a tone-mapped source");
+    g_fakeStatus.linear = true;
+    Check(Click("HdrInput") && !Centre("WhiteEV", &x, &y), "panel: close HDR input");
 
     // New model controls: weights on the Model page; the sky + auto mask combination in its depth and sky part under
     // the sky sliders. Auto (the default) and modes 1..3 permit the automatic mask with sky; mode 0 by hand keeps the
     // legacy restriction.
     g_fakeStatus.model = { 310, 9, 16, 0 };
     Frame();
-    Check(Centre("Preset", &x, &y) && Centre("MaskBlendMode", &x, &y),
+    Check(Centre("Preset", &x, &y) && Centre("Style", &x, &y) && Centre("MaskBlendMode", &x, &y),
           "panel: the new profile shows model weights on the Model page, and the mask combination in its depth and "
           "sky part");
     {
@@ -1149,8 +1315,72 @@ void TestPanel()
     Check(FileHas("StatsLog = 0", 0.0), "panel: StatsLog still there");
     Check(FileHas("DilateMotion = 1", 0.0) && !FileHas("SkyStructure", 0.0) && !FileHas("ShowSky", 0.0),
           "panel: DilateMotion written; a sky slider back at 1 and the stripes not");
-    Check(FileHas("ModelScale = 33.33", 0.0), "panel: ModelScale written");
+    Check(!FileHas("ModelScale", 0.0) && !FileHas("NRContrast", 0.0), "panel: saves no retired sliders");
 
+    ImGui::DestroyContext();
+}
+
+void TestHighlightPanel()
+{
+    WriteAll(g_ini, "OutputMode=pureplus\r\n");
+    SettingsLoad(g_ini);
+    MenuOnEvaluate(nullptr);
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+    io.IniFilename = nullptr;
+    io.Fonts->AddFontDefault();
+    MenuSetOpen(true);
+    Frame();
+    Frame();
+    const auto start = [] { return Click("HighlightTest") && SettingsCurrent().highlightTest; };
+    const auto stopped = [] { return !SettingsCurrent().highlightTest; };
+    const auto clean = [] {
+        MenuLock();
+        const bool dirty = MenuModelLocked().dirty;
+        MenuUnlock();
+        return !dirty;
+    };
+    float x, y;
+    const Settings before = SettingsCurrent();
+    Check(Click("ExposureStability") && !SettingsCurrent().adaptive && !clean(),
+          "panel: disable Adaptive while retaining protection");
+    Check(!Centre("NRSky", &x, &y) && Centre("HighlightProtection", &x, &y) && Centre("Hue", &x, &y),
+          "panel: sky controls follow Adaptive, grade and protection are independent");
+    Check(Click("ExposureStability", 0.5f, 1) && SettingsCurrent().adaptive && clean(),
+          "panel: right click restores Adaptive");
+    Check(Click("NRSky") && !SettingsCurrent().nrSky && !clean() && Click("NRSky", 0.5f, 1) &&
+              clean(), "panel: original sky can still be compared");
+    auto restored = SettingsCurrent();
+    restored.generation = before.generation;
+    Check(restored == before, "panel: toggling Adaptive and sky preserves every other setting");
+    const bool frozen = FreezeWanted();
+    Check(start() && clean() && FreezeWanted() == frozen && SettingsCurrent().highlightProtection == 50.0f,
+          "panel: calibration is live without changing freeze, slider or file");
+    Check(Click("HighlightTest") && stopped() && clean(), "panel: Done ends calibration without saving");
+    Check(start() && Click("HighlightProtection", 0.98f) && SettingsCurrent().highlightProtection == 100.0f &&
+              SettingsCurrent().highlightTest && !clean(), "panel: slider updates during calibration");
+    Check(Click("HighlightProtection", 0.5f, 1) && SettingsCurrent().highlightProtection == 50.0f &&
+              SettingsCurrent().highlightTest && clean(), "panel: right-click resets to 50 percent");
+    Check(Click("AB") && stopped() && Click("AB") && stopped(), "panel: A/B stops calibration");
+    Check(start() && Click("Enabled") && stopped() && Click("Enabled") && stopped(),
+          "panel: NR off stops calibration");
+    Check(start() && Click("TabModel") && Centre("Intensity", &x, &y) && stopped() &&
+              Click("TabPure") && stopped(), "panel: leaving Picture stops calibration");
+    Check(start(), "panel: pattern starts again on Picture");
+    ImGui::SetWindowCollapsed("Banana-Zero", true);
+    Frame();
+    Check(stopped(), "panel: collapsing the window stops calibration");
+    ImGui::SetWindowCollapsed("Banana-Zero", false);
+    Frame();
+    Check(start() && clean(), "panel: calibration alone never makes the menu dirty");
+    MenuSetOpen(false);
+    Check(stopped(), "panel: closing the menu stops calibration");
+    MenuSetOpen(true);
+    Frame();
+    Check(stopped() && clean(), "panel: reopening leaves the pattern off");
+    MenuSetOpen(false);
     ImGui::DestroyContext();
 }
 
@@ -1164,7 +1394,7 @@ void TestModelPageFirstRun()
     MenuOnEvaluate(nullptr);
     g_fakeStatus.model = { 310, 9, 16, 0 };
     g_fakeStatus.ready = true;
-    g_fakeStatus.attempted = true;
+    FullInputs();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(1920.0f, 1200.0f);
@@ -1889,13 +2119,11 @@ void Raster(std::vector<uint8_t>& picture, int width, int height, const ImDrawDa
     }
 }
 
-int Shots(const wchar_t* folder, MenuTheme theme)
+void CreatePanel(MenuTheme theme, int height)
 {
-    WriteAll(g_ini, theme == MenuTheme::Dark ? "StatsLog = 0\r\nMenuTheme = dark\r\n" : "StatsLog = 0\r\nMenuTheme = paper\r\n");
-    SettingsLoad(g_ini);
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
-    io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+    io.DisplaySize = ImVec2(float(height * 16 / 9), float(height));
     io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
     io.IniFilename = nullptr;
     char font[MAX_PATH * 3] = {};
@@ -1905,11 +2133,11 @@ int Shots(const wchar_t* folder, MenuTheme theme)
     WideCharToMultiByte(CP_UTF8, 0, fontPath, -1, font, sizeof font, nullptr, nullptr);
     if (io.Fonts->AddFontFromFileTTF(font, 20.0f) == nullptr)
         io.Fonts->AddFontDefault();
-    MenuStyleApply(theme, 1.0f);
+    MenuStyleApply(theme, float(height) / 1080.0f);
     ImGui::GetStyle().AntiAliasedLinesUseTex = false; // lines drawn as triangles: the atlas's line texels need filtering
 
     g_fakeStatus = {};
-    g_fakeStatus.attempted = true;
+    FullInputs();
     g_fakeStatus.haveFeature = true;
     g_fakeStatus.ready = true;
     g_fakeStatus.model = { 310, 9, 16, 0 };
@@ -1917,7 +2145,7 @@ int Shots(const wchar_t* folder, MenuTheme theme)
     g_fakeStatus.height = 2160;
     g_fakeStatus.modelWidth = 3840;
     g_fakeStatus.modelHeight = 2160;
-    g_fakeStatus.feature = 1;
+    g_fakeStatus.feature = 13;
     g_fakeStatus.hdr = true;
     g_fakeStatus.linear = true;
     g_fakeStatus.havePreExposure = true;
@@ -1925,13 +2153,204 @@ int Shots(const wchar_t* folder, MenuTheme theme)
     g_fakeStatus.haveTiming = true;
     g_fakeStatus.gpuMs = 7.39f;
     g_fakeStatus.modelMs = 7.17f;
+    g_fakeStatus.activePreset = 1;
+    g_fakeStatus.requestedPreset = 1;
+    g_fakeStatus.exposureTexture = true;
+    g_fakeStatus.adaptive = g_fakeStatus.adaptiveDepth = g_fakeStatus.adaptiveMotion = true;
+}
+
+// Change the reported inputs while the same panel stays open. Exercise the
+// actual widgets (including a disabled popup option), not just the policy.
+void TestAvailability()
+{
+    WriteAll(g_ini, "StatsLog=0\nPreview=input\nSkyTone=0.75\nSkyStructure=0.5\nDilateMotion=1\n"
+                    "AutoMask=1\nWhiteSource=exposure\nWarmth=0.05\n");
+    SettingsLoad(g_ini);
+    MenuOnEvaluate(nullptr);
+    const auto before = SettingsCurrent();
+    CreatePanel(MenuTheme::Dark, 1080);
+    MenuSetOpen(true);
+    Frame();
+    Frame();
+    auto& st = g_fakeStatus;
+    auto& i = st.inputs;
+    float x, y;
+    const auto visible = [&](const char* key) { return Centre(key, &x, &y); };
+    const auto locked = [&](const char* key) { return visible(key) && MenuItemDisabled(key); };
+    const auto usable = [&](const char* key) { return visible(key) && !MenuItemDisabled(key); };
+    Check(visible("Full") && usable("NRSky") && usable("Hue"), "status: complete inputs enable sky and grading");
+    st.pending = true;
+    Check(visible("Waiting") && !visible("Full"), "status: transient dispatch wait is never shown as full");
+    st.pending = false;
+    st.block = NrBlock::Source;
+    Check(visible("Waiting") && locked("Hue") && locked("Freeze") && usable("Enabled"),
+          "status: released DLSS source cannot keep old controls live");
+    st.block = NrBlock::None;
+    i.flags = NrFlags::Absent;
+    i.projection = true;
+    Check(visible("Inferred") && usable("NRSky"), "status: unambiguous projection keeps the sky controls");
+    i.projection = false;
+    i.depth = NrDepth::Relative;
+    Check(visible("Reduced") && locked("NRSky") && usable("ExposureStability") && usable("Hue") &&
+          Click("NRSky"), "status: unknown direction locks only sky, not Adaptive or grading");
+    i.depth = NrDepth::Linear;
+    Check(DepthSky() && locked("SkyTone") && locked("SkyStructure") && locked("MaskBlendMode") &&
+          locked("ShowSky") && locked("DilateMotion") && usable("AutoMask") &&
+          Click("SkyTone", 0.9f) && Click("SkyStructure", 0.5f, 1) && Click("DilateMotion"),
+          "status: linear depth disables sky edits, mask blend and dilation, including right-click reset");
+    FullInputs();
+    Check(locked("MaterialMask"),"material UI: no guides, checkbox disabled");
+    st.materialAvailable=NR_MAT_DIFFUSE;
+    Check(usable("MaterialMask"),"material UI: partial input is sufficient");
+    st.materialAvailable=0;
+    Check(usable("SkyTone") && usable("SkyStructure") && usable("MaskBlendMode") && usable("DilateMotion") &&
+          usable("ShowSky"), "status: sky, blend and dilation return immediately");
+    i.motion = NrMotion::NoScale;
+    Check(locked("DilateMotion") && usable("ShowSky") && usable("SkyTone"),
+          "status: missing motion scale leaves sky available");
+    FullInputs();
+    i.maskFailed = true;
+    Check(locked("SkyTone") && locked("MaskBlendMode") && usable("ShowSky") && usable("DilateMotion"),
+          "status: failed model mask does not disable depth diagnostics");
+    FullInputs();
+    i.texture = false;
+    st.white = WhiteSource::Scene;
+    Check(Click("HdrInput") && visible("Reduced") && Click("WhiteSource") &&
+          locked("WhiteSource/option/0") && usable("WhiteSource/option/2") &&
+          Click("WhiteSource/option/0"), "status: missing exposure greys just the game option");
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    Frame();
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    Frame();
+    Frame();
+    st.linear = false;
+    Check(locked("HdrInput") && !visible("WhiteEV") && Click("TabSettings") && Click("Diagnostics") &&
+          locked("Zebra") && usable("Preview"), "status: mapped input disables HDR-only controls");
+    FullInputs();
+    Check(usable("Zebra") && visible("Full"), "status: HDR controls recover without reopening");
+    i.previewFailed = true;
+    Check(locked("Preview") && locked("Zebra") && usable("MenuTheme"),
+          "status: failed preview leaves menu settings available");
+    FullInputs();
+    st.block = NrBlock::Motion;
+    st.attempted = st.haveFeature = st.adaptive = false;
+    Check(locked("Preview") && usable("MenuTheme") && Click("TabPure") && visible("DLSS only") &&
+          locked("Freeze") && locked("Compare") && locked("AB") && locked("ExposureStability") &&
+          locked("HighlightProtection") && locked("Hue") && usable("Enabled") && usable("Close") &&
+          Click("Hue", 0.75f) && Click("ExposureStability"), "status: skipped frame disables output controls only");
+    Check(!st.CanFreeze(false) && st.CanFreeze(true) && !st.CanCompare(true, false) && st.CanCompare(false, true),
+          "status: unavailable inputs block shortcuts but always allow leaving A/B and unfreezing");
+    FullInputs();
+    st.haveFeature = true;
+    Check(visible("Full") && usable("Hue") && usable("NRSky") && usable("Compare") &&
+          SettingsCurrent() == before, "status: restoration and disabled clicks never rewrite user settings");
+    MenuSetOpen(false);
+    ImGui::DestroyContext();
+}
+
+// Exercise real text metrics, screen-height scaling and the normal window constraints.
+// The last item must remain reachable even with split, masks and HDR input all visible.
+void TestPanelScales()
+{
+    WriteAll(g_ini, "Preview=output\nCompare=1\nAutoMask=1\nSkyStructure=0.5\nPreset=2\nStatsLog=0\n"
+                    "Warmth=0.06999999\nFoliage=-0.060000002\nFirelight=0.27999997\nWaterSky=0.5999999\n");
+    SettingsLoad(g_ini);
+    MenuOnEvaluate(nullptr);
+    const auto before = SettingsCurrent();
+    g_fakePreview.haveStats = g_fakePreview.linearHdr = true;
+    g_fakePreview.shoulder = 0.70f;
+    g_fakePreview.white = 15.25f;
+    g_fakePreview.pixels = 3840 * 2160;
+    for (MenuTheme theme : { MenuTheme::Dark, MenuTheme::Paper })
+    {
+        for (int height : {720, 1080, 1440, 2160})
+        {
+            CreatePanel(theme, height);
+            g_fakeStatus.activePreset = 2;
+            g_fakeStatus.feature = 13;
+            g_fakeStatus.gpuMs = 12.76f;
+            MenuSetOpen(true);
+            Frame();
+            Frame();
+            Frame();
+            const auto point = [](const char* key, float& x0, float& y0, float& x1, float& y1) {
+                return MenuItemRect(key, &x0, &y0, &x1, &y1);
+            };
+            float x0, y0, x1, y1, tx, ty, u, v;
+            float tabX = 0, tabY = 0;
+            bool fits = point("TabPure", tabX, tabY, u, v);
+            auto layout = [&](const char* what, std::initializer_list<const char*> controls) {
+                Frame();
+                Frame();
+                const auto* w = ImGui::FindWindowByName("Banana-Zero");
+                bool ok = w && w->ScrollMax.x <= 1.0f && w->ScrollMax.y <= 1.0f &&
+                          w->Pos.y + w->Size.y <= float(height) && w->Pos.x + w->Size.x <= ImGui::GetIO().DisplaySize.x;
+                ok &= point("TabPure", tx, ty, u, v) && tx == tabX && ty == tabY;
+                float prev = -1.0f;
+                for (const char* key : { "Enabled", "Freeze", "Compare", "AB" })
+                {
+                    if (!point(key, x0, y0, x1, y1) || x0 < prev)
+                        ok = false;
+                    else
+                        prev = x1;
+                }
+                for (const char* key : controls)
+                    ok &= point(key, x0, y0, x1, y1) && w && x0 >= w->Pos.x && x1 <= w->Pos.x + w->Size.x + 1 &&
+                          y0 >= w->Pos.y && y1 <= w->Pos.y + w->Size.y + 1;
+                if (!ok)
+                    std::printf("layout: %s height %d, panel %.1f x %.1f, scroll %.1f x %.1f\n", what, height,
+                        w ? w->Size.x : 0, w ? w->Size.y : 0, w ? w->ScrollMax.x : 0, w ? w->ScrollMax.y : 0);
+                return ok;
+            };
+            const auto* preview = ImGui::FindWindowByName("Model preview");
+            const auto* main = ImGui::FindWindowByName("Banana-Zero");
+            Check(preview && main && preview->Active && preview->ScrollMax.x <= 1.0f &&
+                  preview->ScrollMax.y <= 1.0f && preview->Pos.x >= main->Pos.x + main->Size.x &&
+                  preview->Pos.x + preview->Size.x <= ImGui::GetIO().DisplaySize.x &&
+                  preview->Pos.y + preview->Size.y <= ImGui::GetIO().DisplaySize.y,
+                  "layout: %s %dp, preview and histogram fit beside the menu",
+                  theme == MenuTheme::Paper ? "paper" : "dark", height);
+            fits &= layout("pure", {"HighlightProtection", "Hue", "Warmth", "Colour", "Colour/value", "Close"});
+            fits &= Click("TabModel") && Click("DepthSky") && Click("HdrInput");
+            fits &= layout("model", {"Preset", "Style", "SkinStructure", "MaskBlendMode", "WhiteEV", "Shoulder",
+                                     "ModelDefaults", "Close"});
+            fits &= Click("TabSettings") && Click("Diagnostics");
+            fits &= layout("settings", {"MenuKey", "MenuTheme", "Preview", "Defaults", "Close"});
+            fits &= Click("TabPure") && layout("return", {"Colour", "Close"});
+            Check(fits && SettingsCurrent() == before, "layout: %s %dp, fixed tabs and full panel, no settings edits",
+                  theme == MenuTheme::Paper ? "paper" : "dark", height);
+            MenuSetOpen(false);
+            ImGui::DestroyContext();
+        }
+    }
+    g_fakePreview = {};
+}
+
+int Shots(const wchar_t* folder, MenuTheme theme)
+{
+    WriteAll(g_ini, theme == MenuTheme::Dark ? "StatsLog = 0\r\nMenuTheme = dark\r\n" : "StatsLog = 0\r\nMenuTheme = paper\r\n");
+    SettingsLoad(g_ini);
+    CreatePanel(theme, 1080);
     MenuOnEvaluate(nullptr);
     MenuSetOpen(true);
+    MenuLock();
+    auto& draft = MenuModelLocked().draft;
+    draft.highlightProtection = 70.0f;
+    draft.grade.warmth = 0.07f;
+    draft.grade.waterSky = 0.60f;
+    draft.grade.foliage = -0.06f;
+    draft.grade.firelight = 0.28f;
+    draft.model.preset = { true, 1 };
+    draft.model.intensity = draft.model.localTone = { true, 1 };
+    draft.whiteEV = 1.0f;
+    MenuUnlock();
     for (int i = 0; i < 3; ++i)
         Frame();
 
     unsigned written = 0;
     auto shot = [&](const char* name) {
+        ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
         Frame();
         Frame();
         std::vector<uint8_t> picture(size_t(1920) * 1080 * 4, 0);
@@ -1953,8 +2372,8 @@ int Shots(const wchar_t* folder, MenuTheme theme)
         ++written;
     };
     // The pages, and each folded part of them unfolded.
-    const char* const pages[] = { "TabPicture", "TabModel", "TabCompare", "TabSettings" };
-    const char* const folds[] = { "Advanced", "DepthSky" };
+    const char* const pages[] = { "TabPure", "TabModel", "TabSettings" };
+    const char* const folds[] = { "DepthSky", "HdrInput", "Diagnostics" };
     for (const char* page : pages)
     {
         if (!Click(page))
@@ -1970,22 +2389,116 @@ int Shots(const wchar_t* folder, MenuTheme theme)
             Click(fold);
         }
     }
-    // The tallest: the Model page unfolded, A/B on and a sky slider away from 1 (the longer lines under Combine).
-    if (Click("AB") && Click("TabModel"))
+    if (Click("TabPure") && Click("HighlightTest"))
+    {
+        shot("HighlightTest");
+        Click("HighlightTest");
+    }
+    g_fakeStatus.inputs.projection = true;
+    g_fakeStatus.inputs.flags = NrFlags::Absent;
+    shot("Inferred");
+    g_fakeStatus.inputs.projection = false;
+    g_fakeStatus.inputs.depth = NrDepth::Linear;
+    shot("Linear");
+    g_fakeStatus.inputs.depth = NrDepth::None;
+    g_fakeStatus.inputs.motion = NrMotion::NoScale;
+    g_fakeStatus.adaptiveMotion = g_fakeStatus.adaptiveDepth = false;
+    shot("Regions");
+    g_fakeStatus.block = NrBlock::Motion;
+    g_fakeStatus.adaptive = false;
+    shot("Missing");
+    FullInputs();
+    // Tallest layout with both sections, split screen, auto mask and a sky override.
+    if (Click("Compare") && Click("TabModel") && Choose("AutoMask", 1) && Click("HdrInput"))
     {
         float x, y;
         if (!Centre("SkyTone", &x, &y))
             Click("DepthSky");
         Click("SkyStructure", 0.2f);
         shot("Tallest");
+        g_fakeStatus.inputs.depth = NrDepth::Linear;
+        g_fakeStatus.linear = false;
+        shot("ModelLimited");
     }
     std::printf("menutest: %u pictures in %ls\n", written, folder);
-    return written != 0 ? 0 : 1;
+    MenuSetOpen(false);
+    ImGui::DestroyContext();
+    return written == 13 ? 0 : 1;
+}
+void PairInputTests()
+{
+    using namespace LatePair;
+    Camera camera{};
+    camera.frame=85100; camera.view=7; camera.present=true; camera.inverted=1;
+    Store(camera);
+    Check(Find(85100,7).present && Find(85100,7).inverted==1,"pair: same-frame camera matches");
+    Check(!Find(85101,7).present && !Find(85100,8).present,"pair: frame and viewport cannot cross");
+    camera.frame+=64;
+    Store(camera);
+    Check(!Find(85100,7).present && Find(85164,7).present,"pair: overwritten camera cannot qualify stale tag");
+    Hint h{51,2048,1152};
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width=h.width; d.Height=h.height; d.MipLevels=1; d.SampleDesc.Count=1; d.DepthOrArraySize=1;
+    d.Format=DXGI_FORMAT_R10G10B10A2_UNORM;
+    Check(Matching(d,h),"pair: HDR10 layout");
+    d.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
+    Check(Matching(d,h),"pair: scRGB layout");
+    d.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+    Check(Matching(d,h),"pair: SDR layout");
+    d.SampleDesc.Count=2;
+    Check(!Matching(d,h),"pair: MSAA rejected");
+    d.SampleDesc.Count=1;
+    d.Width++;
+    Check(!Matching(d,h),"pair: wrong width rejected");
+    d.Width--;
+    d.Format=DXGI_FORMAT_R11G11B10_FLOAT;
+    Check(!Matching(d,h),"pair: scene-linear-only layout not display evidence");
+    int ids[4]{};
+    sl::Resource r0(sl::ResourceType::eTex2d,&ids[0],2272);
+    sl::Resource r1(sl::ResourceType::eTex2d,&ids[1],2048);
+    sl::Resource r2(sl::ResourceType::eTex2d,&ids[2],2048);
+    sl::Resource r3(sl::ResourceType::eTex2d,&ids[3],2048);
+    sl::Extent e{};
+    e.width=1024; e.height=576;
+    sl::ResourceTag tags[]={{&r0,sl::kBufferTypeDepth,sl::eOnlyValidNow,&e},
+        {&r1,sl::kBufferTypeMotionVectors,sl::eOnlyValidNow,&e},
+        {&r2,sl::kBufferTypeHUDLessColor,sl::eOnlyValidNow,&e},
+        {&r3,sl::kBufferTypeUIAlpha,sl::eOnlyValidNow,&e}};
+    SlInputSample sample{};
+    auto accepted=[&](unsigned n=3){ sample={}; return DirectSample(tags,n,sample); };
+    Check(accepted() && sample.ds.state==2272 && sample.mv.state==2048 &&
+        sample.ds.width==1024 && sample.hud==r2.native,"pair: parse three canonical tags and preserve extents");
+    Check(!accepted(4),"pair: mixed UI rejected");
+    tags[2].lifecycle=sl::eValidUntilPresent;
+    Check(!accepted(),"pair: stable HUD-less reference rejected");
+    tags[2].lifecycle=sl::eOnlyValidNow;
+    tags[1].type=sl::kBufferTypeDepth;
+    Check(!accepted(),"pair: duplicate depth rejected");
+    tags[1].type=sl::kBufferTypeMotionVectors;
+    tags[2].extent.top=1;
+    Check(!accepted(),"pair: subrect offset rejected");
+    tags[2].extent.top=0;
+    r1.state=~0u;
+    Check(!accepted(),"pair: unspecified state rejected");
+    r1.state=2048;
+    r2.structVersion=0;
+    Check(!accepted(),"pair: partial wrapper header rejected");
+    r2.structType={};
+    Check(accepted(),"pair: zero resource wrapper is only a candidate");
+    r2.native=nullptr;
+    Check(!accepted(),"pair: empty wrapper rejected");
+    tags[3].type=sl::kBufferTypeBackbuffer;
+    sample={};
+    Check(DirectSample(tags+3,1,sample) && sample.back==r3.native,"pair: explicit display tag");
+    sample={};
+    Check(!DirectSample(nullptr,0,sample) && !DirectSample(tags,129,sample),"pair: bad counts");
 }
 } // namespace
 
 int main(int argc, char** argv)
 {
+    PairInputTests();
     const bool noInput = argc == 2 && strcmp(argv[1], "--no-input") == 0;
     const bool shots = argc == 4 && strcmp(argv[1], "--shots") == 0;
     if (argc != 1 && !noInput && !shots)
@@ -2027,16 +2540,25 @@ int main(int argc, char** argv)
 
     TestKeys();
     TestWrite();
+    TestOutputSettings();
+    TestPassSettings();
+    TestExposureStability();
+    TestFilterMigration();
+    TestHighlightSettings();
     TestMaskSettings();
     TestModelScaleSteps();
     TestReload();
     TestSnapshots();
     TestNrSchedule(Check);
+    NrInputTest::Run(Check);
     TestModel();
     TestEvaluateCommit();
     TestShutdownSave();
     TestPanel();
+    TestHighlightPanel();
     TestModelPageFirstRun();
+    TestAvailability();
+    TestPanelScales();
     if (!noInput)
     {
         TestInput();

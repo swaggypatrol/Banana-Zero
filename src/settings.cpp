@@ -206,8 +206,8 @@ const char* const kWhiteNames[] = { "auto", "exposure", "game", "scene", "manual
 const unsigned kWhiteValues[] = { 3, 0, 0, 2, 1 };
 const char* const kPreviewNames[] = { "off", "input", "output" };
 const unsigned kPreviewValues[] = { 0, 1, 2 };
-const char* const kCornerNames[] = { "topleft", "tl", "topright", "tr", "bottomleft", "bl", "bottomright", "br" };
-const unsigned kCornerValues[] = { 0, 0, 1, 1, 2, 2, 3, 3 };
+const char* const kExposureStabilityNames[] = { "off", "nr", "scene", "game" };
+const unsigned kExposureStabilityValues[] = { 0, 1, 2, 3 };
 const char* const kMenuColourNames[] = { "auto", "sdr", "hdr" };
 const unsigned kMenuColourValues[] = { 0, 1, 2 };
 const char* const kMenuThemeNames[] = { "dark", "paper" };
@@ -220,6 +220,21 @@ bool ParseKey(const char* value, unsigned* out) { return KeyFromName(value, out)
 bool Apply(Settings* s, const char* key, const char* value, const char** problem)
 {
     *problem = nullptr;
+    if (_stricmp(key, "MaterialMask") == 0) return ParseBool(value, &s->materialMask);
+    if (_stricmp(key, "SecondPass") == 0) return ParseBool(value, &s->secondPass);
+    if (_stricmp(key, "PreFG") == 0) return ParseBool(value, &s->preFG);
+    if (_stricmp(key, "PassDetail") == 0) return ParseRange(value, 0.0f, 1.6f, &s->passDetail, problem);
+    if (_stricmp(key, "PassLight") == 0) return ParseRange(value, 0.0f, 1.0f, &s->passLight, problem);
+    if (_stricmp(key, "PassTone") == 0) return ParseRange(value, 0.0f, 1.5f, &s->passTone, problem);
+    if (_stricmp(key, "PassStructure") == 0) return ParseRange(value, 0.0f, 1.5f, &s->passStructure, problem);
+    if (_stricmp(key, "PassIntensity") == 0) return ParseRange(value, 0.0f, 1.0f, &s->passIntensity, problem);
+    if (_stricmp(key, "LateNR") == 0)
+    {
+        static const char* const names[] = { "probe", "hdr10", "scrgb", "sdr" };
+        static const unsigned values[] = { 0, 1, 2, 3 };
+        return ParseChoice(value, names, values, &s->lateNR);
+    }
+
     if (_stricmp(key, "Enabled") == 0)
         return ParseBool(value, &s->enabled);
     if (_stricmp(key, "Badge") == 0)
@@ -268,16 +283,62 @@ bool Apply(Settings* s, const char* key, const char* value, const char** problem
         return ParseRange(value, -4.0f, 4.0f, &s->whiteEV, problem);
     if (_stricmp(key, "Shoulder") == 0)
         return ParseRange(value, 0.5f, 0.95f, &s->shoulder, problem);
+    if (_stricmp(key, "OutputMode") == 0 || _stricmp(key, "NRContrast") == 0)
+        return true; // old selectors never change the Pure NR+ output
+    if (_stricmp(key, "HighlightProtection") == 0)
+        return ParseRange(value, 0.0f, 100.0f, &s->highlightProtection, problem);
+    if (_stricmp(key, "NRSky") == 0)
+        return ParseBool(value, &s->nrSky);
+    if (_stricmp(key, "ExposureStability") == 0)
+    {
+        // Preserve explicit Off, upgrade all previous enabled modes, including Game light.
+        unsigned legacy = 0;
+        if (!ParseChoice(_stricmp(value, "adaptive") == 0 ? "scene" : value,
+                         kExposureStabilityNames, kExposureStabilityValues, &legacy))
+            return false;
+        s->adaptive = legacy != 0;
+        return true;
+    }
+    if (_stricmp(key, "HighlightTest") == 0)
+        return true; // the calibration pattern can only be started from the panel
     if (_stricmp(key, "DetailStrength") == 0)
         return ParseRange(value, 0.0f, 2.0f, &s->detailStrength, problem);
     if (_stricmp(key, "ColourStrength") == 0 || _stricmp(key, "ColorStrength") == 0)
         return ParseRange(value, 0.0f, 2.0f, &s->colourStrength, problem);
+    if (_stricmp(key, "GradeEnabled") == 0)
+        return ParseBool(value, &s->grade.enabled);
+    if (_stricmp(key, "Hue") == 0)
+        return ParseRange(value, -180.0f, 180.0f, &s->grade.hue, problem);
+    if (_stricmp(key, "Warmth") == 0)
+        return ParseRange(value, -0.25f, 0.25f, &s->grade.warmth, problem);
+    if (_stricmp(key, "Colour") == 0 || _stricmp(key, "Color") == 0)
+    {
+        float amount;
+        if (!ParseRange(value, -1.0f, 1.0f, &amount, problem))
+            return false;
+        s->grade.colour = amount; // resolve after reading the whole file, in either key order
+        return true;
+    }
+    if (_stricmp(key, "Tint") == 0)
+        return ParseRange(value, -0.25f, 0.25f, &s->grade.tint, problem);
+    if (_stricmp(key, "Vibrance") == 0)
+        return ParseRange(value, -1.0f, 1.0f, &s->grade.vibrance, problem);
+    if (_stricmp(key, "Foliage") == 0)
+        return ParseRange(value, -1.0f, 1.0f, &s->grade.foliage, problem);
+    if (_stricmp(key, "Firelight") == 0)
+        return ParseRange(value, -1.0f, 1.0f, &s->grade.firelight, problem);
+    if (_stricmp(key, "WaterSky") == 0)
+        return ParseRange(value, -1.0f, 1.0f, &s->grade.waterSky, problem);
+    if (_stricmp(key, "Stone") == 0)
+        return ParseRange(value, 0.0f, 1.0f, &s->grade.stone, problem);
     if (_stricmp(key, "MaxGainEV") == 0)
         return ParseRange(value, 0.0f, 2.0f, &s->maxGainEV, problem);
     if (_stricmp(key, "GlobalColour") == 0 || _stricmp(key, "GlobalColor") == 0)
         return ParseRange(value, 0.0f, 1.0f, &s->globalColour, problem);
     if (_stricmp(key, "HighlightColour") == 0 || _stricmp(key, "HighlightColor") == 0)
         return ParseRange(value, 0.0f, 6.0f, &s->highlightColour, problem);
+    if (_stricmp(key, "FaceLock") == 0 || _stricmp(key, "AutoColour") == 0 || _stricmp(key, "AutoColor") == 0)
+        return true; // retired experimental controls
     // Retired in v0.3.0 and still in older files: read and dropped without a word.
     if (_stricmp(key, "HighlightRestore") == 0 || _stricmp(key, "GlobalBrightness") == 0)
         return true;
@@ -286,10 +347,8 @@ bool Apply(Settings* s, const char* key, const char* value, const char** problem
         return ParseChoice(value, kPreviewNames, kPreviewValues, &s->preview);
     if (_stricmp(key, "Zebra") == 0)
         return ParseBool(value, &s->zebra);
-    if (_stricmp(key, "CardCorner") == 0)
-        return ParseChoice(value, kCornerNames, kCornerValues, &s->cardCorner);
-    if (_stricmp(key, "Card") == 0)
-        return ParseBool(value, &s->card);
+    if (_stricmp(key, "CardCorner") == 0 || _stricmp(key, "Card") == 0)
+        return true; // removed input chart
     if (_stricmp(key, "StatsLog") == 0)
     {
         if (!ParseRange(value, 0.0f, 3600.0f, &s->statsSeconds, problem))
@@ -339,7 +398,7 @@ bool Apply(Settings* s, const char* key, const char* value, const char** problem
     if (_stricmp(key, "SkyStructure") == 0)
         return ParseRange(value, 0.0f, 2.0f, &s->skyStructure, problem);
     if (_stricmp(key, "ShowSky") == 0)
-        return ParseBool(value, &s->showSky);
+        return true; // temporary overlay, like HighlightTest
 
     // Speed.
     if (_stricmp(key, "ModelScale") == 0)
@@ -381,7 +440,6 @@ template <typename T> void DescribeTunable(char* out, size_t size, size_t* lengt
 const char* const kInputText[] = { "auto", "linear", "tonemapped" };
 const char* const kWhiteText[] = { "exposure", "manual", "scene", "auto" };
 const char* const kPreviewText[] = { "off", "input", "output" };
-const char* const kCornerText[] = { "top left", "top right", "bottom left", "bottom right" };
 const char* const kMenuColourText[] = { "auto", "sdr", "hdr" };
 const char* const kMenuThemeText[] = { "dark", "paper" };
 } // namespace
@@ -408,14 +466,16 @@ void SettingsDescribe(const Settings& s, char* out, size_t size)
     size_t length = 0;
     out[0] = '\0';
     Append(out, size, &length,
-           "Enabled %d, Badge %.1f s; HDR InputType %s, WhiteSource %s, WhiteEV %+.2f, Shoulder %.2f; composite "
-           "DetailStrength %.2f, ColourStrength %.2f, MaxGainEV %.2f, GlobalColour %.2f, HighlightColour %.2f; aids "
-           "Preview %s, Zebra %d, Card %d (%s); StatsLog %.1f s, DumpEvery %.0f s; model parameters:",
+           "Enabled %d, Badge %.1f s; HDR InputType %s, WhiteSource %s, WhiteEV %+.2f, Shoulder %.2f; OutputMode pureplus, "
+           "HighlightProtection %.3g%%, ExposureStability %s, NRSky %d, DetailStrength %.2f; "
+           "GradeEnabled %d, Hue %+.2f, Warmth %+.3f, Colour %+.3f (saved mix %+.3f); "
+           "Preview %s, Zebra %d; StatsLog %.1f s, DumpEvery %.0f s; model parameters:",
            s.enabled ? 1 : 0, double(s.badgeSeconds), kInputText[unsigned(s.inputType) % 3],
-           kWhiteText[unsigned(s.whiteSource) % 4], double(s.whiteEV), double(s.shoulder), double(s.detailStrength),
-           double(s.colourStrength), double(s.maxGainEV), double(s.globalColour), double(s.highlightColour),
-           kPreviewText[unsigned(s.preview) % 3], s.zebra ? 1 : 0, s.card ? 1 : 0,
-           kCornerText[unsigned(s.cardCorner) % 4], double(s.statsSeconds), double(s.dumpSeconds));
+           kWhiteText[unsigned(s.whiteSource) % 4], double(s.whiteEV), double(s.shoulder),
+           double(s.highlightProtection), s.adaptive ? "adaptive" : "off", int(s.nrSky), double(s.detailStrength),
+           int(s.grade.enabled), double(s.grade.hue), double(s.grade.warmth), double(s.grade.Amount()),
+           double(s.grade.Reference()), kPreviewText[unsigned(s.preview) % 3], s.zebra ? 1 : 0,
+           double(s.statsSeconds), double(s.dumpSeconds));
     SettingsDescribeModel(s.model, out + length, size - length);
     length += strlen(out + length);
     char menuKey[16], toggleKey[16], freezeKey[16];
@@ -426,7 +486,7 @@ void SettingsDescribe(const Settings& s, char* out, size_t size)
            kMenuColourText[unsigned(s.menuColour) % 3], double(s.menuNits), kMenuThemeText[unsigned(s.menuTheme) % 2]);
     Append(out, size, &length, "; depth DilateMotion %d, SkyTone %.2f, SkyStructure %.2f, ShowSky %d",
            s.dilateMotion ? 1 : 0, double(s.skyTone), double(s.skyStructure), s.showSky ? 1 : 0);
-    Append(out, size, &length, "; speed ModelScale %.3g%%", double(s.modelScale));
+    Append(out, size, &length, "; speed ModelScale %.3g%%", double(s.ModelInputPercent()));
 }
 
 void SettingsDescribeModel(const ModelSettings& m, char* out, size_t size)
@@ -497,6 +557,8 @@ void ParseIni(const wchar_t* path, Settings* settings, bool* foundOut, unsigned*
         }
         delete[] text;
     }
+    if (settings->grade.colour)
+        settings->grade.SetAmount(*settings->grade.colour);
     *foundOut = found;
     *appliedOut = applied;
     *problemsOut = problems;
@@ -523,6 +585,7 @@ bool Publish(const wchar_t* path, FILETIME stamp, ULONGLONG size, bool ifChanged
     {
         Settings same = Current();
         same.generation = settings.generation;
+        same.highlightTest = same.showSky = false; // keep temporary overlays across a comment-only edit
         publish = !(same == settings);
     }
     if (publish)

@@ -16,6 +16,8 @@
 #include "menu_model.h"
 #include "menu_style.h"
 #include "nr_dx12.h"
+#include "nr_shared.h"
+#include "adaptive_shared.h"
 #include "overlay_dx12.h"
 #include "settings.h"
 #include "settings_write.h"
@@ -31,9 +33,10 @@ struct ItemRect
     char key[64]; // own generated combo-option keys as well as literal control keys
     ImVec2 min;
     ImVec2 max;
+    bool disabled;
     unsigned frame; // the draw it was last part of: a control on a page that is not showing is not found
 };
-ItemRect g_items[128];
+ItemRect g_items[192];
 unsigned g_itemCount = 0;
 unsigned g_frame = 0;
 
@@ -45,6 +48,7 @@ void RecordRect(const char* key, ImVec2 min, ImVec2 max)
         {
             g_items[i].min = min;
             g_items[i].max = max;
+            g_items[i].disabled = (ImGui::GetItemFlags() & ImGuiItemFlags_Disabled) != 0;
             g_items[i].frame = g_frame;
             return;
         }
@@ -55,6 +59,7 @@ void RecordRect(const char* key, ImVec2 min, ImVec2 max)
         snprintf(item.key, sizeof item.key, "%s", key);
         item.min = min;
         item.max = max;
+        item.disabled = (ImGui::GetItemFlags() & ImGuiItemFlags_Disabled) != 0;
         item.frame = g_frame;
     }
 }
@@ -65,16 +70,29 @@ void RecordRect(const char*, ImVec2, ImVec2) {}
 void Record(const char*) {}
 #endif
 
-// A choice: ImGui's combo, its options recorded for menutest.
-bool ComboBox(const char* key, const char* label, int* v, const char* const* names, int count)
+// All three pages use the same column for labels and a shared right edge for values.
+void Label(const char* label)
 {
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    ImGui::SameLine(ImGui::GetStyle().WindowPadding.x + ImGui::GetFontSize() * 8.0f);
+}
+
+// A choice: ImGui's combo, its options recorded for menutest.
+bool ComboBox(const char* key, const char* label, int* v, const char* const* names, int count, unsigned unavailable = 0)
+{
+    Label(label);
+    ImGui::PushID(key);
     const ImVec2 min = ImGui::GetCursorScreenPos();
-    const ImVec2 max(min.x + ImGui::CalcItemWidth(), min.y + ImGui::GetFrameHeight());
+    const float width = ImGui::GetContentRegionAvail().x;
+    const ImVec2 max(min.x + width, min.y + ImGui::GetFrameHeight());
+    ImGui::SetNextItemWidth(width);
     bool changed = false;
-    if (ImGui::BeginCombo(label, names[*v]))
+    if (ImGui::BeginCombo("##value", names[*v]))
     {
         for (int i = 0; i < count; ++i)
         {
+            ImGui::BeginDisabled((unavailable & (1u << i)) != 0);
             if (ImGui::Selectable(names[i], i == *v))
             {
                 *v = i;
@@ -85,21 +103,19 @@ bool ComboBox(const char* key, const char* label, int* v, const char* const* nam
             snprintf(optionKey, sizeof optionKey, "%s/option/%d", key, i);
             Record(optionKey); // lets headless tests click the real dropdown choices
 #endif
+            ImGui::EndDisabled();
             if (i == *v)
                 ImGui::SetItemDefaultFocus();
         }
         ImGui::EndCombo();
     }
     RecordRect(key, min, max);
+    ImGui::PopID();
     return changed;
 }
 
-// A slider with notches: `notches` positions from lo to hi, the value snapping to them; when `centred` the middle
-// notch is the neutral value and the fill runs from it. With `stops` (Stops below) the value moves in its steps
-// instead and the notches are its stops. The value is written small in the trough, at the end away from the grab;
-// Ctrl+click types one (not snapped, but for stops), a right-click is the caller's (the default back). `text` stands
-// in for the value when it is not set (the model's default). The grab is a rounded rectangle with the frame's own
-// rounding.
+// The track is the drag target. The number doubles as an exact entry button.
+// A right-click on either restores the default. Model defaults have a hollow thumb.
 struct SliderState
 {
     bool edited = false;   // the value changed under the mouse this frame: a step of the drag
@@ -108,73 +124,48 @@ struct SliderState
     bool right = false;    // right-clicked
 };
 
-bool g_cardFroze = false;  // the card froze the frame: unticking the card unfreezes it (a freeze by hand stays)
 ImGuiID g_dragId = 0;      // the slider under the mouse button
 bool g_dragEdited = false; // it moved
 float g_typed = 0.0f;      // the number being typed
+bool g_editingValue = false; // keep the numeric editor's keys out of the game hotkey poll
 bool g_dragStep = false;   // this frame: a slider moved under the mouse (published at once, menu.h MenuDragStepLocked)
 bool g_dragEnded = false;  // this frame: a slider that moved was let go (the drag is logged)
-int g_heldStop = -1;       // the stop holding the dragged slider's grab (Stops), or -1
-
-// A slider that moves in fine steps and has a few stops (ModelScale): `step` gives the step nearest a value, `values`
-// are the stops from the lowest to the highest, drawn as its notches. A stop between the ends holds the grab once the
-// drag gets there, until the mouse is more than `hold` past it, so the grab is easy to leave on a stop and every step
-// can still be had: the one next to a stop on the way to it, the one after it on the way back. The ends need no
-// holding: the mouse beyond them is at them.
-struct Stops
-{
-    float (*step)(float);
-    const float* values;
-    int count;
-    float hold;
-};
-
-// The value a drag gives for `at`, the point under the mouse in the slider's own units.
-float StopsValue(const Stops& stops, float at)
-{
-    if (g_heldStop >= 0)
-    {
-        const float stop = stops.values[g_heldStop];
-        if (std::fabs(at - stop) <= stops.hold)
-            return stop;
-        g_heldStop = -1;
-    }
-    const float value = stops.step(at);
-    for (int k = 1; k + 1 < stops.count; ++k)
-    {
-        if (value == stops.values[k])
-            g_heldStop = k;
-    }
-    return value;
-}
 
 SliderState Notches(const char* key, const char* label, float* v, float lo, float hi, int notches, bool centred,
-                    const char* format, const char* text, bool ghost, float typeLo, const Stops* stops = nullptr)
+                    const char* format, const char* text, bool ghost, float typeLo)
 {
     SliderState state;
     const ImGuiStyle& style = ImGui::GetStyle();
     const ImGuiIO& io = ImGui::GetIO();
     const float fs = ImGui::GetFontSize();
-    const float width = ImGui::CalcItemWidth();
+    Label(label);
+    const float row = ImGui::GetContentRegionAvail().x;
+    const float numberWidth = 4.4f * fs;
+    const float width = std::fmax(fs, row - numberWidth - style.ItemInnerSpacing.x);
     const float height = ImGui::GetFrameHeight();
     const ImVec2 min = ImGui::GetCursorScreenPos();
     const ImVec2 max(min.x + width, min.y + height);
     ImGui::PushID(key);
-    ImGui::InvisibleButton("slider", ImVec2(width, height));
+    ImGui::InvisibleButton("slider", ImVec2(row, height));
     RecordRect(key, min, max);
+#ifdef BZ_MENU_TEST
+    char valueKey[64];
+    snprintf(valueKey, sizeof valueKey, "%s/value", key);
+    RecordRect(valueKey, ImVec2(min.x + row - numberWidth, min.y), ImVec2(min.x + row, max.y));
+#endif
     const ImGuiID id = ImGui::GetItemID();
-    const bool hovered = ImGui::IsItemHovered();
-    const bool active = ImGui::IsItemActive();
+    const bool disabled = (ImGui::GetItemFlags() & ImGuiItemFlags_Disabled) != 0;
+    const bool hovered = !disabled && ImGui::IsItemHovered();
+    const bool active = !disabled && ImGui::IsItemActive();
     const bool explain = ghost && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal);
-    const float inset = fs * 0.1f;
-    const float grabWidth = fs * 1.0f;
-    const float x0 = min.x + inset + grabWidth * 0.5f; // the grab's centre at lo
-    const float x1 = max.x - inset - grabWidth * 0.5f; // and at hi
+    const float radius = fs * 0.30f;
+    const float x0 = min.x + radius;
+    const float x1 = max.x - radius;
+    const bool onNumber = hovered && io.MousePos.x >= min.x + row - numberWidth;
     const float step = (hi - lo) / float(notches - 1);
-    const int middle = (notches - 1) / 2;
     auto at = [&](float value) { return x0 + (x1 - x0) * ((value - lo) / (hi - lo)); };
 
-    if (ImGui::IsItemActivated() && io.KeyCtrl)
+    if (!disabled && ImGui::IsItemActivated() && (io.KeyCtrl || onNumber))
     {
         g_typed = *v;
         ImGui::OpenPopup("type");
@@ -188,10 +179,11 @@ SliderState Notches(const char* key, const char* label, float* v, float lo, floa
         {
             g_dragId = id;
             g_dragEdited = false;
-            g_heldStop = -1;
         }
-        const float snapped = stops != nullptr ? StopsValue(*stops, lo + (hi - lo) * t)
-                                               : lo + step * float(int(t * float(notches - 1) + 0.5f));
+        const int notch = int(t * float(notches - 1) + 0.5f);
+        const float snapped = notch == 0 ? lo : notch == notches - 1 ? hi :
+                              (centred && notch * 2 == notches - 1) ? (lo + hi) * 0.5f :
+                              lo + step * float(notch);
         if (snapped != *v)
         {
             *v = snapped;
@@ -199,7 +191,7 @@ SliderState Notches(const char* key, const char* label, float* v, float lo, floa
             g_dragEdited = true;
         }
     }
-    if (ImGui::IsItemDeactivated() && g_dragId == id)
+    if ((disabled || ImGui::IsItemDeactivated()) && g_dragId == id)
     {
         state.released = g_dragEdited;
         g_dragId = 0;
@@ -207,85 +199,78 @@ SliderState Notches(const char* key, const char* label, float* v, float lo, floa
     }
     state.right = hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right);
 
-    // The frame, the notches, the fill, the grab.
+    // The ticks show major divisions only. More precise steps remain available.
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    const float rounding = style.FrameRounding;
-    draw->AddRectFilled(min, max,
-                        ImGui::GetColorU32(active    ? ImGuiCol_FrameBgActive
-                                           : hovered ? ImGuiCol_FrameBgHovered
-                                                     : ImGuiCol_FrameBg),
-                        rounding);
-    if (style.FrameBorderSize > 0.0f)
-        draw->AddRect(min, max, ImGui::GetColorU32(ImGuiCol_Border), rounding, style.FrameBorderSize);
-    const float tick = fs >= 30.0f ? 2.0f : 1.0f;
-    for (int k = 0; k < (stops != nullptr ? stops->count : notches); ++k)
-    {
-        const float x = stops != nullptr ? at(stops->values[k]) : x0 + (x1 - x0) * float(k) / float(notches - 1);
-        const bool neutral = centred && k == middle;
-        const float tall = neutral ? fs * 0.4f : fs * 0.2f;
-        const float wide = neutral ? tick * 2.0f : tick;
-        draw->AddRectFilled(ImVec2(x - wide * 0.5f, max.y - inset - tall), ImVec2(x + wide * 0.5f, max.y - inset),
-                            ImGui::GetColorU32(ImGuiCol_TextDisabled, neutral ? 0.9f : 0.5f));
-    }
+    const float cy = min.y + 0.5f * height;
+    const float track = fs * 0.18f;
     const float gx = at(*v < lo ? lo : *v > hi ? hi : *v);
-    const ImVec2 grabMin(gx - grabWidth * 0.5f, min.y + inset);
-    const ImVec2 grabMax(gx + grabWidth * 0.5f, max.y - inset);
+    const float origin = centred ? 0.5f * (x0 + x1) : x0;
+    const ImU32 accent = ImGui::GetColorU32(disabled ? ImGuiCol_TextDisabled :
+                                           active || hovered ? ImGuiCol_SliderGrabActive : ImGuiCol_SliderGrab);
+    draw->AddLine(ImVec2(x0, cy), ImVec2(x1, cy), ImGui::GetColorU32(ImGuiCol_TextDisabled, 0.48f), track);
+    if (!ghost && gx != origin)
+        draw->AddLine(ImVec2(origin, cy), ImVec2(gx, cy), accent, track);
+    for (int i = 0; i <= 4; ++i)
+    {
+        const float x = x0 + (x1 - x0) * float(i) * 0.25f;
+        const bool middle = centred && i == 2;
+        const float half = (middle ? 0.26f : 0.14f) * fs;
+        draw->AddLine(ImVec2(x, cy - half), ImVec2(x, cy + half),
+                      ImGui::GetColorU32(ImGuiCol_TextDisabled, middle ? 0.95f : 0.55f), std::fmax(1.0f, fs * 0.07f));
+    }
+    const ImVec2 handle(gx, cy);
+    draw->AddCircleFilled(handle, radius + 1.0f, ImGui::GetColorU32(ImGuiCol_WindowBg));
     if (ghost)
-    {
-        // Not set: the model's own value, drawn as an outline where it is believed to lie; a click or a drag sets it.
-        draw->AddRectFilled(grabMin, grabMax, ImGui::GetColorU32(ImGuiCol_SliderGrab, 0.12f), rounding);
-        draw->AddRect(grabMin, grabMax, ImGui::GetColorU32(hovered ? ImGuiCol_SliderGrabActive : ImGuiCol_SliderGrab),
-                      rounding, fs >= 30.0f ? 2.0f : 1.5f);
-    }
+        draw->AddCircle(handle, radius * 0.85f, accent, 0, fs * 0.10f);
     else
-    {
-        const float from = centred ? at(lo + step * float(middle)) : min.x + inset;
-        draw->AddRectFilled(ImVec2(from < gx ? from : gx, min.y + inset), ImVec2(from < gx ? gx : from, max.y - inset),
-                            ImGui::GetColorU32(ImGuiCol_SliderGrab, 0.28f), centred ? 0.0f : rounding,
-                            centred ? ImDrawFlags_None : ImDrawFlags_RoundCornersLeft);
-        draw->AddRectFilled(grabMin, grabMax,
-                            ImGui::GetColorU32(active ? ImGuiCol_SliderGrabActive : ImGuiCol_SliderGrab), rounding);
-    }
+        draw->AddCircleFilled(handle, active ? radius * 1.15f : radius, accent);
+
     char number[32];
-    if (text == nullptr && !ghost)
+    if (!text)
     {
         snprintf(number, sizeof number, format, double(*v));
         text = number;
+        if (*v == 0 && (*text == '+' || *text == '-'))
+            ++text;
     }
-    if (text != nullptr)
-    {
-        // The value, or a word for it ("model default", "follows local structure"), small, away from the grab.
-        ImFont* font = ImGui::GetFont();
-        const float hintSize = fs * 0.78f; // not "small": a Windows SDK header defines that name
-        const ImVec2 size = font->CalcTextSizeA(hintSize, FLT_MAX, 0.0f, text);
-        float tx = max.x - inset * 3.0f - size.x;
-        if (tx < grabMax.x + inset * 2.0f)
-            tx = min.x + inset * 3.0f;
-        draw->AddText(font, hintSize, ImVec2(tx, min.y + (height - size.y) * 0.5f),
-                      ImGui::GetColorU32(ImGuiCol_TextDisabled, 0.9f), text);
-    }
+    const ImVec2 valueMin(min.x + row - numberWidth, min.y), valueMax(min.x + row, max.y);
+    draw->AddRectFilled(valueMin, valueMax, ImGui::GetColorU32(onNumber || typing ? ImGuiCol_FrameBgHovered :
+                        ImGuiCol_FrameBg), style.FrameRounding);
+    const ImVec2 size = ImGui::CalcTextSize(text);
+    draw->AddText(ImVec2(valueMin.x + (numberWidth - size.x) * 0.5f, cy - size.y * 0.5f),
+                  ImGui::GetColorU32(ghost ? ImGuiCol_TextDisabled : ImGuiCol_Text), text);
     if (explain && !typing)
         ImGui::SetTooltip("%s", "The model's own default. Click or drag to take over, right-click to hand it back.");
 
     if (ImGui::BeginPopup("type"))
     {
+        if (disabled)
+        {
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+            ImGui::PopID();
+            return state;
+        }
+        g_editingValue = true;
         if (ImGui::IsWindowAppearing())
             ImGui::SetKeyboardFocusHere();
         ImGui::SetNextItemWidth(fs * 6.0f);
         if (ImGui::InputFloat("##value", &g_typed, 0.0f, 0.0f, "%.3f",
                               ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll))
         {
-            *v = g_typed < typeLo ? typeLo : g_typed > hi ? hi : g_typed;
-            if (stops != nullptr)
-                *v = stops->step(*v);
-            state.typed = true;
+            if (std::isfinite(g_typed))
+            {
+                *v = g_typed < typeLo ? typeLo : g_typed > hi ? hi : g_typed;
+                state.typed = true;
+            }
             ImGui::CloseCurrentPopup();
+            g_editingValue = false;
         }
+        else if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+            ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
     ImGui::PopID();
-    ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
-    ImGui::TextUnformatted(label);
     return state;
 }
 
@@ -294,7 +279,7 @@ bool RightClicked() { return ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImG
 // A word on the control just drawn, shown while the mouse rests on it: what it does, never what state it is in.
 void Explain(const char* text)
 {
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled))
         ImGui::SetTooltip("%s", text);
 }
 
@@ -317,24 +302,13 @@ bool Float(const char* key, const char* label, float* v, float lo, float hi, int
     return state.typed || state.right;
 }
 
-// The same for a setting that moves in steps and has stops (Stops).
-bool SteppedFloat(const char* key, const char* label, float* v, const Stops& stops, float fallback, const char* format)
-{
-    const float lo = stops.values[0], hi = stops.values[stops.count - 1];
-    const SliderState state = Notches(key, label, v, lo, hi, stops.count, false, format, nullptr, false, lo, &stops);
-    Dragged(state);
-    if (state.right)
-        *v = fallback;
-    return state.typed || state.right;
-}
-
 // A model parameter: "model default" until it is touched; a right-click makes it the model's default again. With
 // `below`, a value under zero means that text (skin structure follows local structure) and can be typed as -1.
 bool TunableFloat(const char* key, const char* label, Tunable<float>* t, float lo, float hi, int notches, float nominal,
                   const char* format, const char* below = nullptr)
 {
     float v = t->set ? t->value : nominal;
-    const char* text = !t->set ? "model default" : (below != nullptr && v < 0.0f) ? below : nullptr;
+    const char* text = !t->set ? "Default" : (below != nullptr && v < 0.0f) ? below : nullptr;
     // Centred (the fill from the middle notch) only when the nominal value is the middle one.
     const bool centred = nominal > (lo + hi) * 0.5f - 1e-6f && nominal < (lo + hi) * 0.5f + 1e-6f;
     const SliderState state =
@@ -373,12 +347,13 @@ bool TunableChoice(const char* key, const char* label, Tunable<unsigned>* t, uns
 }
 
 template <typename E>
-bool Choice(const char* key, const char* label, E* value, E fallback, const char* const* names, int count)
+bool Choice(const char* key, const char* label, E* value, E fallback, const char* const* names, int count,
+            unsigned unavailable = 0)
 {
     int v = int(*value);
     if (v >= count)
         v = 0;
-    bool commit = ComboBox(key, label, &v, names, count);
+    bool commit = ComboBox(key, label, &v, names, count, unavailable);
     if (commit)
         *value = E(v);
     if (RightClicked())
@@ -391,7 +366,15 @@ bool Choice(const char* key, const char* label, E* value, E fallback, const char
 
 bool Bool(const char* key, const char* label, bool* v, bool fallback)
 {
+    const bool disabled = ImGui::GetStyle().Alpha < 1.0f;
+    if (disabled)
+    {
+        ImGui::PushStyleColor(ImGuiCol_CheckMark, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::PushStyleColor(ImGuiCol_CheckboxSelectedBg, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
+    }
     bool commit = ImGui::Checkbox(label, v);
+    if (disabled)
+        ImGui::PopStyleColor(2);
     Record(key);
     if (RightClicked())
     {
@@ -411,11 +394,11 @@ bool KeyBinding(const char* key, int slot, const char* label, unsigned* vk)
     KeyName(*vk, name, sizeof name);
     bool commit = false;
     ImGui::PushID(key);
-    ImGui::TextUnformatted(label);
-    ImGui::SameLine(ImGui::GetFontSize() * 9.0f);
+    Label(label);
     if (g_listening == slot)
     {
         ImGui::Button("Press a key (Esc cancels)");
+        Record(key);
         for (unsigned k = 8; k < 255; ++k)
         {
             if (k == VK_LBUTTON || k == VK_RBUTTON || k == VK_MBUTTON || k == VK_XBUTTON1 || k == VK_XBUTTON2)
@@ -445,96 +428,297 @@ bool KeyBinding(const char* key, int slot, const char* label, unsigned* vk)
             for (unsigned k = 0; k < 256; ++k)
                 g_wasDown[k] = (GetAsyncKeyState(int(k)) & 0x8000) != 0;
         }
+        Record(key);
         ImGui::SameLine();
-        if (ImGui::Button("Clear"))
+        // Keep a way back into the menu even after resetting every shortcut.
+        if (ImGui::Button(slot == 0 ? "Default" : "Clear"))
         {
-            *vk = 0;
+            *vk = slot == 0 ? g_defaults.menuKey : 0;
             commit = true;
         }
+        if (slot == 0)
+        {
+            Record("DefaultMenuKey");
+            Explain("Restore End as the menu shortcut.");
+        }
     }
-    Record(key);
     ImGui::PopID();
     return commit;
 }
 
-// The head of the panel: what NR works on and what it costs on the GPU beyond the model, and what holds it back.
-void StatusLines(const MenuModel& m, const NrStatusState& st, bool have)
+enum class Page { Pure, Model, Settings };
+
+// The tabs stay above the comparison controls. Inserting a divider or opening a
+// section never moves the tab targets. Selection belongs to this ImGui context.
+Page Pages()
 {
-    if (!have)
+    const char* const titles[] = { "Pure NR+", "Model", "Settings" };
+    const char* const keys[] = { "TabPure", "TabModel", "TabSettings" };
+    const ImGuiID id = ImGui::GetID("SelectedPage");
+    ImGuiStorage* storage = ImGui::GetStateStorage();
+    int page = storage->GetInt(id, 0);
+    const auto& style = ImGui::GetStyle();
+    const float width = std::floor((ImGui::GetContentRegionAvail().x - 2.0f * style.ItemSpacing.x) / 3.0f);
+    const float fs = ImGui::GetFontSize();
+    for (int i = 0; i < 3; ++i)
     {
-        ImGui::TextDisabled("%s", "NR is idle: the game has not run DLSS yet");
-        return;
+        if (i)
+            ImGui::SameLine();
+        const bool selected = i == page;
+        ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(selected ? ImGuiCol_TabSelected : ImGuiCol_Tab));
+        if (ImGui::Button(titles[i], ImVec2(width, 1.75f * fs)))
+        {
+            storage->SetInt(id, i);
+            page = i;
+        }
+        Record(keys[i]);
+        ImGui::PopStyleColor();
+        if (selected)
+        {
+            const auto a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+            ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(a.x + 0.4f * fs, b.y - 0.12f * fs),
+                   ImVec2(b.x - 0.4f * fs, b.y), ImGui::GetColorU32(ImGuiCol_TabSelectedOverline));
+        }
     }
-    if (st.off)
-    {
-        ImGui::TextColored(MenuToneColour(MenuTone::Warn), "NR stopped: %s",
-                           st.offReason != nullptr ? st.offReason : "?");
-        return;
-    }
-    char what[64];
-    snprintf(what, sizeof what, "%ux%u %s%s%s", st.width, st.height, st.feature == 13 ? "RR" : "SR", st.hdr ? " HDR" : "",
-             st.linear ? "" : " (tone-mapped)");
-    if (st.haveTiming)
-        ImGui::TextDisabled("%s   NR's own processing %.2f ms on the GPU, the model %.2f ms", what,
-                            double(st.gpuMs - st.modelMs), double(st.modelMs));
-    else
-        ImGui::TextDisabled("%s", what);
-    if (m.abOff)
-        ImGui::TextColored(MenuToneColour(MenuTone::Attention), "%s", "A/B: showing the original, NR paused");
-    else if (!m.draft.enabled)
-        ImGui::TextColored(MenuToneColour(MenuTone::Attention), "%s", "NR is switched off");
-    if (FreezeActive())
-        ImGui::TextColored(MenuToneColour(MenuTone::Info), "%s", "Frame frozen");
-    if (!st.haveFeature)
-        ImGui::TextDisabled("%s", "The model is not built yet");
+    return Page(page);
 }
 
-// The counts and versions behind the head's line, on the Compare page. The GPU time is the whole NR pass, the model's
-// part of it and the rest; the CPU's work in the hooks and the overlay's own drawing are not in it.
+void AlignRight(float width)
+{
+    const float x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - width;
+    ImGui::SameLine(x);
+}
+
+// Keep the top row independent of the selected page. A short explanation is
+// always visible without requiring a tooltip or interpreting a colour alone.
+struct InputMessage
+{
+    const char* title;
+    const char* detail;
+    MenuTone tone;
+};
+
+InputMessage InputSummary(const MenuModel& m, const NrStatusState& st, bool have)
+{
+    const NrInputs& i = st.inputs;
+    if (st.off)
+        return { "DLSS only", "NR stopped. See diagnostics.", MenuTone::Warn };
+    if (st.block == NrBlock::Source)
+        return { "Waiting", NrBlockReason(st.block), MenuTone::Info };
+    if (st.block != NrBlock::None)
+        return { "DLSS only", NrBlockReason(st.block), MenuTone::Warn };
+    if (m.abOff || !m.draft.enabled || m.draft.detailStrength == 0.0f)
+        return { "Paused", m.abOff ? "Comparing original DLSS" :
+                           !m.draft.enabled ? "NR is switched off" : "Restore NR output below", MenuTone::Info };
+    if (!have || !st.haveFeature)
+        return { "Waiting", have ? "Preparing the NR model" : "Waiting for DLSS", MenuTone::Info };
+    if (st.pending)
+        return { "Waiting", "Waiting for the next NR frame", MenuTone::Info };
+    if (i.motion == NrMotion::Frozen)
+        return { "Frozen", "Motion tracking paused", MenuTone::Info };
+    if (i.lightingFailed)
+        return { "Reduced", "Adaptive history unavailable", MenuTone::Attention };
+    if (i.depth == NrDepth::None && i.motion != NrMotion::Scaled)
+        return { "Reduced", "No depth or motion for Adaptive.", MenuTone::Attention };
+    if (i.depth == NrDepth::None)
+        return { "Reduced", "Motion only. Depth view unavailable.", MenuTone::Attention };
+    if (i.depth == NrDepth::Linear)
+        return { "Reduced", "Linear depth. Sky detection off.", MenuTone::Attention };
+    if (i.depth == NrDepth::Relative)
+        return { "Reduced", "Depth direction unknown. Sky off.", MenuTone::Attention };
+    if (i.motion != NrMotion::Scaled)
+        return { "Reduced", i.motion == NrMotion::NoScale ? "No motion scale. Tracking off." :
+                            i.motion == NrMotion::BadScale ? "Invalid scale. Tracking off." :
+                            i.motion == NrMotion::UncertainSize ? "Motion extent uncertain. Tracking off." :
+                            "Motion view unavailable. Tracking off.", MenuTone::Attention };
+    if (i.maskFailed || i.dilateFailed || i.previewFailed)
+        return { "Reduced", i.maskFailed ? "Sky control mask unavailable" :
+                            i.dilateFailed ? "Motion dilation unavailable" : "Preview unavailable", MenuTone::Attention };
+    if (st.lateStage)
+        return { st.uiRole ? "Native UI" : "Pre-UI", st.lateStage == 1 ? "HDR10 after tone mapping" :
+                           st.lateStage == 2 ? "scRGB after tone mapping" : "SDR after tone mapping", MenuTone::Info };
+    if (st.linear && i.meterFailed && (m.draft.whiteSource == WhiteSource::Scene ||
+        (m.draft.whiteSource == WhiteSource::Auto && !i.texture) || st.white == WhiteSource::Manual) &&
+        m.draft.whiteSource != WhiteSource::Manual)
+        return { "Reduced", st.white == WhiteSource::Manual ? "No meter. Manual white." : "No meter. Game white.",
+                 MenuTone::Attention };
+    if (st.linear && st.white == WhiteSource::Scene && m.draft.whiteSource != WhiteSource::Scene)
+        return { "Reduced", i.badTexture ? "Invalid exposure. Scene meter." : "No game exposure. Scene meter.",
+                 MenuTone::Attention };
+    if (i.range == NrRange::AssumedMapped)
+        return { "Reduced", "Range unknown. Assuming mapped.", MenuTone::Attention };
+    if (i.Inferred())
+        return { "Inferred", i.highResDepth ? "Using display-resolution depth" :
+                 i.projection ? "Depth direction from projection" :
+                 i.range == NrRange::ExposureHint ? "HDR from exposure and format" :
+                 i.renderScale ? "Motion scale in render pixels" :
+                 "Size from texture bounds", MenuTone::Info };
+    const char* line = !st.linear ? "Display input. HDR controls off." :
+                       st.white == WhiteSource::Manual ? "Linear HDR with manual white" :
+                       st.white == WhiteSource::Scene ? "Linear HDR with scene metering" :
+                       i.texture ? "Linear HDR with game exposure" : "Linear HDR with pre-exposure";
+    return { "Full", line, MenuTone::Ready };
+}
+
+void InputLine(const MenuModel& m, const NrStatusState& st, bool have)
+{
+    const auto info = InputSummary(m, st, have);
+    ImGui::TextColored(MenuToneColour(info.tone), "%s", info.title);
+    Record(info.title);
+    ImGui::SameLine(ImGui::GetStyle().WindowPadding.x + 6.6f * ImGui::GetFontSize());
+    ImGui::TextWrapped("%s", info.detail);
+    Record("InputDetail");
+    Explain("Current DLSS inputs. Open Settings > Preview and diagnostics for details.\n"
+            "Unavailable controls keep their values and resume automatically.");
+}
+
+void CompareBar(MenuModel& m, bool& commit, const char*& why, const NrStatusState& st)
+{
+    const bool blocked = st.Blocked();
+    Settings& d = m.draft;
+    const float fs = ImGui::GetFontSize();
+    const float left = ImGui::GetStyle().WindowPadding.x;
+    const float span = ImGui::GetContentRegionAvail().x;
+    ImGui::Spacing();
+    if (Bool("Enabled", "NR on", &d.enabled, g_defaults.enabled))
+    {
+        m.abOff = false;
+        commit = true;
+    }
+    Explain("Enable Neural Rendering for this game.");
+    ImGui::SameLine(left + span * 0.23f);
+    bool frozen = FreezeWanted();
+    ImGui::BeginDisabled(!st.CanFreeze(frozen));
+    if (ImGui::Checkbox("Freeze", &frozen))
+        FreezeRequest(frozen);
+    Record("Freeze");
+    ImGui::EndDisabled();
+    Explain("Hold the current game frame while tuning. Closing the menu releases it.");
+    ImGui::SameLine(left + span * 0.47f);
+    ImGui::BeginDisabled(blocked || !d.enabled || m.abOff);
+    commit |= Bool("Compare", "Split", &d.compare, g_defaults.compare);
+    Explain("DLSS on the left, Pure NR+ on the right. Drag the divider slider to compare.");
+    ImGui::EndDisabled();
+    const float button = fs * 7.5f;
+    AlignRight(button);
+    ImGui::BeginDisabled(!st.CanCompare(d.enabled, m.abOff));
+    if (ImGui::Button(m.abOff ? "Back to NR" : "A/B original", ImVec2(button, 0)))
+    {
+        m.abOff = !m.abOff;
+        commit = true;
+        why = m.abOff ? "A/B off" : "A/B on";
+    }
+    Record("AB");
+    Explain("Temporarily view the full DLSS frame. Your NR settings are kept.");
+    ImGui::EndDisabled();
+    if (d.compare)
+    {
+        ImGui::BeginDisabled(blocked || !d.enabled || m.abOff);
+        commit |= Float("CompareSplit", "DLSS share", &d.compareSplit, 10, 90, 17, true,
+                        g_defaults.compareSplit, "%.0f%%");
+        ImGui::EndDisabled();
+    }
+}
+
+void StatusLine(const MenuModel& m, const NrStatusState& st, bool have)
+{
+    ImGui::AlignTextToFramePadding();
+    if (m.abOff || !m.draft.enabled)
+        ImGui::TextColored(MenuToneColour(MenuTone::Attention), "%s", m.abOff ? "A/B   Original DLSS" : "NR off");
+    else if (st.block != NrBlock::None)
+        ImGui::TextDisabled("Original DLSS   NR unavailable");
+    else if (!have || !st.haveFeature || st.off)
+    {
+        ImGui::TextColored(MenuToneColour(st.off ? MenuTone::Warn : MenuTone::Info), "%s",
+                           st.off ? "NR stopped" : !have ? "Waiting for DLSS" : "Waiting for the NR model");
+        if (st.off && st.offReason)
+            Explain(st.offReason);
+    }
+    else
+    {
+        char timing[32] = {};
+        if (st.haveTiming)
+            snprintf(timing, sizeof timing, "   %.2f ms", double(st.gpuMs));
+        ImGui::TextDisabled("%ux%u   %s %s   %s%s", st.width, st.height, st.feature == 13 ? "RR" : "SR",
+                            st.linear ? "HDR" : st.hdr || st.inputs.range == NrRange::AssumedMapped ? "mapped" : "SDR",
+                            st.activePreset ? ModelPresetName(st.activePreset) : "NR", timing);
+        Explain("GPU time for NR including the model. See Settings for the breakdown.");
+    }
+}
+
+const char* Guidance(const NrStatusState& st)
+{
+    if (!st.adaptive)
+        return "Inactive";
+    if (st.adaptiveDepth)
+        return st.adaptiveMotion ? "Depth + motion" : "Depth";
+    return st.adaptiveMotion ? "Motion only" : "Regions only";
+}
+
 void Diagnostics(const NrStatusState& st, bool have)
 {
     if (!have)
+    {
+        ImGui::TextDisabled("Waiting for a DLSS frame");
         return;
-    ImGui::TextDisabled("Frames %llu, failed %llu, model builds %u", static_cast<unsigned long long>(st.frames),
+    }
+    ImGui::PushTextWrapPos();
+    if (st.off && st.offReason)
+        ImGui::TextColored(MenuToneColour(MenuTone::Warn), "%s", st.offReason);
+    const NrInputs& i = st.inputs;
+    if (st.block != NrBlock::None)
+        ImGui::TextColored(MenuToneColour(MenuTone::Warn), "%s", NrBlockReason(st.block));
+    if (st.observed && st.block != NrBlock::Source && st.width && st.height)
+    {
+        ImGui::Text("Flags   %s     Render   %ux%u%s", i.flags == NrFlags::Creation ? "DLSS create" :
+                    i.flags == NrFlags::Evaluation ? "DLSS frame" : "Missing",
+                    i.renderWidth, i.renderHeight, i.inferredRender ? " inferred" : "");
+        ImGui::Text("Depth   %ux%u   %s%s", i.depthWidth, i.depthHeight,
+                    NrDepthName(i), i.highResDepth ? " (display)" : "");
+        ImGui::Text("Motion   %ux%u   %s%s%s", i.motionWidth, i.motionHeight, NrMotionName(i.motion),
+                    i.renderScale ? " (render scale)" : i.inferredMotion ? " (size inferred)" : "",
+                    i.jittered ? " (jittered)" : "");
+        const char* range = i.range == NrRange::Flag ? "DLSS flag" : i.range == NrRange::Override ?
+                            "INI override" : i.range == NrRange::ExposureHint ? "inferred" : "assumed";
+        if (st.lateStage)
+            ImGui::Text("After tone mapping   %s   %s", st.lateStage == 1 ? "HDR10 / PQ" :
+                        st.lateStage == 2 ? "scRGB" : "SDR", !st.uiRole ? "Pre-UI" :
+                        st.preFGUsed ? "Native UI + Pre-FG" :
+                        st.uiRole==69 ? "Native UICorrection / UIAlpha" : "Native UICorrection / UI RGBA");
+        else
+        {
+            ImGui::Text("%s (%s)   White   %s", st.linear ? "Linear HDR" : "Display input", range,
+                        st.linear ? NrWhiteName(i, st.white) : "Not used");
+            if (st.stageNote) ImGui::TextDisabled("SR/RR   %s", st.stageNote);
+        }
+    }
+    ImGui::TextDisabled("Frames %llu   Failed %llu   Model builds %u", static_cast<unsigned long long>(st.frames),
                         static_cast<unsigned long long>(st.failed), st.creates);
     if (st.model.major != 0)
-        ImGui::TextDisabled("DLL %u.%u.%u.%u, preset request %u / active %u (%s)%s", st.model.major, st.model.minor,
+        ImGui::TextDisabled("DLL %u.%u.%u.%u   Preset %u / %u (%s)%s", st.model.major, st.model.minor,
                             st.model.build, st.model.revision, st.requestedPreset, st.activePreset,
-                            ModelPresetName(st.activePreset),
-                            st.presetPending ? " (switch pending)" : st.model.Known() ? "" : " (unverified profile)");
-    if (st.modelWidth != 0)
-    {
-        if (st.modelWidth == st.width && st.modelHeight == st.height)
-            ImGui::TextDisabled("Model input: the whole %ux%u frame", st.width, st.height);
-        else
-            ImGui::TextDisabled("Model input: %ux%u of %ux%u", st.modelWidth, st.modelHeight, st.width, st.height);
-    }
+                            ModelPresetName(st.activePreset), st.presetPending ? " pending" :
+                            st.model.Known() ? "" : " unverified");
+    if (st.modelWidth && !st.Blocked())
+        ImGui::TextDisabled("Input %ux%u   Adaptive %s", st.modelWidth, st.modelHeight, Guidance(st));
     if (st.haveTiming)
-        ImGui::TextDisabled("NR pass on the GPU %.2f ms: the model %.2f ms, NR's own processing %.2f ms", double(st.gpuMs),
-                            double(st.modelMs), double(st.gpuMs - st.modelMs));
-    else
-        ImGui::TextDisabled("%s", "NR pass on the GPU: no measurement yet");
-    ImGui::TextDisabled("Overlay: %s", OverlayState());
+        ImGui::TextDisabled("GPU   Model %.2f ms   Other NR passes %.2f ms", double(st.modelMs),
+                            double(st.gpuMs - st.modelMs));
+    ImGui::TextDisabled("Overlay   %s", OverlayState());
+    ImGui::PopTextWrapPos();
 }
 
-// The sky mask and the model's auto mask together, under the sky sliders (MaskBlendMode); the auto mask itself is in
-// the Masks part of the page. Auto (not set, the default) picks the mode from the sliders (ModelMaskBlendResolve); the
-// line under it says what is in use now and why, with the numbers it went by, so nothing has to be remembered.
+// Resolve against the same model capabilities and sky overrides as the render path.
 void SkyAutoMask(Settings& d, const NrStatusState& st, bool* commit)
 {
-    ModelSettings& mm = d.model;
-    const ModelSkyMask sky { d.skyTone != 1.0f || d.skyStructure != 1.0f, d.skyStructure };
-    ImGui::SeparatorText("Sky mask with the auto mask");
     if (!st.model.MaskBlend())
-    {
-        ImGui::TextDisabled("%s", "This DLL turns Auto mask off while a sky slider is away from 1.");
         return;
-    }
-    // Combo index 0 is Auto (the setting not set), 1..4 are MaskBlendMode 0..3 by hand.
-    const char* const names[] = { "Auto (follow the sliders)", "Sky mask only (Auto mask off)", "Average",
-                                  "Keep the lower", "Keep the higher" };
+    ModelSettings& mm = d.model;
+    const ModelSkyMask sky { (d.materialMask && st.materialUsed) ||
+        (st.inputs.Mask() && (d.skyTone != 1.0f || d.skyStructure != 1.0f)), d.skyStructure };
+    const char* const names[] = { "Auto", "Sky only", "Average", "Keep the lower", "Keep the higher" };
     int v = mm.maskBlendMode.set ? int(mm.maskBlendMode.value <= 3 ? mm.maskBlendMode.value : 0) + 1 : 0;
-    if (ComboBox("MaskBlendMode", "Combine", &v, names, 5))
+    if (ComboBox("MaskBlendMode", "Mask blend", &v, names, 5))
     {
         mm.maskBlendMode = v == 0 ? Tunable<unsigned> {} : Tunable<unsigned> { true, unsigned(v - 1) };
         *commit = true;
@@ -544,58 +728,402 @@ void SkyAutoMask(Settings& d, const NrStatusState& st, bool* commit)
         mm.maskBlendMode = {};
         *commit = true;
     }
-    ImGui::PushTextWrapPos(0.0f); // the lines below wrap at the window's edge
-    const ModelBlendChoice now = ModelMaskBlendResolve(st.model, mm, sky);
-    const float local = mm.localStructure.set ? mm.localStructure.value : 1.0f;
-    const float skin = mm.skinStructure.set && mm.skinStructure.value >= 0.0f ? mm.skinStructure.value : local;
-    switch (now.why)
+    Explain("Combine sky and auto masks when both are in use. Sky tone stays independent.\n"
+            "Auto chooses a blend from the structure settings. Sky only disables the automatic mask.");
+    if (ModelMaskBlendActive(st.model, mm, sky) && !mm.maskBlendMode.set)
+        ImGui::TextDisabled("Active blend   %s", ModelBlendName(ModelMaskBlendMode(st.model, mm, sky)));
+}
+
+bool PurePage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
+{
+    Settings& d = m.draft;
+    const Settings& def = g_defaults;
+    const float fs = ImGui::GetFontSize();
+    const bool live = d.enabled && !m.abOff && d.detailStrength > 0.0f && !st.Blocked();
+    if (d.detailStrength == 0.0f)
     {
-    case ModelBlendWhy::NoSky:
-        ImGui::TextDisabled("%s", "Now: nothing to combine (both sky sliders at 1).");
-        break;
-    case ModelBlendWhy::NoAutoMask:
-        ImGui::TextDisabled("%s", "Now: sky mask alone (Auto mask is Off).");
-        break;
-    case ModelBlendWhy::Untouched:
-        ImGui::TextDisabled("%s", "Now: both apply; sky and skin structure are at normal, nothing to resolve.");
-        break;
-    case ModelBlendWhy::BothDown:
-        ImGui::TextDisabled("Now: Keep the lower. Sky structure %.2f, skin %.2f (local %.2f): nothing is turned up, "
-                            "so what you turned down is kept exactly.", d.skyStructure, skin, local);
-        break;
-    case ModelBlendWhy::BothUp:
-        ImGui::TextDisabled("Now: Keep the higher. Sky structure %.2f, skin %.2f (local %.2f): nothing is turned "
-                            "down, so what you turned up is kept exactly.", d.skyStructure, skin, local);
-        break;
-    case ModelBlendWhy::Opposite:
-        ImGui::TextDisabled("Now: Average. Sky structure %.2f, skin %.2f (local %.2f): one is up and one down, no "
-                            "mode keeps both, so each gets half.", d.skyStructure, skin, local);
-        break;
-    default: // Manual
-        if (!ModelMaskBlendActive(st.model, mm, sky))
-            ImGui::TextDisabled("%s", now.mode == 0 && sky.present
-                                          ? "Now: sky mask only; Auto mask is turned off while it is in use."
-                                          : "Now: no effect (needs Auto mask On and a sky slider away from 1).");
-        else
-            ImGui::TextDisabled("Now: %s, chosen by hand. Right-click for Auto.", ModelBlendName(now.mode));
-        break;
+        if (ImGui::Button("Restore NR output"))
+        {
+            d.detailStrength = def.detailStrength;
+            commit = true;
+        }
+        Record("RestoreStrength");
+        Explain("The old DetailStrength setting is zero. Restore the full NR result.");
     }
-    ImGui::TextDisabled("%s", "Only structure is combined; Sky local tone always applies.");
-    ImGui::PopTextWrapPos();
+    ImGui::Separator();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Lighting");
+    AlignRight(7.5f * fs);
+    ImGui::BeginDisabled(!live);
+    if (ImGui::Button(d.highlightTest ? "Done" : "Test highlights", ImVec2(7.5f * fs, 0)))
+    {
+        d.highlightTest = !d.highlightTest;
+        commit = true;
+    }
+    Record("HighlightTest");
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(st.inputs.lightingFailed);
+    commit |= Bool("ExposureStability", "Adaptive", &d.adaptive, def.adaptive);
+    Explain("Reduce sudden NR brightness changes by region and depth.\n"
+            "Game lighting, highlight protection and filters remain independent.");
+    if (d.adaptive)
+    {
+        const bool status = live && have && st.haveFeature && !st.off;
+        ImGui::SameLine(ImGui::GetStyle().WindowPadding.x + 8.0f * fs);
+        ImGui::BeginDisabled(!st.inputs.Sky() || !live);
+        commit |= Bool("NRSky", "Keep NR sky", &d.nrSky, def.nrSky);
+        Explain(!st.inputs.Sky() ? "Requires a readable depth buffer with a known sky endpoint.\n"
+                "Other regions can still be stabilised." :
+                "Use the stabilised NR sky. Turn off for the original sky.");
+        ImGui::EndDisabled();
+        if (status)
+        {
+            const char* text = Guidance(st);
+            AlignRight(ImGui::CalcTextSize(text).x);
+            ImGui::TextDisabled("%s", text);
+            Explain("Inputs actually used by Adaptive. Without a sky mask, clouds follow their region.");
+        }
+    }
+    ImGui::EndDisabled();
+    commit |= Float("HighlightProtection", "Protect whites", &d.highlightProtection, 0, 100, 101, false,
+                    def.highlightProtection, "%.0f%%");
+    Explain("Protection for new NR highlights. Higher values soften bright peaks more.\n"
+            "Zero disables protection. The game's HDR calibration stays unchanged.");
+    if (live && d.highlightTest)
+    {
+        ImGui::TextWrapped("Lower from 100%% until the sun on the right is barely visible.");
+    }
+
+    ImGui::Separator();
+    commit |= Bool("GradeEnabled", "Filters", &d.grade.enabled, def.grade.enabled);
+    Explain("Bypass the three colour controls together. The model and lighting settings stay active.");
+    AlignRight(7.5f * fs);
+    if (ImGui::Button("Reset filters", ImVec2(7.5f * fs, 0)))
+    {
+        d.grade.hue = d.grade.warmth = 0.0f;
+        d.grade.SetAmount(0.0f);
+        commit = true;
+    }
+    Record("ResetGrade");
+    Explain("Set all three sliders to neutral. Your saved colour mix remains available.");
+    ImGui::BeginDisabled(!d.grade.enabled);
+    NrGrade& g = d.grade;
+    commit |= Float("Hue", "Hue", &g.hue, -30, 30, 121, true, def.grade.hue, "%+.1f\xC2\xB0");
+    Explain("Rotate hue without changing brightness. Positive turns red towards yellow.");
+    commit |= Float("Warmth", "Warmth", &g.warmth, -0.25f, 0.25f, 51, true, def.grade.warmth, "%+.2f");
+    Explain("Left cools the image. Right warms it.");
+    float percent = g.Amount() * 100.0f;
+    const float before = percent;
+    commit |= Float("Colour", "Colour", &percent, -100, 100, 201, true, 0.0f, "%+.0f%%");
+    if (percent != before)
+        g.SetAmount(percent / 100.0f);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+    {
+        const float reference = g.Reference();
+        if (reference != 0.0f)
+            ImGui::SetTooltip("Saved mix at %+.2f%%. Move towards zero to soften it.\n"
+                              "Zero is neutral. The other side uses the standard mix.", double(reference * 100.0f));
+        else
+            ImGui::SetTooltip("Right restores muted colours, including foliage, fire, water and sky.\n"
+                              "Left softens them. Whites stay neutral.");
+    }
+    ImGui::EndDisabled();
+    return live;
+}
+
+void HdrInput(Settings& d, const NrStatusState& st, bool have, bool& commit)
+{
+    const bool mapped = have && !st.linear;
+    ImGui::BeginDisabled(mapped);
+    const bool expanded = ImGui::CollapsingHeader(mapped ? "HDR input  (display input)###HDR input" :
+                                                           "HDR input###HDR input");
+    Record("HdrInput");
+    Explain(mapped ? "This frame is treated as display-encoded. Input white point and shoulder are inactive." :
+                     "Change the linear HDR image sent to the model.");
+    if (!expanded || mapped)
+    {
+        ImGui::EndDisabled();
+        return;
+    }
+    const NrInputs& i = st.inputs;
+    if (st.lateStage)
+    {
+        ImGui::TextDisabled("Display HDR   Model reference white 203 nits");
+        commit |= Float("Shoulder", "Shoulder", &d.shoulder, 0.50f, 0.95f, 46, false, g_defaults.shoulder, "%.2f");
+        Explain("Controls the model input only. Game exposure and your original white settings are preserved.");
+        ImGui::EndDisabled();
+        return;
+    }
+    const bool game = have && i.GameWhite();
+    const char* const whites[] = { game ? "Game exposure" : "Game exposure (unavailable)", "Manual",
+                                   i.meterFailed ? "Scene meter (unavailable)" : "Scene meter", "Auto" };
+    const unsigned unavailable = (game ? 0u : 1u) | (i.meterFailed ? 4u : 0u);
+    commit |= Choice("WhiteSource", "White source", &d.whiteSource, g_defaults.whiteSource, whites, 4, unavailable);
+    const WhiteSource selected = i.White(d.whiteSource);
+    const bool fallback = d.whiteSource != WhiteSource::Auto && d.whiteSource != selected;
+    ImGui::TextDisabled("%s%s%s", fallback ? "Fallback   " : "Using   ", NrWhiteName(i, selected),
+                        i.badTexture ? "   (invalid exposure)" : "");
+    Explain("Auto uses the game's exposure texture, then the scene meter. Your preference is retained.");
+    commit |= Float("WhiteEV", "White point", &d.whiteEV, -4, 4, 49, true, g_defaults.whiteEV, "%+.2f EV");
+    Explain("White point for the model's input in stops. This does not set the display peak.");
+    commit |= Float("Shoulder", "Shoulder", &d.shoulder, 0.50f, 0.95f, 46, false, g_defaults.shoulder, "%.2f");
+    Explain("Start compressing highlights at this fraction of input white.\n"
+            "Use Protect whites on Pure NR+ to limit new peaks.");
+    ImGui::EndDisabled();
+}
+
+bool ModelPage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
+{
+    Settings& d = m.draft;
+    ModelSettings& mm = d.model;
+    const Settings& def = g_defaults;
+    ImGui::Separator();
+    const char* const presets[] = { st.model.KnownMulti() ? "Default (CC Small FP8)" :
+                                   st.model.Legacy() ? "Default (HT)" : "DLL default",
+                                   "HT", "CC Small FP8" };
+    Tunable<unsigned> fallback { true, st.model.Legacy() ? 1u : 0u };
+    ImGui::BeginDisabled(!st.model.MultiPreset());
+    commit |= TunableChoice("Preset", "Weights", st.model.MultiPreset() ? &mm.preset : &fallback, 0, presets, 3);
+    ImGui::EndDisabled();
+    if (!st.model.MultiPreset())
+        ImGui::TextDisabled("%s", st.model.Legacy() ? "Only HT is available." :
+                            !have || !st.ready ? "Waiting for the model DLL." : "Unverified model DLL.");
+    else if (st.presetPending)
+        ImGui::TextColored(MenuToneColour(MenuTone::Attention), "Switching weights. Using %s for now.",
+                           ModelPresetName(st.activePreset));
+    else if (!st.model.Known())
+        ImGui::TextDisabled("Unverified DLL. Preset order follows 310.9.16.");
+    else
+        Explain("Switching weights keeps both models in VRAM until the output size changes.");
+    const char* const styles[] = { "Standard", "Natural", "Cinematic" };
+    commit |= TunableChoice("Style", "Style", &mm.style, 0, styles, 3);
+    commit |= TunableFloat("Intensity", "Intensity", &mm.intensity, 0, 1, 21, 1, "%.2f");
+    commit |= TunableFloat("LocalTone", "Local tone", &mm.localTone, 0, 1.5f, 25, 1, "%.2f");
+    commit |= TunableFloat("LocalStructure", "Local structure", &mm.localStructure, 0, 1.5f, 25, 1, "%.2f");
+    ImGui::Separator();
+    const unsigned mat=st.materialAvailable;
+    const bool hasGuides=(mat&(NR_MAT_PRIMARY|NR_MAT_EFFECT))!=0;
+    const bool legacyAuto=ModelAutoMaskOn(mm) && !st.model.MaskBlend() && d.skyTone==1.f && d.skyStructure==1.f;
+    const bool blocked=!hasGuides || legacyAuto || st.inputs.maskFailed;
+    const bool partial=(mat&NR_MAT_PRIMARY)!=NR_MAT_PRIMARY;
+    const char* materialLabel=blocked?"Adaptive (n/a)###MaterialMask":
+        !(mat&NR_MAT_PRIMARY)?"Effects only###MaterialMask":
+        partial?"Adaptive (part)###MaterialMask":"Adaptive mask###MaterialMask";
+    ImGui::BeginDisabled(blocked);
+    commit |= Bool("MaterialMask", materialLabel, &d.materialMask, def.materialMask);
+    if(blocked) Explain(legacyAuto?"Disable Auto mask to use external guides on this model.":
+        st.inputs.maskFailed?"No writable mask. Using normal NR.":"No usable material or effect guides on this evaluation. Regular NR is unchanged.");
+    else if(ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal|ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Adaptive mask / %s\nMaterial:%s%s%s%s%s%s\nEffects:%s%s%s%s%s%s%s%s%s"
+            "\nLight separation: %s  |  Controls: %s\nTemporal: %s\nMissing or invalid signals are ignored. No colour frames are blended.",
+            !d.materialMask?"off":!st.materialUsed?"waiting":partial?"partial":"active",
+            mat&NR_MAT_DIFFUSE?" diffuse":"",mat&NR_MAT_SPECULAR?" specular":"",
+            mat&NR_MAT_NORMALS?" normals":"",mat&NR_MAT_ROUGHNESS?" roughness":"",
+            mat&NR_MAT_HIT?" hit":"",mat&NR_MAT_SSS?" SSS":"",
+            st.adaptiveFX&1?" reveal":"",st.adaptiveFX&2?" response":"",st.adaptiveFX&4?" glass":"",
+            st.adaptiveFX&8?" particles/fog":"",st.adaptiveFX&16?" refraction/DoF":"",
+            st.adaptiveFX&32?" reflection":"",st.adaptiveFX&64?" emission":"",st.adaptiveFX&128?" scattering":"",
+            st.adaptiveFX?"":" no dedicated guides",
+            (st.adaptiveFlags&AD_SIGNALS)&&(mat&NR_MAT_DIFFUSE)?"scene + albedo":"limited",
+            !st.materialUsed?"idle":st.adaptiveFlags&AD_TABLE?"HT calibrated":"generic",
+            !st.materialUsed?"idle":st.adaptiveFlags&AD_REUSE?(st.adaptiveFlags&AD_CAMERA_ONLY?"camera + depth":"motion + depth"):
+            st.adaptiveFlags&AD_STORE?"new history":"spatial only");
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    commit |= Bool("SecondPass", "Pass 2", &d.secondPass, def.secondPass);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!st.preFGSeen || !st.uiRole);
+    commit |= Bool("PreFG", "Pre-FG", &d.preFG, def.preFG);
+    Explain(st.preFGUsed ? "Shared scene active for DLSS-G." :
+            !st.preFGSeen ? "No DLSS-G frame." : !st.uiRole ? "Requires verified Native UI." :
+            !d.preFG ? "Share the corrected scene with DLSS-G." : "Waiting for a matching DLSS-G scene.");
+    ImGui::EndDisabled();
+    if (d.secondPass)
+    {
+        if (st.secondFailed) ImGui::TextDisabled("Unavailable on this input. Using pass 1.");
+        else if (!st.secondActive) ImGui::TextDisabled("Waiting for full resolution and a second history.");
+        ImGui::BeginDisabled(st.secondFailed);
+        commit |= Float("PassDetail", "Fine detail", &d.passDetail, 0, 1.6f, 33, false, def.passDetail, "%.2f");
+        commit |= Float("PassLight", "Broad lighting", &d.passLight, 0, 1, 21, false, def.passLight, "%.2f");
+        Explain("Zero broad lighting keeps the first pass in charge of exposure. Highlights and the sky stay protected.");
+        if (ImGui::TreeNode("Pass 2 model"))
+        {
+            commit |= Float("PassIntensity", "Pass 2 strength", &d.passIntensity, 0, 1, 21, false, def.passIntensity, "%.2f");
+            commit |= Float("PassTone", "Pass 2 tone", &d.passTone, 0, 1.5f, 31, false, def.passTone, "%.2f");
+            commit |= Float("PassStructure", "Pass 2 structure", &d.passStructure, 0, 1.5f, 31, false, def.passStructure, "%.2f");
+            ImGui::TreePop();
+        }
+        ImGui::EndDisabled();
+    }
+    ImGui::Separator();
+
+    const ModelSkyMask sky { (d.materialMask && st.materialUsed) ||
+        (st.inputs.Mask() && (d.skyTone != 1.0f || d.skyStructure != 1.0f)), d.skyStructure };
+    const bool excludesAuto = ModelExternalExcludesAuto(st.model, mm, sky);
+    const char* const masks[] = { "Off", "On" };
+    ImGui::BeginDisabled(excludesAuto);
+    commit |= TunableChoice("AutoMask", "Auto mask", &mm.autoMask, 0, masks, 2);
+    ImGui::EndDisabled();
+    if (excludesAuto)
+        ImGui::TextDisabled("The external mask has priority over the auto mask.");
+    else if (ModelAutoMaskOn(mm))
+    {
+        commit |= TunableFloat("SkinStructure", "Skin structure", &mm.skinStructure, 0, 1.5f, 25, -1, "%.2f", "Linked");
+        Explain("Set skin detail for the NR model. Type -1 to follow Local structure.");
+    }
+
+    const bool expanded = ImGui::CollapsingHeader("Depth and sky");
+    Record("DepthSky");
+    const bool canShowSky = expanded && st.inputs.Sky() && !st.Blocked() && d.enabled && !m.abOff &&
+                            d.detailStrength > 0.0f;
+    if (expanded)
+    {
+        const NrInputs& i = st.inputs;
+        if (!i.Sky())
+            ImGui::TextDisabled("%s. Sky controls unavailable.", NrDepthName(i));
+        else if (i.maskFailed)
+            ImGui::TextDisabled("The model sky mask could not be created.");
+        ImGui::BeginDisabled(!i.Mask());
+        commit |= Float("SkyTone", "Sky tone", &d.skyTone, 0, 2, 33, true, def.skyTone, "%.2f");
+        Explain("Multiplies local tone on the sky. At 1 it matches the scene.");
+        commit |= Float("SkyStructure", "Sky structure", &d.skyStructure, 0, 2, 33, true, def.skyStructure, "%.2f");
+        Explain("Multiplies local structure on the sky. At 1 it matches the scene.");
+        SkyAutoMask(d, st, &commit);
+        ImGui::EndDisabled();
+        ImGui::BeginDisabled(!i.CanDilate());
+        commit |= Bool("DilateMotion", "Dilate motion", &d.dilateMotion, def.dilateMotion);
+        Explain(!i.CanDilate() ? "Requires known near/far depth, scaled motion vectors and a writable motion copy." :
+                               "Use the nearer object's motion at moving edges. Judge this while moving.");
+        ImGui::EndDisabled();
+        ImGui::SameLine(ImGui::GetStyle().WindowPadding.x + 11.0f * ImGui::GetFontSize());
+        ImGui::BeginDisabled(!canShowSky);
+        commit |= Bool("ShowSky", "Show sky mask", &d.showSky, def.showSky);
+        Explain("Mark the depth mask with purple stripes while this section is open.");
+        ImGui::EndDisabled();
+    }
+    HdrInput(d, st, have, commit);
+    if (ImGui::Button("Reset model"))
+    {
+        mm = {};
+        d.materialMask = def.materialMask;
+        d.secondPass = def.secondPass;
+        d.preFG = def.preFG;
+        d.passDetail = def.passDetail;
+        d.passLight = def.passLight;
+        d.passTone = def.passTone;
+        d.passStructure = def.passStructure;
+        d.passIntensity = def.passIntensity;
+        d.skyTone = def.skyTone;
+        d.skyStructure = def.skyStructure;
+        d.dilateMotion = def.dilateMotion;
+        d.showSky = false;
+        commit = true;
+    }
+    Record("ModelDefaults");
+    Explain("Restore model weights, style, strengths, masks and motion. Keep HDR input and Pure NR+ settings.");
+    return canShowSky;
+}
+
+void SettingsPage(Settings& d, const NrStatusState& st, bool have, bool& commit, const char*& why)
+{
+    const Settings& def = g_defaults;
+    const float fs = ImGui::GetFontSize();
+    ImGui::SeparatorText("Shortcuts");
+    commit |= KeyBinding("MenuKey", 0, "Menu", &d.menuKey);
+    commit |= KeyBinding("ToggleKey", 1, "A/B original", &d.toggleKey);
+    commit |= KeyBinding("FreezeKey", 2, "Freeze", &d.freezeKey);
+    ImGui::SeparatorText("Interface");
+    const char* const themes[] = { "Dark", "Kraft paper" };
+    commit |= Choice("MenuTheme", "Theme", &d.menuTheme, def.menuTheme, themes, 2);
+    const char* const colours[] = { "Auto", "SDR", "HDR" };
+    commit |= Choice("MenuColour", "Menu output", &d.menuColour, def.menuColour, colours, 3);
+    if (d.menuColour != MenuColour::Sdr)
+    {
+        commit |= Float("MenuNits", "HDR menu", &d.menuNits, 80, 400, 33, false, def.menuNits, "%.0f nit");
+        Explain("White level of this menu on an HDR display. The game image is unchanged.");
+    }
+    commit |= Float("Badge", "Start badge", &d.badgeSeconds, 0, 10, 21, false, def.badgeSeconds, "%.1f s");
+    Explain("How long the green square appears when NR starts. Choose zero to hide it.");
+
+    const bool expanded = ImGui::CollapsingHeader("Preview and diagnostics");
+    Record("Diagnostics");
+    if (expanded)
+    {
+        const char* const previews[] = { "Off", "Model input", "Model output" };
+        ImGui::BeginDisabled(st.Blocked() || st.inputs.previewFailed);
+        commit |= Choice("Preview", "Preview", &d.preview, def.preview, previews, 3);
+        if (d.preview == Preview::Input)
+        {
+            ImGui::BeginDisabled(have && !st.linear);
+            commit |= Bool("Zebra", "Highlight stripes in preview", &d.zebra, def.zebra);
+            Explain(st.linear ? "Magenta marks compression in the input. Red marks strong compression." :
+                                "Only linear HDR input has a compression shoulder.");
+            ImGui::EndDisabled();
+        }
+        ImGui::EndDisabled();
+        const char* const stages[] = { "SR/RR (probe)", "Late HDR10", "Late scRGB", "Late SDR" };
+        ImGui::BeginDisabled(!d.lateNR && !st.lateCandidate);
+        unsigned unavailable = 14u;
+        if (st.lateCandidate && st.lateCandidate <= 3) unavailable &= ~(1u << st.lateCandidate);
+        commit |= Choice("LateNR", "NR stage (lab)", &d.lateNR, def.lateNR, stages, 4, unavailable);
+        Explain("Select the actual game output encoding. A verified scene and UI mask use native UICorrection. "
+                "Otherwise a verified pre-UI target or the original SR/RR path is used. A 10-bit format alone does not prove HDR.");
+        ImGui::EndDisabled();
+
+        Diagnostics(st, have);
+    }
+    if (ImGui::Button("Reset all tuning..."))
+        ImGui::OpenPopup("Reset all tuning?");
+    Record("Defaults");
+    if (ImGui::BeginPopupModal("Reset all tuning?", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+    {
+        ImGui::TextUnformatted("Reset NR, filters, the saved mix and model settings?\n"
+                               "Shortcuts and interface settings will stay the same.");
+        if (ImGui::Button("Reset", ImVec2(fs * 6.0f, 0.0f)))
+        {
+            Settings reset = def;
+            reset.generation = d.generation;
+            reset.menuKey = d.menuKey;
+            reset.toggleKey = d.toggleKey;
+            reset.freezeKey = d.freezeKey;
+            reset.menuColour = d.menuColour;
+            reset.menuNits = d.menuNits;
+            reset.menuTheme = d.menuTheme;
+            reset.badgeSeconds = d.badgeSeconds;
+            reset.statsSeconds = d.statsSeconds;
+            reset.dumpSeconds = d.dumpSeconds;
+            d = reset;
+            commit = true;
+            why = "all defaults";
+            ImGui::CloseCurrentPopup();
+        }
+        Record("DefaultsYes");
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(fs * 6.0f, 0.0f)))
+            ImGui::CloseCurrentPopup();
+        Record("DefaultsNo");
+        ImGui::EndPopup();
+    }
 }
 
 void PreviewWindow(MenuModel& m)
 {
     const float fs = ImGui::GetFontSize();
     const ImGuiIO& io = ImGui::GetIO();
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - io.DisplaySize.x / 5.0f - fs * 2.0f, fs * 2.0f),
-                            ImGuiCond_FirstUseEver);
+    // Reserve the full window width, including padding. Long statistics must wrap
+    // inside it instead of pushing the right edge off-screen at smaller resolutions.
+    const float margin = 1.25f * fs;
+    const float width = std::fmin(io.DisplaySize.x - 2.0f * margin,
+                                  std::fmax(21.0f * fs, io.DisplaySize.x * 0.2f + 2.0f * ImGui::GetStyle().WindowPadding.x));
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - width - margin, margin), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(width, io.DisplaySize.y - 2.0f * margin));
     const bool open = ImGui::Begin("Model preview", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
     if (!open)
     {
         ImGui::End();
         return;
     }
+    ImGui::PushTextWrapPos();
     NrPreviewState p = {};
     const bool have = NrPreview(&p);
     if (!have || p.picture == nullptr)
@@ -603,16 +1131,16 @@ void PreviewWindow(MenuModel& m)
     else
     {
         const ImTextureID id = OverlayPreviewTexture(p.picture, p.generation, DXGI_FORMAT_R16G16B16A16_FLOAT);
-        const float width = io.DisplaySize.x / 5.0f;
+        const float imageWidth = ImGui::GetContentRegionAvail().x;
         if (id != ImTextureID(0) && p.width != 0)
-            ImGui::Image(ImTextureRef(id), ImVec2(width, width * float(p.height) / float(p.width)));
-        ImGui::TextDisabled("%s", m.draft.preview == Preview::Output ? "What the model returns, before the composite"
+            ImGui::Image(ImTextureRef(id), ImVec2(imageWidth, imageWidth * float(p.height) / float(p.width)));
+        ImGui::TextDisabled("%s", m.draft.preview == Preview::Output ? "What the model returns, before Pure NR+ adjustments"
                                                                      : "What the model sees");
     }
     if (have && p.haveStats)
     {
         if (!p.linearHdr)
-            ImGui::TextDisabled("%s", "SDR or tone-mapped input: no white point, no shoulder, no histogram");
+            ImGui::TextDisabled("%s", "The histogram is available with linear HDR input.");
         else
         {
             // -12 to +6 EV of the -16 .. +8 EV histogram, 1/8 EV bins.
@@ -636,20 +1164,37 @@ void PreviewWindow(MenuModel& m)
             draw->AddLine(ImVec2(whiteX, min.y), ImVec2(whiteX, max.y), ImGui::GetColorU32(ImGuiCol_Text, 0.8f), 1.0f);
             draw->AddLine(ImVec2(shoulderX, min.y), ImVec2(shoulderX, max.y), MenuToneU32(MenuTone::Accent, 0.8f),
                           1.0f);
-            ImGui::TextDisabled("%s", "-12 EV .. 0 (white, thin line) .. +6 EV; coloured line = shoulder start");
+            ImGui::TextDisabled("%s", "Range -12 to +6 EV. White marks 0 EV. The coloured line marks the shoulder.");
             const float pixels = p.pixels != 0 ? float(p.pixels) : 1.0f;
-            ImGui::Text("white W = %.4g   in shoulder %.1f%%   squeezed 3+ EV %.1f%%   crushed %.1f%%", p.white,
+            ImGui::Text("White %.4g   In shoulder %.1f%%\nCompressed 3+ EV %.1f%%   Crushed %.1f%%", p.white,
                         100.0f * float(p.inShoulder) / pixels, 100.0f * float(p.heavy) / pixels,
                         100.0f * float(p.dark) / pixels);
         }
     }
+    ImGui::PopTextWrapPos();
     ImGui::End();
 }
 } // namespace
 
-bool MenuPanelListening() { return g_listening >= 0; }
+bool MenuPanelListening() { return g_listening >= 0 || g_editingValue; }
+
+void MenuPanelCancelInput()
+{
+    g_listening = -1;
+    g_editingValue = false;
+    g_dragId = 0;
+    g_dragEdited = false;
+}
 
 #ifdef BZ_MENU_TEST
+bool MenuItemDisabled(const char* key)
+{
+    for (unsigned i = 0; i < g_itemCount; ++i)
+        if (g_items[i].frame == g_frame && strcmp(g_items[i].key, key) == 0)
+            return g_items[i].disabled;
+    return false;
+}
+
 bool MenuItemRect(const char* key, float* x0, float* y0, float* x1, float* y1)
 {
     for (unsigned i = 0; i < g_itemCount; ++i)
@@ -673,7 +1218,6 @@ void MenuDraw()
 #endif
     MenuModel& m = MenuModelLocked();
     Settings& d = m.draft;
-    const Settings& def = g_defaults;
     const float fs = ImGui::GetFontSize();
     const ImGuiIO& io = ImGui::GetIO();
     NrStatusState st = {};
@@ -682,314 +1226,62 @@ void MenuDraw()
     const char* why = "panel";
     g_dragStep = false;
     g_dragEnded = false;
+    g_editingValue = false;
 
-    ImGui::SetNextWindowPos(ImVec2(fs * 2.0f, fs * 2.0f), ImGuiCond_FirstUseEver);
-    // As tall as the frame below where the window opens, less a margin: the Model page unfolded, in the paper theme.
-    ImGui::SetNextWindowSizeConstraints(ImVec2(fs * 36.0f, 0.0f), ImVec2(fs * 36.0f, io.DisplaySize.y - fs * 3.0f));
-    const bool open = ImGui::Begin("Banana-Zero Neural Rendering", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-    if (!open)
+    const float margin = 1.25f * fs;
+    const float width = std::fmin(30.0f * fs, io.DisplaySize.x - 2.0f * margin);
+    ImGui::SetNextWindowPos(ImVec2(margin, margin), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(width, io.DisplaySize.y - 2.0f * margin));
+    const bool open = ImGui::Begin("Banana-Zero", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+    bool testVisible = false, skyVisible = false, close = false;
+    if (open)
     {
-        ImGui::End();
-        return;
+        const Page page = Pages();
+        if (page != Page::Settings)
+            g_listening = -1;
+        const bool blocked = st.Blocked();
+        CompareBar(m, commit, why, st);
+        InputLine(m, st, haveStatus);
+        const bool canFixModel = !st.off && st.block == NrBlock::Model && page == Page::Model;
+        ImGui::BeginDisabled(blocked && page != Page::Settings && !canFixModel);
+        switch (page)
+        {
+        case Page::Pure:
+            testVisible = PurePage(m, st, haveStatus, commit);
+            break;
+        case Page::Model:
+            skyVisible = ModelPage(m, st, haveStatus, commit);
+            break;
+        case Page::Settings:
+            SettingsPage(d, st, haveStatus, commit, why);
+            break;
+        }
+        ImGui::EndDisabled();
+
+        ImGui::Separator();
+        StatusLine(m, st, haveStatus);
+        AlignRight(5.0f * fs);
+        close = ImGui::Button("Close", ImVec2(5.0f * fs, 0));
+        Record("Close");
     }
-    ImGui::PushItemWidth(fs * 17.0f); // one column for every page: the Model page's names need it
-    StatusLines(m, st, haveStatus);
-
-    // The row that is always there: NR on, A/B, the freeze.
-    commit |= Bool("Enabled", "NR on", &d.enabled, def.enabled);
-    ImGui::SameLine(fs * 8.0f);
-    if (ImGui::Button(m.abOff ? "A/B: back to NR" : "A/B: show original"))
-    {
-        m.abOff = !m.abOff;
-        commit = true;
-        why = m.abOff ? "A/B off" : "A/B on";
-    }
-    Record("AB");
-    ImGui::SameLine(fs * 19.0f);
-    {
-        bool frozen = FreezeWanted();
-        if (!frozen)
-            g_cardFroze = false; // gone by the key, a size change or the box: nothing for the card to undo
-        if (ImGui::Checkbox("Freeze frame", &frozen))
-        {
-            FreezeRequest(frozen);
-            g_cardFroze = false; // the user's now, either way
-            if (!frozen && d.card)
-            {
-                d.card = false;
-                commit = true;
-            }
-        }
-        Record("Freeze");
-    }
-
-    // Four pages: the picture, the model, comparing and what is going on, the keys and the menu. Each fits a 1080-line
-    // frame with its folded parts open, in either theme (menutest --shots draws them).
-    if (ImGui::BeginTabBar("##pages", ImGuiTabBarFlags_NoTooltip))
-    {
-        const bool picture = ImGui::BeginTabItem("Picture");
-        Record("TabPicture");
-        if (picture)
-        {
-            // Three things are taste: how much of the model's picture reaches the frame, whether its colour comes
-            // along, and the model's style. Weights/masks have their own Model page; image-processing controls
-            // stay under Advanced: the composite
-            // keeps the frame's exposure by construction (a ratio per pixel, capped at MaxGainEV) and the M4
-            // measurements (567 statistics lines over two games, model defaults) put the model's median luminance
-            // change within 0.05 EV in 441 of them and within 0.15 EV in 559, so nothing there needs a hand in
-            // normal use. The ranges are the usable ones: the file still takes the wider ones in settings.cpp, and
-            // a wider value shows at the slider's end until touched.
-            ModelSettings& mm = d.model;
-            commit |= Float("DetailStrength", "Strength", &d.detailStrength, 0.0f, 1.5f, 25, false, def.detailStrength,
-                            "%.2f");
-            commit |=
-                Float("ColourStrength", "Colour", &d.colourStrength, 0.0f, 1.5f, 25, false, def.colourStrength, "%.2f");
-            {
-                // Three, as the model has (its default is Standard).
-                const char* const styles[] = { "Standard", "Natural", "Cinematic" };
-                commit |= TunableChoice("Style", "Style", &mm.style, 0, styles, 3);
-            }
-
-            // The model on a smaller copy of the frame (ModelScale), after DLSS as always: its time follows its pixels
-            // (nrprobe on the RTX 5090 at 4K: 7.1 ms whole, 4.4 at 75%, 3.8 at 66.7%, 2.9 at 50%, 2.4 for 1280x720, a
-            // third), and its change comes back to the full frame along the frame's own edges (nr_fit.hlsl). The slider
-            // moves in 1% steps and holds at the stops 50, 66.7 and 80%.
-            static constexpr Stops kSizes = { ModelScaleStep, kModelScaleStops,
-                                              int(sizeof kModelScaleStops / sizeof kModelScaleStops[0]), 2.0f };
-            commit |= SteppedFloat("ModelScale", "Model input size", &d.modelScale, kSizes, def.modelScale, "%.3g%%");
-
-            const bool advanced = ImGui::CollapsingHeader("Advanced (rarely needed)");
-            Record("Advanced");
-            if (advanced)
-            {
-                // The HDR encode (M4). InputType is ini-only: auto follows the game's IsHDR flag and both games
-                // are right.
-                ImGui::SeparatorText("HDR encode");
-                {
-                    const char* const whites[] = { "Game exposure", "Manual", "Scene meter", "Auto" };
-                    commit |= Choice("WhiteSource", "White point from", &d.whiteSource, def.whiteSource, whites, 4);
-                    if (haveStatus && d.whiteSource == WhiteSource::Auto)
-                        ImGui::TextDisabled("%s", st.exposureTexture
-                                                      ? "Auto is using the game's exposure texture"
-                                                      : "Auto is using the scene meter (no exposure from the game)");
-                    else if (haveStatus && d.whiteSource == WhiteSource::Exposure && !st.exposureTexture &&
-                             !st.havePreExposure)
-                        ImGui::TextDisabled("%s", "No exposure from the game, so this works like Manual");
-                }
-                commit |= Float("WhiteEV", "White point (EV)", &d.whiteEV, -2.0f, 2.0f, 25, true, def.whiteEV, "%+.2f");
-                commit |=
-                    Float("Shoulder", "Highlight shoulder", &d.shoulder, 0.5f, 0.9f, 21, true, def.shoulder, "%.2f");
-
-                // The composite (M4).
-                ImGui::SeparatorText("Composite");
-                commit |=
-                    Float("MaxGainEV", "Max gain (EV)", &d.maxGainEV, 0.0f, 1.5f, 25, false, def.maxGainEV, "%.2f");
-                // A correction with a right answer (0: the game's own white balance), not a taste, hence here.
-                commit |= Float("GlobalColour", "Model white balance", &d.globalColour, 0.0f, 1.0f, 21, false,
-                                def.globalColour, "%.2f");
-                commit |= Float("HighlightColour", "Highlight colour (EV)", &d.highlightColour, 0.0f, 4.0f, 21, false,
-                                def.highlightColour, "%.1f");
-            }
-            ImGui::EndTabItem();
-        }
-
-        // Model controls are a first-class page, never hidden in Advanced and never INI-only. What the game's depth
-        // adds is folded at its end, as experiments to judge by eye: the motion vectors dilated by depth (in nrprobe's
-        // T7 worse right on thin moving things and better over the rest of the frame), and the sky's own Local tone and
-        // Local structure through a control mask (in T8 the mask does exactly what the sliders do, and what one part
-        // of the picture is given moves the rest by about a fifth as much).
-        const bool modelPage = ImGui::BeginTabItem("Model");
-        Record("TabModel");
-        if (modelPage)
-        {
-            ModelSettings& mm = d.model;
-            ImGui::SeparatorText("Weights");
-            const char* const presets[] = {
-                st.model.KnownMulti() ? "DLL default (CC Small FP8)"
-                : st.model.Legacy()   ? "DLL default (HT)" : "DLL default (unverified)",
-                "HT / legacy weights (1)", "CC Small FP8 (2)"
-            };
-            Tunable<unsigned> unavailablePreset { true, st.model.Legacy() ? 1u : 0u };
-            ImGui::BeginDisabled(!st.model.MultiPreset());
-            commit |= TunableChoice("Preset", "Model weights",
-                                    st.model.MultiPreset() ? &mm.preset : &unavailablePreset, 0, presets, 3);
-            ImGui::EndDisabled();
-            if (st.model.MultiPreset())
-                ImGui::TextDisabled("%s", st.model.Known()
-                                              ? "Switching keeps both models in VRAM until the output size changes."
-                                              : "Unverified DLL with both weight sets; numbering assumed as 310.9.16.");
-            else
-                ImGui::TextDisabled("%s", st.model.Legacy() ? "This DLL has HT weights only."
-                                          : !haveStatus || !st.ready ? "Waiting for the model DLL to initialize."
-                                                                    : "Unknown DLL: extra model controls are disabled.");
-            if (st.presetPending)
-                ImGui::TextColored(MenuToneColour(MenuTone::Attention), "%s",
-                                   "Switch pending: the current weights run until ready.");
-
-            ImGui::SeparatorText("Masks");
-            const ModelSkyMask sky { d.skyTone != 1.0f || d.skyStructure != 1.0f, d.skyStructure };
-            const bool excludesAuto = ModelExternalExcludesAuto(st.model, mm, sky);
-            const char* const masks[] = { "Off", "On" };
-            ImGui::BeginDisabled(excludesAuto);
-            commit |= TunableChoice("AutoMask", "Auto mask", &mm.autoMask, 0, masks, 2);
-            ImGui::EndDisabled();
-            if (excludesAuto)
-                ImGui::TextDisabled("%s", st.model.MaskBlend()
-                                              ? "Sky mask active and Combine is \"Sky mask only\" (Depth and sky, below)."
-                                              : "Sky mask active: this DLL disables automatic masking.");
-            else if (sky.present && st.model.MaskBlend() && ModelAutoMaskOn(mm))
-                ImGui::TextDisabled("With the sky mask: %s (Depth and sky, below)",
-                                    ModelBlendName(ModelMaskBlendMode(st.model, mm, sky)));
-            const bool skin = !excludesAuto && mm.autoMask.set && mm.autoMask.value != 0;
-            ImGui::BeginDisabled(!skin);
-            commit |= TunableFloat("SkinStructure", "Skin structure", &mm.skinStructure, 0.0f, 1.5f, 25, -1.0f,
-                                   "%.2f", "follows local structure");
-            ImGui::EndDisabled();
-            if (!skin)
-                ImGui::TextDisabled("%s", "Skin structure needs an active automatic mask.");
-
-            ImGui::SeparatorText("Model strengths");
-            commit |= TunableFloat("Intensity", "Model intensity", &mm.intensity, 0.0f, 1.0f, 21, 1.0f, "%.2f");
-            commit |= TunableFloat("LocalStructure", "Local structure", &mm.localStructure, 0.0f, 1.5f, 25, 1.0f, "%.2f");
-            commit |= TunableFloat("LocalTone", "Local tone", &mm.localTone, 0.0f, 1.5f, 25, 1.0f, "%.2f");
-            if (ImGui::Button("Reset model controls"))
-            {
-                mm = {};
-                commit = true;
-                why = "model defaults";
-            }
-            Record("ModelDefaults");
-            const bool depthSky = ImGui::CollapsingHeader("Depth and sky (experimental)");
-            Record("DepthSky");
-            if (depthSky)
-            {
-                ImGui::SeparatorText("Motion vectors");
-                commit |= Bool("DilateMotion", "Dilate by depth", &d.dilateMotion, def.dilateMotion);
-                Explain("Moving edges take the motion of what is in front. Judge it in motion.");
-
-                ImGui::SeparatorText("Sky");
-                commit |= Float("SkyTone", "Sky local tone", &d.skyTone, 0.0f, 1.5f, 25, false, def.skyTone, "%.2f");
-                commit |= Float("SkyStructure", "Sky local structure", &d.skyStructure, 0.0f, 1.5f, 25, false,
-                                def.skyStructure, "%.2f");
-                commit |= Bool("ShowSky", "Show what counts as sky (purple stripes)", &d.showSky, def.showSky);
-                Explain("Sky = the far end of the game's depth. The sky sliders at 1 are as the rest of the picture (times\n"
-                        "Local tone / Local structure). The stripes are never saved.");
-                SkyAutoMask(d, st, &commit);
-            }
-            ImGui::EndTabItem();
-        }
-
-        // The aids, and the counts behind the head's line.
-        const bool aids = ImGui::BeginTabItem("Compare");
-        Record("TabCompare");
-        if (aids)
-        {
-            commit |= Bool("Compare", "Split screen (original left, NR right)", &d.compare, def.compare);
-            if (d.compare)
-                commit |= Float("CompareSplit", "Divider", &d.compareSplit, 10.0f, 90.0f, 17, true, def.compareSplit,
-                                "%.0f%%");
-            const char* const previews[] = { "Off", "Model input", "Model output" };
-            commit |= Choice("Preview", "Preview window", &d.preview, def.preview, previews, 3);
-            commit |= Bool("Zebra", "Zebra stripes", &d.zebra, def.zebra);
-            bool card = d.card;
-            if (ImGui::Checkbox("Calibration card (freezes the frame while on)", &card))
-            {
-                d.card = card;
-                if (card && !FreezeWanted())
-                {
-                    FreezeRequest(true);
-                    g_cardFroze = true;
-                }
-                else if (!card && g_cardFroze)
-                {
-                    FreezeRequest(false);
-                    g_cardFroze = false;
-                }
-                commit = true;
-            }
-            Record("Card");
-            const char* const corners[] = { "Top left", "Top right", "Bottom left", "Bottom right" };
-            commit |= Choice("CardCorner", "Card corner", &d.cardCorner, def.cardCorner, corners, 4);
-            if (haveStatus && !st.linear)
-                ImGui::TextDisabled("%s",
-                                    "SDR or tone-mapped input: the card, zebra and histogram have nothing to say");
-            ImGui::SeparatorText("Diagnostics");
-            Diagnostics(st, haveStatus);
-            ImGui::EndTabItem();
-        }
-
-        // The keys and the menu itself.
-        const bool settingsPage = ImGui::BeginTabItem("Settings");
-        Record("TabSettings");
-        if (settingsPage)
-        {
-            ImGui::SeparatorText("Keys");
-            commit |= KeyBinding("MenuKey", 0, "Menu", &d.menuKey);
-            commit |= KeyBinding("ToggleKey", 1, "A/B toggle", &d.toggleKey);
-            commit |= KeyBinding("FreezeKey", 2, "Freeze frame", &d.freezeKey);
-            ImGui::SeparatorText("Menu");
-            {
-                const char* const themes[] = { "Dark", "Kraft paper" };
-                commit |= Choice("MenuTheme", "Theme", &d.menuTheme, def.menuTheme, themes, 2);
-            }
-            {
-                const char* const colours[] = { "Auto", "SDR", "HDR" };
-                commit |= Choice("MenuColour", "Menu colour", &d.menuColour, def.menuColour, colours, 3);
-            }
-            commit |= Float("MenuNits", "Menu brightness (nits, HDR)", &d.menuNits, 80.0f, 400.0f, 33, false,
-                            def.menuNits, "%.0f");
-            commit |= Float("Badge", "Green badge (seconds)", &d.badgeSeconds, 0.0f, 10.0f, 21, false, def.badgeSeconds,
-                            "%.1f");
-            ImGui::EndTabItem();
-        }
-        ImGui::EndTabBar();
-    }
-
-    ImGui::Separator();
-    if (ImGui::Button("Reset all"))
-        ImGui::OpenPopup("Reset everything?");
-    Record("Defaults");
-    ImGui::SameLine();
-    const bool close = ImGui::Button("Close menu");
-    Record("Close");
-    if (close)
-        MenuCloseLocked();
-    if (ImGui::BeginPopupModal("Reset everything?", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
-    {
-        ImGui::TextUnformatted(
-            "Every tuning knob goes back to factory settings.\nYour keys and the menu's look stay put.");
-        if (ImGui::Button("Reset", ImVec2(fs * 6.0f, 0.0f)))
-        {
-            Settings reset = def;
-            reset.generation = d.generation;
-            reset.menuKey = d.menuKey;
-            reset.toggleKey = d.toggleKey;
-            reset.freezeKey = d.freezeKey;
-            reset.menuColour = d.menuColour;
-            reset.menuNits = d.menuNits;
-            reset.menuTheme = d.menuTheme;
-            reset.statsSeconds = d.statsSeconds;
-            reset.dumpSeconds = d.dumpSeconds;
-            d = reset;
-            commit = true;
-            why = "all defaults";
-            ImGui::CloseCurrentPopup();
-        }
-        Record("DefaultsYes");
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(fs * 6.0f, 0.0f)))
-            ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
-    }
-    ImGui::PopItemWidth();
+    else
+        g_listening = -1;
     ImGui::End();
 
+    if ((!testVisible && d.highlightTest) || (!skyVisible && d.showSky))
+    {
+        d.highlightTest = d.highlightTest && testVisible;
+        d.showSky = d.showSky && skyVisible;
+        commit = true;
+    }
     if (commit)
         MenuCommitLocked(why); // a step of a drag in the same frame goes with it
     else if (g_dragStep)
         MenuDragStepLocked();
     if (g_dragEnded)
         MenuDragEndedLocked();
-    if (d.preview != Preview::Off)
+    if (close)
+        MenuCloseLocked();
+    else if (open && !st.Blocked() && !st.inputs.previewFailed && d.preview != Preview::Off && d.enabled && !m.abOff && !d.highlightTest)
         PreviewWindow(m);
 }

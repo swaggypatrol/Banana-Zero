@@ -38,6 +38,10 @@ DLLS = ["dxgi.dll", "banana.nvngx.dll"]
 CONTENTS = {
     "README.md": "README.md",
     "LICENSE.txt": "LICENSE",
+    "dlssnr.hdr10.example.ini": "profiles/HDR10/dlssnr.ini",
+    "docs/Manual-Colour-zh.md": "docs/Manual-Colour-zh.md",
+    "docs/DLSSNR_COMPATIBILITY.md": "docs/DLSSNR_COMPATIBILITY.md",
+    "docs/ht-response.json": "docs/ht-response.json",
     "THIRD_PARTY_NOTICES.txt": "THIRD_PARTY_NOTICES.txt",
 }
 

@@ -3,6 +3,7 @@
 // they write against a CPU copy of their formulas. No game, no model, nothing written outside this process.
 //
 //   build\Release\shadertest.exe
+//   build\Release\shadertest.exe --warp-output  (output and colour tests only, CPU software adapter)
 //
 // For the two Output formats the games use (R16G16B16A16_FLOAT, R11G11B10_FLOAT), and a display-encoded one
 // (R8G8B8A8_UNORM), it checks:
@@ -11,8 +12,6 @@
 //   - the composite for a model that brightens by half a stop, one that brightens by three (the MaxGainEV clamp) and
 //     one that pushes the highlights to the top of its range, against the CPU formula, and that pixels outside the
 //     frame are left alone
-//   - the calibration card: the same in the model's input whatever the white point, and its value times the white
-//     point in the Output
 //   - the statistics: counts, histograms, and the frame stamps at both ends
 //   - the scene meter: the white point it works out afresh, eased from an older one, and kept when there is nothing
 //     to measure, against the CPU from the same histogram and from the sorted pixels themselves
@@ -35,9 +34,11 @@
 #include <windows.h>
 
 #include <d3d12.h>
+#include <dxgi1_4.h>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -49,9 +50,14 @@
 
 #include "list_state.h"
 #include "nr_fit_shader.h"
+#include "nr_output.h"
 #include "nr_shader.h"
 #include "nr_shared.h"
 #include "nr_stats_shader.h"
+
+// list_state is linked by itself here. No NR session or Streamline tags.
+void NrUIBarrier(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*) {}
+void NrUIClose(ID3D12GraphicsCommandList*) {}
 
 namespace
 {
@@ -474,79 +480,6 @@ unsigned ZebraClass(F3 pe, bool linear, float s)
     return m > s ? 1 : 0;
 }
 
-struct Rect
-{
-    unsigned x, y, w, h;
-};
-
-bool InCard(unsigned qx, unsigned qy, const Rect& r) { return qx - r.x < r.w && qy - r.y < r.h; }
-
-F3 Card(unsigned qx, unsigned qy, const Rect& r)
-{
-    const float px = float(qx - r.x) + 0.5f, py = float(qy - r.y) + 0.5f;
-    const float w = float(r.w), h = float(r.h);
-    const float gap = Max(2.0f, std::floor(w / 240.0f));
-    const float row1 = std::floor(h * 0.40f);
-    const float row2 = std::floor(h * 0.70f);
-    float x0, x1, y0, y1;
-    F3 value;
-    if (py < row1)
-    {
-        const float cell = w / 13.0f;
-        const float i = Min(std::floor(px / cell), 12.0f);
-        x0 = i * cell;
-        x1 = x0 + cell;
-        y0 = 0.0f;
-        y1 = row1;
-        const float ev = i - 8.0f;
-        const float v = std::exp2(ev);
-        value = { v, v, v };
-        if (ev >= 1.0f)
-        {
-            const float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
-            const float radius = 0.30f * Min(cell, row1);
-            const float d1x = px - cx, d1y = py - cy;
-            const float d2x = px - (cx + 0.30f * radius), d2y = py - (cy + -0.30f * radius);
-            if (d1x * d1x + d1y * d1y < radius * radius && d2x * d2x + d2y * d2y >= 0.64f * radius * radius)
-                value = value * std::exp2(1.0f / 3.0f);
-        }
-    }
-    else if (py < row2)
-    {
-        const float cell = w / 3.0f;
-        const float i = Min(std::floor(px / cell), 2.0f);
-        x0 = i * cell;
-        x1 = x0 + cell;
-        y0 = row1;
-        y1 = row2;
-        if (i < 0.5f)
-            value = { 0.18f, 0.18f, 0.18f };
-        else if (i < 1.5f)
-            value = { 1.0f, 1.0f, 1.0f };
-        else
-        {
-            const float dx = px - (x0 + x1) * 0.5f, dy = py - (y0 + y1) * 0.5f;
-            const float radius = 0.08f * h;
-            const float v = dx * dx + dy * dy < radius * radius ? 64.0f : 0.0f;
-            value = { v, v, v };
-        }
-    }
-    else
-    {
-        const float cell = w / 6.0f;
-        const float i = Min(std::floor(px / cell), 5.0f);
-        x0 = i * cell;
-        x1 = x0 + cell;
-        y0 = row2;
-        y1 = h;
-        const float level = i < 2.5f ? 1.0f : 4.0f;
-        const float k = i < 2.5f ? i : i - 3.0f;
-        value = { k < 0.5f ? level : 0.0f, k > 0.5f && k < 1.5f ? level : 0.0f, k > 1.5f ? level : 0.0f };
-    }
-    if (px < x0 + gap || px >= x1 - gap || py < y0 + gap || py >= y1 - gap)
-        value = { 0.0f, 0.0f, 0.0f };
-    return value;
-}
 } // namespace ref
 
 ref::F3 Rgb(const Pixel& p) { return { p.r, p.g, p.b }; }
@@ -602,9 +535,27 @@ void Submit()
     g.nextTable = 0;
 }
 
-void Init()
+void Init(bool software)
 {
-    Must(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&g.device)), "D3D12CreateDevice");
+    IDXGIAdapter* adapter = nullptr;
+    if (software)
+    {
+        // No implicit device selection or hardware fallback. Avoid the project's dxgi.dll beside the test.
+        const HMODULE dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!dxgi)
+            Die("system DXGI", HRESULT_FROM_WIN32(GetLastError()));
+        const auto factoryFn = std::bit_cast<decltype(&CreateDXGIFactory1)>(GetProcAddress(dxgi, "CreateDXGIFactory1"));
+        if (!factoryFn)
+            Die("system CreateDXGIFactory1", HRESULT_FROM_WIN32(GetLastError()));
+        IDXGIFactory4* factory = nullptr;
+        Must(factoryFn(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
+        Must(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)), "EnumWarpAdapter");
+        factory->Release();
+        Say("WARP software adapter, output tests only");
+    }
+    Must(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&g.device)), "D3D12CreateDevice");
+    if (adapter)
+        adapter->Release();
     D3D12_COMMAND_QUEUE_DESC queue = {};
     queue.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     Must(g.device->CreateCommandQueue(&queue, IID_PPV_ARGS(&g.queue)), "CreateCommandQueue");
@@ -1011,6 +962,10 @@ void Drop(Scene& s)
     s = {};
 }
 
+// Reference paths are test fixtures. Production Settings has no output or exposure mode selectors.
+enum class OutputMode { Composite, Unrestricted, PureNR, PurePlus };
+enum class ExposureStability { Off, NR, Scene, Game };
+
 // The settings of one run of the passes, as nr_dx12.cpp turns the ini keys into constants.
 struct Setup
 {
@@ -1019,11 +974,17 @@ struct Setup
     bool useExposure = false;
     float exposure = 1.0f;
     ref::Knobs knobs;
-    bool card = false;
-    ref::Rect cardRect = { 6, 5, 96, 40 };
     uint32_t frame = 12345;
     UINT modelWidth = 0, modelHeight = 0; // ModelScale: the model's picture; 0 = the frame's size
     float castColour = 0.0f; // 1 - GlobalColour
+    NrGrade grade;
+    OutputMode outputMode = OutputMode::Composite;
+    ExposureStability stability = ExposureStability::Scene;
+    float nrContrast = 90.0f;
+    bool nrSky = true;
+    float highlightProtection = 50.0f;
+    bool highlightTest = false;
+    UINT splitX = 0;
 };
 
 UINT ModelW(const Scene& s, const Setup& u) { return u.modelWidth != 0 ? u.modelWidth : s.width; }
@@ -1041,22 +1002,44 @@ NrConstants Constants(const Scene& s, const Setup& u, uint32_t mode)
     c.frame = u.frame;
     c.whiteScale = u.whiteScale;
     c.shoulder = u.knobs.shoulder;
-    c.detail = u.knobs.detail;
-    c.colour = u.knobs.colour;
-    c.maxGain = u.knobs.maxGain;
-    c.peak = u.knobs.peak;
+    Settings settings;
+    settings.detailStrength = u.knobs.detail;
+    settings.colourStrength = u.knobs.colour;
+    settings.maxGainEV = u.knobs.maxGain;
+    settings.highlightColour = std::log2(u.knobs.peak);
+    settings.globalColour = 1.0f - u.castColour;
+    settings.grade = u.grade;
+    settings.adaptive = u.stability == ExposureStability::Scene || u.stability == ExposureStability::Game;
+    settings.nrSky = u.nrSky;
+    settings.highlightProtection = u.highlightProtection;
+    settings.highlightTest = u.highlightTest;
+    NrSetOutput(c, settings, s.format ? s.format->dxgi : DXGI_FORMAT_UNKNOWN);
+    // Generate old flags only for reference comparisons, using the same compiled shaders.
+    if (u.outputMode != OutputMode::PurePlus)
+    {
+        c.flags = 0;
+        c.lightCols = c.lightRows = 0;
+        if (u.outputMode == OutputMode::PureNR)
+            c.flags = NR_FLAG_PURE;
+        else
+        {
+            if (u.outputMode == OutputMode::Unrestricted)
+                c.flags = NR_FLAG_UNRESTRICTED;
+            c.detail = u.knobs.detail;
+            c.colour = u.knobs.colour;
+            c.castColour = u.castColour;
+            NrSetColour(c, u.grade);
+        }
+    }
+    else if (u.stability == ExposureStability::Game && c.detail > 0.0f)
+    {
+        c.flags |= NR_FLAG_GAME_LIGHT;
+        c.nrContrast = u.nrContrast * 0.01f;
+    }
     if (u.linear)
         c.flags |= NR_FLAG_LINEAR_HDR;
     if (u.useExposure)
         c.flags |= NR_FLAG_EXPOSURE;
-    if (u.card)
-    {
-        c.flags |= NR_FLAG_CARD;
-        c.cardX = u.cardRect.x;
-        c.cardY = u.cardRect.y;
-        c.cardW = u.cardRect.w;
-        c.cardH = u.cardRect.h;
-    }
     c.modelWidth = ModelW(s, u);
     c.modelHeight = ModelH(s, u);
     c.statsScale = StatsScale(s, u);
@@ -1064,8 +1047,8 @@ NrConstants Constants(const Scene& s, const Setup& u, uint32_t mode)
     c.stepY = float(s.height) / float(c.modelHeight);
     if (c.modelWidth != s.width || c.modelHeight != s.height)
         c.flags |= NR_FLAG_SCALED;
-    c.castColour = u.castColour;
-    if (u.castColour > 0.0f)
+    c.splitX = u.splitX;
+    if (c.castColour > 0.0f)
         c.flags |= NR_FLAG_CAST;
     return c;
 }
@@ -1126,7 +1109,7 @@ Pixel ExpectedProxy(const Scene& s, const Setup& u, UINT x, UINT y)
     if (!u.linear)
         return WithAlpha(ref::Saturate(ref::Clean(Rgb(f))), 1.0f);
     const float white = WhiteOf(u);
-    const ref::F3 c = u.card && ref::InCard(x, y, u.cardRect) ? ref::Card(x, y, u.cardRect) * white : Rgb(f);
+    const ref::F3 c = Rgb(f);
     ref::F3 e = ref::EncodeLinear(c, white, u.knobs.shoulder);
     e = { ref::Min(e.r, 1.0f), ref::Min(e.g, 1.0f), ref::Min(e.b, 1.0f) };
     return WithAlpha(ref::SrgbEncode(e), 1.0f);
@@ -1198,12 +1181,6 @@ Pixel ExpectedOutput(const Scene& s, const Setup& u, const std::vector<Pixel>& p
     Pixel frame = s.texture[i];
     const float white = WhiteOf(u);
     bool written = false;
-    if (u.card && ref::InCard(x, y, u.cardRect))
-    {
-        const ref::F3 c = ref::Card(x, y, u.cardRect) * white;
-        frame = { c.r, c.g, c.b, frame.a };
-        written = true;
-    }
     Pixel result = frame;
     const Pixel& pe = proxy[size_t(y) * s.width + x];
     const Pixel& me = model[size_t(y) * s.width + x];
@@ -1372,43 +1349,6 @@ void CheckClippedWhite(Scene& s, const std::vector<Pixel>& proxy)
           "composite, %s: highlights the model pushed to 1 come back at most %+.2f EV brighter over %zu pixels "
           "(MaxGainEV 1)",
           s.format->name, worst, counted);
-}
-
-// The card in the model's input does not depend on the white point; in the Output it is the white point times its
-// value.
-void CheckCard(Scene& s)
-{
-    Setup low, high;
-    low.card = high.card = true;
-    high.whiteScale = low.whiteScale * 8.0f;
-    const std::vector<Pixel> a = DecodeAll(kHalf, EncodeAndReadProxy(s, low));
-    const std::vector<Pixel> b = DecodeAll(kHalf, EncodeAndReadProxy(s, high));
-    size_t inside = 0, bad = 0, outsideSame = 0;
-    for (UINT y = 0; y < s.height; ++y)
-    {
-        for (UINT x = 0; x < s.width; ++x)
-        {
-            const size_t i = size_t(y) * s.width + x;
-            if (ref::InCard(x, y, low.cardRect))
-            {
-                ++inside;
-                bad += !ClosePixel(kHalf, a[i], b[i]);
-            }
-            else
-                outsideSame += std::memcmp(&a[i], &b[i], sizeof(Pixel)) == 0 && ref::Max3(Rgb(a[i])) > 0.01f;
-        }
-    }
-    Check(inside == size_t(low.cardRect.w) * low.cardRect.h && bad == 0 && outsideSame < 50,
-          "card, %s: the model's input inside the card is the same at two white points 3 EV apart (%zu pixels, %zu "
-          "differ), the scene around it is not",
-          s.format->name, inside, bad);
-    CheckEncode(s, high, "card, white point x8");
-
-    // With a model that returns its input, the Output inside the card is exactly the card at the white point.
-    const std::vector<uint8_t> proxyBytes = EncodeAndReadProxy(s, low);
-    const std::vector<Pixel> proxy = DecodeAll(kHalf, proxyBytes);
-    const std::vector<uint8_t> output = RunComposite(s, low, proxyBytes);
-    CheckComposite(s, low, proxy, proxy, output, "card, model returns its input");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2603,8 +2543,6 @@ Pixel ExpectedScaledProxy(const Scene& s, const Setup& u, UINT qx, UINT qy)
             if (w <= 0.0f)
                 continue;
             ref::F3 frame = Rgb(s.Frame(x, y));
-            if (u.linear && u.card && ref::InCard(x, y, u.cardRect))
-                frame = ref::Card(x, y, u.cardRect) * white;
             sum = sum + ref::ProxyLight(frame, white, u.linear, u.knobs.shoulder) * w;
             weight += w;
         }
@@ -2854,12 +2792,6 @@ Pixel ExpectedScaledOutput(const Scene& s, const Setup& u, const Fit& fit, UINT 
     Pixel frame = s.texture[i];
     const float white = WhiteOf(u);
     bool written = false;
-    if (u.card && ref::InCard(x, y, u.cardRect))
-    {
-        const ref::F3 c = ref::Card(x, y, u.cardRect) * white;
-        frame = { c.r, c.g, c.b, frame.a };
-        written = true;
-    }
     Pixel result = frame;
     float change = 0.0f;
     ref::F3 chroma;
@@ -2930,9 +2862,6 @@ void TestScaled(Scene& s, const Setup& base, UINT mw, UINT mh)
         exposure.useExposure = true;
         exposure.exposure = 2.0f;
         CheckScaledEncode(s, exposure, "pre-exposure 5 over an exposure texture of 2");
-        Setup card = u;
-        card.card = true;
-        CheckScaledEncode(s, card, "the calibration card");
     }
 
     const std::vector<Pixel> proxy = Picture(DecodeAll(kHalf, EncodeAndReadProxy(s, u)), s.width, mw, mh);
@@ -2975,6 +2904,1487 @@ void TestScaled(Scene& s, const Setup& base, UINT mw, UINT mh)
 
 // ---------------------------------------------------------------------------------------------------------------
 
+// Exercise the manual grade with an identity model and one that turns everything grey.
+void TestColourCorrection(const Format& f, OutputMode mode = OutputMode::Composite)
+{
+    using ref::F3;
+    const auto linear = [&](Pixel p) { return f.linear ? Rgb(p) : ref::SrgbDecode(Rgb(p)); };
+    const auto encoded = [&](F3 c) { return WithAlpha(f.linear ? c : ref::SrgbEncode(c), 0.75f); };
+    Scene s = MakeSceneOf(f, 128, 16, 4, [&](UINT x, UINT) {
+        const F3 patches[] = { { 0.23f, 0.25f, 0.075f }, { 0.26f, 0.20f, 0.26f },
+                               { 0.25f, 0.25f, 0.25f }, { 0.65f, 0.0f, 0.0f },
+                               { 0.91f, 0.74f, 0.57f }, { 0.12f, 0.25f, 0.34f },
+                               { 1.0f, 1.0f, 1.0f }, { 0.42f, 0.24f, 0.16f } };
+        return encoded(patches[x / 16]);
+    });
+    Setup u;
+    u.linear = f.linear;
+    u.whiteScale = 1.0f;
+    u.outputMode = mode;
+    const auto original = EncodeAndReadProxy(s, u);
+    auto read = [&](const std::vector<uint8_t>& output, UINT x) {
+        return Decode(f, output.data() + (size_t(s.baseY + 8) * s.textureWidth + s.baseX + x) * f.bytes);
+    };
+    for (UINT factor : { 1u, 2u })
+    {
+        if (factor > 1 && mode == OutputMode::PurePlus)
+            break; // both direct modes always use full resolution
+        const UINT w = s.width / factor, h = s.height / factor;
+        Setup test = u;
+        test.modelWidth = w;
+        test.modelHeight = h;
+        const auto proxy = Picture(DecodeAll(kHalf, EncodeAndReadProxy(s, test)), s.width, w, h);
+        auto bytes = Framed(s, proxy, w, h);
+        auto run = [&]() { return factor == 1 ? RunComposite(s, test, bytes) : RunScaled(s, test, bytes, nullptr); };
+        const auto raw = run();
+        if (mode == OutputMode::PurePlus)
+        {
+            // A migrated profile must reach the shader without a hidden second grade.
+            test.grade.foliage = -0.06f;
+            test.grade.firelight = 0.28f;
+            test.grade.waterSky = 0.60f;
+            test.grade.warmth = 0.07f;
+            const auto previous = run();
+            test.grade.SetAmount(0.30f);
+            const auto midway = run();
+            test.grade.SetAmount(0.0f);
+            const auto neutralMix = run();
+            test.grade.SetAmount(0.60f);
+            Check(run() == previous && previous != midway && midway != neutralMix,
+                  "filters: %s return to saved mix is pixel-exact", f.name);
+            test.grade = {};
+            test.grade.warmth = 0.07f;
+            Check(run() == neutralMix, "filters: %s zero Colour keeps only Warmth", f.name);
+            test.grade.foliage = -0.03f;
+            test.grade.firelight = 0.14f;
+            test.grade.waterSky = 0.30f;
+            Check(run() == midway, "filters: %s half mix matches independent reference coefficients", f.name);
+            test.grade = {};
+            test.grade.SetAmount(0.80f);
+            const auto boosted = run();
+            test.grade.SetAmount(-0.80f);
+            const auto reduced = run();
+            auto chroma = [&](const std::vector<uint8_t>& frame, UINT at) {
+                const F3 v = linear(read(frame, at));
+                return std::max({ v.r, v.g, v.b }) - std::min({ v.r, v.g, v.b });
+            };
+            bool correct = true;
+            for (UINT at : {8u, 72u, 88u})
+                correct &= chroma(boosted, at) > chroma(raw, at) && chroma(raw, at) > chroma(reduced, at);
+            Check(correct && chroma(boosted, 40) == 0 && chroma(boosted, 104) == 0 &&
+                      read(reduced, 104).a == read(raw, 104).a,
+                  "filters: %s signed Colour adjusts foliage, fire and water together, leaving grey and white neutral",
+                  f.name);
+            test.grade.enabled = false;
+            Check(run() == raw, "filters: %s group bypass matches unfiltered Pure NR+", f.name);
+            test.grade = {};
+        }
+        test.grade.stone = 0.5f;
+        const auto half = run();
+        test.grade.stone = 1.0f;
+        test.grade.foliage = test.grade.firelight = test.grade.waterSky = 0.75f;
+        const auto full = run();
+        const F3 leaf = linear(read(full, 8)), wall = linear(read(full, 24)), grey = linear(read(full, 40));
+        const F3 before = linear(read(raw, 24)), middle = linear(read(half, 24)), source = linear(read(raw, 8));
+        Check(leaf.r / leaf.g < source.r / source.g - 0.08f && leaf.r / leaf.g > 0.55f &&
+                  std::fabs(wall.b - wall.g) < 0.037f && std::fabs(wall.r - wall.g) < 0.037f &&
+                  std::fabs(middle.b - (wall.b + before.b) * 0.5f) < 0.01f &&
+                  std::fabs(Dot(wall - before, ref::kLuma)) < 0.006f && std::fabs(Dot(leaf - source, ref::kLuma)) < 0.006f &&
+                  grey.r == grey.g && grey.g == grey.b && read(full, 56).r == read(raw, 56).r,
+              "Foliage and Stone, %s, 1/%u: greener leaf, less purple wall, keeps luma, grey and red light",
+              f.name, factor);
+        const F3 fire = linear(read(full, 72)), lake = linear(read(full, 88)), white = linear(read(full, 104));
+        const F3 skin = linear(read(full, 120)), baseSkin = linear(read(raw, 120));
+        Check(fire.b / fire.r < 0.54f && lake.b / lake.g > 1.45f && white.r == white.g && white.g == white.b &&
+                  std::fabs(skin.r - baseSkin.r) < 0.006f && std::fabs(skin.b - baseSkin.b) < 0.006f,
+              "Firelight and WaterSky, %s, 1/%u: orange light, bluer lake, neutral white and unlit skin",
+              f.name, factor);
+        test.grade.enabled = false;
+        Check(run() == raw, "manual colour off, %s, 1/%u: bitwise bypass", f.name, factor);
+        test.grade = {};
+        test.grade.vibrance = 0.6f;
+        const auto vivid = run();
+        Check(linear(read(vivid, 24)).b > before.b + 0.01f && read(vivid, 56).r == read(raw, 56).r,
+              "Vibrance, %s, 1/%u: lifts muted colour and leaves saturated red", f.name, factor);
+        test.grade = {};
+        test.grade.foliage = test.grade.firelight = test.grade.waterSky = -0.8f;
+        const auto soft = run();
+        Check(linear(read(soft, 8)).b > source.b && linear(read(soft, 72)).b > linear(read(raw, 72)).b &&
+                  linear(read(soft, 88)).b < linear(read(raw, 88)).b,
+              "negative band controls, %s, 1/%u: fade their own colours", f.name, factor);
+        bytes = Framed(s, MakeModel(proxy, [](F3 c, size_t) {
+            const float y = Dot(c, ref::kLuma);
+            return F3 { y, y, y };
+        }), w, h);
+        test.grade = {};
+        const auto washed = run();
+        test.grade.foliage = test.grade.firelight = 0.8f;
+        const auto restored = run();
+        const F3 paleLeaf = linear(read(washed, 8)), paleFire = linear(read(washed, 72));
+        const F3 newLeaf = linear(read(restored, 8)), newFire = linear(read(restored, 72));
+        Check(newLeaf.g - newLeaf.b > paleLeaf.g - paleLeaf.b + 0.05f &&
+                  newFire.r - newFire.b > paleFire.r - paleFire.b + 0.08f &&
+                  read(restored, 104).r == read(restored, 104).b,
+              "source recovery, %s, 1/%u: washed leaves and fire regain colour, white stays neutral", f.name, factor);
+        test.grade.hue = 30.0f;
+        test.grade.tint = -0.1f;
+        test.knobs.detail = 0.0f;
+        CheckUntouched(s, run(), "colour correction with Strength zero");
+    }
+
+    // +120 degrees cycles RGB to BRG before restoring luma. On red, the out-of-gamut result must end on
+    // the green axis with the same luminance. Check the divider and left side too, with an identity model.
+    u.grade.hue = 120.0f;
+    u.splitX = 12;
+    const auto hue = RunComposite(s, u, original);
+    const F3 light = linear(read(hue, 56));
+    Check(read(hue, 8).r == s.Frame(8, 8).r && read(hue, 10).r == 0.0f && read(hue, 12).g == 1.0f &&
+              read(hue, 40).r == s.Frame(40, 8).r && light.r < 0.001f && light.b < 0.001f && light.g > 0.17f &&
+              std::fabs(Dot(light - linear(s.Frame(56, 8)), ref::kLuma)) < 0.005f && read(hue, 56).a == s.Frame(56, 8).a,
+          "Hue, %s: NR side only, identity model, neutral grey, gamut, luma and alpha", f.name);
+    u.grade.hue = 0.0f;
+    u.grade.warmth = -0.10f;
+    u.grade.tint = -0.20f;
+    u.knobs.colour = 0.0f;
+    const auto balance = RunComposite(s, u, original);
+    const F3 grey = linear(read(balance, 40));
+    Check(std::fabs(grey.r / grey.g - std::exp2(-0.3f)) < 0.025f &&
+              std::fabs(grey.b / grey.g - std::exp2(-0.1f)) < 0.025f &&
+              std::fabs(Dot(grey - linear(s.Frame(40, 8)), ref::kLuma)) < 0.005f,
+          "manual colour, %s: Warmth and Tint set R/G and B/G even with Colour zero", f.name);
+    Drop(s);
+}
+
+void DispatchLighting(const Scene& s, ID3D12Resource* history, unsigned table, NrConstants c)
+{
+    Dispatch(g.stats, table, c, 1, 1);
+    if (c.nrContrast > 0.0f || (c.flags & NR_FLAG_STABLE_SCENE))
+    {
+        UavBarrier(history);
+        c.mode = (c.flags & NR_FLAG_STABLE_SCENE) ? NR_STATS_REGIONS : NR_STATS_LIGHT_FIELD;
+        Dispatch(g.stats, table, c, c.lightCols, c.lightRows);
+    }
+    UavBarrier(history);
+    c.mode = NR_MODE_COMPOSITE;
+    Dispatch(g.nr, table, c, Groups(s.width, 8), Groups(s.height, 8));
+}
+
+// A night scene at 40 FPS. A bright swinging lamp covers one eighth of the image. Independently
+// drive the illumination entering NR and the model's own brightness gain on a 1-pixel background.
+// Use the compiled stats and composite passes, with a persistent UAV just as in the game.
+void TestExposureStability(const Format& f)
+{
+    using ref::F3;
+    Scene s = MakeSceneOf(f, 128, 64, 4, [](UINT, UINT) { return Pixel { 0, 0, 0, 0.75f }; });
+    Setup u;
+    u.outputMode = OutputMode::PurePlus;
+    u.linear = f.linear;
+    u.useExposure = f.linear;
+    u.whiteScale = 1.0f;
+    u.exposure = 16.0f;
+    u.highlightProtection = 74;
+    u.frame = 1;
+    const float base = f.linear ? 0.016f : 0.085f;
+    const UINT64 size = NR_STABILITY_BYTES;
+    ID3D12Resource* history = MakeBuffer(size, D3D12_HEAP_TYPE_DEFAULT);
+    const auto at = [&](UINT x, UINT y) { return (size_t(s.baseY + y) * s.textureWidth + s.baseX + x) * f.bytes; };
+    auto value = [&](const std::vector<uint8_t>& bytes, UINT x) {
+        const F3 c = Rgb(Decode(f, bytes.data() + at(x, 8)));
+        return f.linear ? c.r / WhiteOf(u) : ref::SrgbDecode1(c.r);
+    };
+    View depth{}, motion{};
+    bool block = false;
+    bool skyPulse = false, inverted = true, fineDetail = false;
+    float skyLevel = 0.0f;
+    bool bands = false;
+    bool rockBands = false;
+    float rockEV = 0.0f;
+    float cloudPulse = 0.0f;
+    unsigned cloudPhase = 0;
+    float frameTime = 1.0f / 40.0f;
+    auto draw = [&](ExposureStability mode, float input, float gain, bool bright, bool restart) {
+        ++u.frame;
+        u.stability = mode;
+        for (UINT y = 0; y < s.height; ++y)
+            for (UINT x = 0; x < s.width; ++x)
+            {
+                const float region = rockBands ? ((x & 16) ? (f.linear ? 3.0f : 1.5f) : 0.30f) :
+                                     block && x >= 72 ? 2.5f : 1.0f;
+                const float cloud = bands && x < 92 ? 0.125f : 1.0f;
+                const float v = skyPulse && x >= 72 && x < 112 ? skyLevel * cloud :
+                                x < 112 ? base * input * region * ((x & 1) ? 1.25f : 1.0f)
+                                        : (bright ? (f.linear ? 4.0f : 1.0f) : 0.75f);
+                const F3 c = skyPulse && x >= 72 && x < 112 ? F3 { 0.4f * v, 0.76f * v, v } :
+                                                            F3 { v, 0.8f * v, 0.5f * v };
+                Encode(f, WithAlpha(f.linear ? c * WhiteOf(u) : ref::SrgbEncode(c), 0.75f), s.bytes.data() + at(x, y));
+            }
+        auto proxy = EncodeAndReadProxy(s, u);
+        if (gain != 1.0f)
+        {
+            // Preserve the lamp exactly as the game drew it.
+            auto changed = DecodeAll(kHalf, proxy);
+            for (size_t i = 0; i < changed.size(); ++i)
+            {
+                const size_t x = i % s.width;
+                if (x < 112 && (!skyPulse || x >= 72))
+                {
+                    const float texture = fineDetail ? (((x + cloudPhase) & 1) ? 1.18f : 0.82f) : 1.0f;
+                    const float pulse = rockBands ? std::exp2(rockEV * ((x & 16) ? 1.0f : -1.0f)) :
+                                        bands ? std::exp2(cloudPulse * (x < 92 ? 1.0f : -0.65f)) : 1.0f;
+                    changed[i] = WithAlpha(ref::SrgbEncode(ref::SrgbDecode(Rgb(changed[i])) * (gain * texture * pulse)), 1.0f);
+                }
+            }
+            proxy = Encode(changed);
+        }
+        if (mode == ExposureStability::Off)
+            return RunComposite(s, u, proxy);
+        Reset(s, u);
+        RecordEncode(s, u);
+        Upload(s.model, proxy, 8, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        Barrier(s.proxy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        Barrier(history, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const unsigned table = Table(depth, { s.model, kHalf.dxgi }, { s.proxy, kHalf.dxgi }, ExposureView(s, u),
+                                     OutputView(s), history, size, motion);
+        NrConstants c = Constants(s, u, NR_STATS_STABILIZE);
+        c.flags |= NR_FLAG_STABILIZE;
+        if (mode == ExposureStability::Scene)
+            c.flags |= NR_FLAG_STABLE_SCENE;
+        if (depth.resource)
+        {
+            c.flags |= NR_FLAG_STABLE_DEPTH;
+            if (inverted)
+                c.flags |= NR_FLAG_DEPTH_INVERTED;
+            c.guideWidth = 64;
+            c.guideHeight = 32;
+            c.depthBaseX = 2;
+            c.depthBaseY = 1;
+        }
+        if (motion.resource)
+        {
+            c.flags |= NR_FLAG_STABLE_MOTION;
+            c.outWidth = 64;
+            c.outHeight = 32;
+            c.motionBaseX = 2;
+            c.motionBaseY = 1;
+            c.stepX = 1;
+            c.stepY = -1;
+        }
+        c.seconds = restart ? 0.0f : frameTime;
+        DispatchLighting(s, history, table, c);
+        Barrier(history, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        Barrier(s.proxy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        return Read(s.output, f.bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    };
+
+    using Mode = ExposureStability;
+    bool exact = true;
+    for (int i = 0; i < 4; ++i)
+    {
+        auto out = draw(Mode::NR, 1.0f, 1.0f, (i & 1) != 0, i == 0);
+        exact &= out == s.bytes;
+    }
+    Check(exact, "stability: %s isolated lamp change with identity model is bit-exact", f.name);
+    bool isolated = true;
+    for (int i = 0; i < 8; ++i)
+        isolated &= draw(Mode::Scene, 1.0f, 1.0f, (i & 1) != 0, i == 0) == s.bytes;
+    Check(isolated, "stability: %s Adaptive leaves isolated lamp and background intact", f.name);
+    bool lamp = true, detail = true;
+    auto swing = [&](Mode mode, bool modelShift) {
+        float low = 100.0f, high = 0.0f;
+        for (int i = 0; i < 40; ++i)
+        {
+            const float ev = 0.25f * std::sin(float(i) * (3.14159265f / 8.0f));
+            auto out = draw(mode, modelShift ? 1.0f : std::exp2(ev), modelShift ? std::exp2(ev) : 1.0f,
+                            ev > 0.0f, i == 0);
+            if (i < 8)
+                continue;
+            const float v = value(out, 32);
+            low = std::min(low, v);
+            high = std::max(high, v);
+            lamp &= !std::memcmp(out.data() + at(120, 8), s.bytes.data() + at(120, 8), f.bytes);
+            detail &= std::fabs(value(out, 33) / v - 1.25f) < 0.09f;
+        }
+        return std::log2(high / low);
+    };
+    const float raw = swing(Mode::Off, true);
+    const float corrected = swing(Mode::NR, true);
+    Check(raw > 0.44f && corrected < 0.15f, "stability: %s model pumping %.4f -> %.4f EV peak to peak",
+          f.name, raw, corrected);
+    const float adaptive = swing(Mode::Scene, true);
+    Check(adaptive < 0.15f, "stability: %s Adaptive model pumping %.4f -> %.4f EV peak to peak", f.name, raw, adaptive);
+    const float real = swing(Mode::NR, false);
+    const float passed = swing(Mode::Scene, false);
+    Check(real > 0.44f && std::fabs(passed - real) < 0.03f,
+          "stability: %s real input light preserved, NR only %.4f, Adaptive %.4f EV", f.name, real, passed);
+    Check(lamp, "stability: %s lamp still swings", f.name);
+    Check(detail, "stability: %s adjacent 1-pixel contrast intact", f.name);
+    auto cut = draw(Mode::Scene, 4.0f, 1.0f, true, false);
+    Check(cut == s.bytes, "stability: %s abrupt scene cut starts fresh", f.name);
+    auto reset = draw(Mode::Scene, 3.0f, 1.0f, true, true);
+    Check(reset == s.bytes, "stability: %s explicit reset ignores old history", f.name);
+    u.frame += 12;
+    auto gap = draw(Mode::Scene, 2.0f, 1.0f, true, false);
+    Check(gap == s.bytes, "stability: %s missing frames cannot reuse stale exposure", f.name);
+    auto dark = draw(Mode::Scene, 0.0f, 1.0f, true, false);
+    Check(dark == s.bytes, "stability: %s no valid midtones bypass", f.name);
+    auto back = draw(Mode::Scene, 1.0f, 1.0f, true, false);
+    Check(back == s.bytes, "stability: %s recovery from black", f.name);
+    u.splitX = 64;
+    auto split = draw(Mode::Scene, 1.0f, 1.4f, true, false);
+    Check(!std::memcmp(split.data() + at(0, 8), s.bytes.data() + at(0, 8), 62 * f.bytes) &&
+              std::fabs(value(split, 86) / value(split, 12) - 1.0f) < 0.06f,
+          "stability: %s only the NR side is stabilised", f.name);
+    auto fresh = draw(Mode::Scene, 1.0f, 1.4f, true, true);
+    Check(!std::memcmp(fresh.data() + at(0, 8), s.bytes.data() + at(0, 8), 62 * f.bytes) &&
+              std::fabs(value(fresh, 86) / value(fresh, 12) - 1.4f) < 0.06f,
+          "stability: %s split shows full NR gain with no history", f.name);
+    u.splitX = 0;
+    if (f.linear)
+    {
+        draw(Mode::Scene, 1.0f, 1.0f, true, true);
+        u.exposure *= 4.0f;
+        auto step = draw(Mode::Scene, 4.0f, 1.0f, true, false);
+        const float multiple = value(step, 32) / base;
+        Check(step == s.bytes && std::fabs(multiple - 4.0f) < 0.06f,
+              "stability: %s exposure texture step does not dim identical raw input (%.3fx)", f.name, multiple);
+        u.exposure /= 4.0f;
+    }
+    auto progress = [&](float target, int frames) {
+        frameTime = 0.30f / float(frames);
+        const float start = value(draw(Mode::Scene, 1.0f, 1.0f, true, true), 32);
+        float current = start;
+        for (int i = 0; i < frames; ++i)
+            current = value(draw(Mode::Scene, 1.0f, target, true, false), 32);
+        return std::log2(current / start);
+    };
+    const float rise = progress(2.0f, 12), fall = -progress(0.5f, 12), faster = progress(2.0f, 24);
+    Check(std::fabs(fall - 1.0f) < 0.07f && std::fabs(rise - 1.0f) < 0.07f && std::fabs(rise - faster) < 0.06f,
+          "stability: %s sustained NR change after 300ms bright %.3f / dark %.3f EV, bright at double fps %.3f", f.name, rise, fall, faster);
+    frameTime = 1.0f / 40.0f;
+
+    // A large moving bright area in a panning view. The guidance subrect is half resolution.
+    constexpr auto state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    auto* z = MakeTexture(DXGI_FORMAT_R32_FLOAT, 68, 34, state);
+    auto* mv = MakeTexture(DXGI_FORMAT_R32G32_FLOAT, 68, 34, state);
+    std::vector<uint8_t> db(68 * 34 * 4), mb(68 * 34 * 8);
+    for (size_t i = 0; i < 68 * 34; ++i)
+    {
+        const bool local = i % 68 >= 38 && i % 68 < 58;
+        const float d = local ? 0.0f : 0.5f, vx = local ? 0.14f : 0.025f;
+        std::memcpy(db.data() + i * 4, &d, 4);
+        std::memcpy(mb.data() + i * 8, &vx, 4);
+    }
+    auto background = [&]() {
+        block = false;
+        const float start = value(draw(Mode::Scene, 1.0f, 1.0f, true, true), 32);
+        block = true;
+        return value(draw(Mode::Scene, 1.0f, 1.0f, true, false), 32) / start;
+    };
+    Reset(s, u);
+    Upload(z, db, 4, state);
+    Upload(mv, mb, 8, state);
+    Read(s.output, f.bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    const float plain = background();
+    depth = { z, DXGI_FORMAT_R32_FLOAT };
+    const float sky = background();
+    motion = { mv, DXGI_FORMAT_R32G32_FLOAT };
+    const float both = background();
+    depth = {};
+    const float moving = background();
+    Check(std::fabs(plain - 1) < 0.01f && std::fabs(sky - 1) < 0.05f && std::fabs(moving - 1) < 0.05f && std::fabs(both - 1) < 0.05f,
+          "stability: %s wall brightness plain %.3f, depth %.3f, motion %.3f, both %.3f", f.name, plain, sky, moving, both);
+
+    // A stable blue sky on the original side, only the model's sky fluctuates. A global
+    // midtone meter alone misses this. Test the actual graded result as well as raw RGB.
+    block = false;
+    skyPulse = true;
+    u.nrSky = false; // exact fallback from the previous release
+    skyLevel = 0.32f;
+    motion = {};
+    depth = { z, DXGI_FORMAT_R32_FLOAT };
+    auto skySwing = [&](Mode mode) {
+        const auto dim = draw(mode, 1.0f, 0.80f, false, true);
+        const auto lit = draw(mode, 1.0f, 1.20f, true, false);
+        return std::log2(value(lit, 90) / value(dim, 90));
+    };
+    const float uncontrolled = skySwing(Mode::Off);
+    const float nrOnly = skySwing(Mode::NR);
+    const float guarded = skySwing(Mode::Scene);
+    Check(uncontrolled > 0.50f && nrOnly > 0.45f && guarded == 0.0f,
+          "sky: %s isolated NR pulse off %.4f, NR only %.4f, original sky %.4f EV", f.name, uncontrolled, nrOnly, guarded);
+    const auto hist = ReadBuffer(history, size, D3D12_RESOURCE_STATE_COMMON);
+    const auto* diag = hist.data() + NR_SKY_OFFSET / 4;
+    float step[2];
+    std::memcpy(step, diag + 5, sizeof step);
+    Check(diag[0] == u.frame && diag[7] == u.frame && diag[1] == 1280 && diag[2] == 1280 &&
+              std::fabs(step[0]) < 0.0001f && step[1] > 0.01f,
+          "sky: %s log tags, coverage %u/4096, input/NR gain steps %.4f/%.4f", f.name, diag[1], step[0], step[1]);
+    auto exactSky = draw(Mode::Scene, 1.0f, 1.8f, false, false);
+    Check(!std::memcmp(exactSky.data() + at(74, 8), s.bytes.data() + at(74, 8), 36 * f.bytes) &&
+              !std::memcmp(exactSky.data() + at(32, 8), s.bytes.data() + at(32, 8), f.bytes),
+          "sky: %s stable sky and wall are bit-exact", f.name);
+    skyLevel = f.linear ? 4.0f : 0.98f;
+    auto sun = draw(Mode::Scene, 1.0f, 0.72f, true, false);
+    Check(!std::memcmp(sun.data() + at(90, 8), s.bytes.data() + at(90, 8), f.bytes),
+          "sky: %s preserves bright original even beyond the shoulder", f.name);
+    skyLevel = 0.32f;
+    u.grade.enabled = true;
+    u.grade.waterSky = 0.32f;
+    u.grade.warmth = -0.07f;
+    u.grade.tint = 0.05f;
+    u.grade.vibrance = -0.20f;
+    u.splitX = 85;
+    const auto originalGrade = draw(Mode::Off, 1.0f, 1.0f, true, true);
+    const auto skyGrade = draw(Mode::Scene, 1.0f, 1.6f, true, true);
+    Check(!std::memcmp(skyGrade.data() + at(78, 8), s.bytes.data() + at(78, 8), f.bytes) &&
+              !std::memcmp(skyGrade.data() + at(96, 8), originalGrade.data() + at(96, 8), f.bytes) &&
+              std::memcmp(skyGrade.data() + at(96, 8), s.bytes.data() + at(96, 8), f.bytes),
+          "sky: %s split keeps original left, user's manual colour exactly once on right", f.name);
+    u.grade = {};
+    u.splitX = 0;
+    inverted = false;
+    for (size_t i = 0; i < 68 * 34; ++i)
+    {
+        const float d = i % 68 >= 38 && i % 68 < 58 ? 1.0f : 0.5f;
+        std::memcpy(db.data() + i * 4, &d, 4);
+    }
+    Upload(z, db, 4, state);
+    Submit();
+    Check(skySwing(Mode::Scene) == 0.0f && skySwing(Mode::Game) == 0.0f,
+          "sky: %s both paths handle standard depth and nonzero subrect", f.name);
+    u.nrSky = true;
+    for (const auto mode : { Mode::Game, Mode::Scene })
+    {
+        const char* label = mode == Mode::Game ? "game" : "adaptive";
+        const auto lit = draw(mode, 1.0f, 1.32f, true, true);
+        const float natural = value(lit, 94) / value(s.bytes, 94);
+        Check(std::fabs(natural - 1.32f) < 0.055f, "sky: %s %s steady NR illumination kept (%.3fx)", f.name, label, natural);
+        const float dim = value(draw(mode, 1.0f, 0.8f, true, true), 90);
+        const float up = value(draw(mode, 1.0f, 1.2f, true, false), 90);
+        const float jump = std::fabs(std::log2(up / dim));
+        const auto snap = draw(mode, 1.0f, 1.2f, true, true);
+        const float resetGain = value(snap, 90) / value(s.bytes, 90);
+        Check(jump < 0.06f && std::fabs(resetGain - 1.2f) < 0.05f,
+              "sky: %s %s rapid step %.4f EV, cut takes new NR light %.3fx", f.name, label, jump, resetGain);
+        const auto darkSky = draw(mode, 1.0f, 1.25f, true, true);
+        skyLevel *= 0.5f;
+        const auto flash = draw(mode, 1.0f, 1.25f, true, false);
+        const float realChange = std::log2(value(darkSky, 90) / value(flash, 90));
+        skyLevel *= 2.0f;
+        Check(std::fabs(realChange - 1.0f) < 0.06f,
+              "sky: %s %s actual one-stop input change passes immediately (%.3f EV)", f.name, label, realChange);
+    }
+    // Two populations of sky pulse in opposite directions. A single exposure ratio cannot
+    // remove that change. The simulated model also moves a cloud pattern by one pixel/frame.
+    fineDetail = bands = true;
+    float low[2] = { 100, 100 }, high[2] = {}, leastContrast = 10.0f;
+    for (unsigned i = 0; i < 48; ++i)
+    {
+        cloudPhase = i & 1;
+        cloudPulse = 0.25f * std::sin(float(i) * (3.14159265f / 8.0f));
+        auto movingSky = draw(Mode::Scene, 1.0f, 1.28f, (i & 1) != 0, i == 0);
+        if (i < 12)
+            continue;
+        for (int k = 0; k < 2; ++k)
+        {
+            const UINT x = k ? 98 : 78;
+            const float v = value(movingSky, x + cloudPhase);
+            low[k] = std::min(low[k], v);
+            high[k] = std::max(high[k], v);
+            leastContrast = std::min(leastContrast, value(movingSky, x + 1 - cloudPhase) / v);
+        }
+    }
+    const float dimSwing = std::log2(high[0] / low[0]), brightSwing = std::log2(high[1] / low[1]);
+    Check(dimSwing < 0.12f && brightSwing < 0.10f && leastContrast > 1.32f,
+          "sky: %s opposing pulses 0.500/0.325 -> %.4f/%.4f EV, moving detail min %.3fx",
+          f.name, dimSwing, brightSwing, leastContrast);
+    fineDetail = bands = false;
+    cloudPulse = 0.0f;
+    cloudPhase = 0;
+    draw(Mode::Scene, 1.0f, 0.85f, true, true);
+    float steady = 0;
+    for (int i = 0; i < 80; ++i)
+        steady = value(draw(Mode::Scene, 1.0f, 1.35f, true, false), 90);
+    Check(std::fabs(steady / value(s.bytes, 90) - 1.35f) < 0.06f,
+          "sky: %s sustained lighting reaches %.3fx after 2 seconds", f.name, steady / value(s.bytes, 90));
+    skyLevel = f.linear ? 16.0f : 1.0f;
+    const auto saturated = draw(Mode::Scene, 1.0f, 0.70f, true, false);
+    const float peak = value(saturated, 90) / value(s.bytes, 90);
+    Check(peak > 0.96f && peak < 1.04f, "sky: %s saturated source peak stable (%.3fx)", f.name, peak);
+    skyLevel = 0.32f;
+    depth = {};
+    const float fallback = skySwing(Mode::Game);
+    Check(std::fabs(fallback) < 0.035f, "sky: %s Game light without depth %.4f EV", f.name, fallback);
+    fineDetail = true;
+    auto textured = draw(Mode::Game, 1.0f, 1.4f, true, true);
+    const float contrast = value(textured, 91) / value(textured, 90);
+    Check(contrast > 1.28f && contrast < 1.55f, "sky: %s Game light keeps added NR texture contrast %.3fx", f.name, contrast);
+    fineDetail = false;
+    skyPulse = false;
+    const float gameShift = swing(Mode::Game, true);
+    const float realShift = swing(Mode::Game, false);
+    Check(gameShift < 0.05f && realShift > 0.44f && lamp,
+          "sky: %s Game light rejects global NR shift %.4f EV, passes real input %.4f EV and lamp", f.name, gameShift, realShift);
+    // A fixed 0.56 EV of NR modelling on a stone, plus a reversible 0.8 EV swing in
+    // its contrast. Dark and bright faces change in opposite directions, leaving the
+    // average almost unchanged. Measure added contrast relative to the game's two faces.
+    rockBands = true;
+    float retained = 0.0f, minRock = 100.0f, maxRock = -100.0f;
+    for (int i = 0; i < 72; ++i)
+    {
+        rockEV = 0.28f + 0.20f * std::sin(float(i) * (3.14159265f / 8.0f));
+        const auto out = draw(Mode::Game, 1.0f, 1.02f, (i & 1) != 0, i == 0);
+        if (i < 24)
+            continue;
+        const float ratio = std::log2(value(out, 56) / value(s.bytes, 56)) -
+                            std::log2(value(out, 40) / value(s.bytes, 40));
+        minRock = std::min(minRock, ratio);
+        maxRock = std::max(maxRock, ratio);
+        retained += ratio / 48.0f;
+    }
+    Check(retained > 0.43f && retained < 0.59f && maxRock - minRock < 0.16f,
+          "contrast: %s opposing rock faces, keep %.3f of 0.560 EV, pulse 0.800 -> %.3f EV",
+          f.name, retained, maxRock - minRock);
+    // The same surface under the new Adaptive path. Texture and steady contrast must
+    // remain even when both sides flicker with opposing signs.
+    retained = 0.0f;
+    minRock = 100.0f;
+    maxRock = -100.0f;
+    for (int i = 0; i < 72; ++i)
+    {
+        rockEV = 0.28f + 0.20f * std::sin(float(i) * (3.14159265f / 8.0f));
+        const auto out = draw(Mode::Scene, 1.0f, 1.02f, (i & 1) != 0, i == 0);
+        if (i < 24)
+            continue;
+        const float ratio = std::log2(value(out, 56) / value(s.bytes, 56)) -
+                            std::log2(value(out, 40) / value(s.bytes, 40));
+        minRock = std::min(minRock, ratio);
+        maxRock = std::max(maxRock, ratio);
+        retained += ratio / 48.0f;
+    }
+    Check(std::fabs(retained - 0.56f) < 0.05f && maxRock - minRock < 0.16f,
+          "regions: %s steady contrast %.3f of 0.560 EV, pulse 0.800 -> %.3f EV",
+          f.name, retained, maxRock - minRock);
+    // Legacy test reference with only fine detail.
+    u.nrContrast = 0.0f;
+    u.nrSky = false;
+    rockEV = 0.28f;
+    const auto old = draw(Mode::Game, 1.0f, 1.02f, true, false);
+    const float left = value(old, 40) / value(s.bytes, 40), right = value(old, 56) / value(s.bytes, 56);
+    Check(std::fabs(std::log2(right / left)) < 0.04f, "contrast: %s zero restores fine-only filtering", f.name);
+    rockBands = false;
+    skyPulse = true;
+    depth = { z, DXGI_FORMAT_R32_FLOAT };
+    Check(skySwing(Mode::Game) == 0.0f, "sky: %s original Game light fallback after live changes", f.name);
+
+    // Combined HDR white-point change, tilt of the sky colour and a split inside the sky.
+    // The NR gain should stay on the right, with grade exactly once, no change on the left.
+    u.nrContrast = 90.0f;
+    u.nrSky = true;
+    u.whiteScale = 2.0f;
+    u.exposure = 31.0f;
+    u.highlightProtection = 66.0f;
+    u.grade.enabled = true;
+    u.grade.waterSky = 0.32f;
+    u.grade.warmth = -0.07f;
+    u.grade.tint = 0.05f;
+    u.grade.vibrance = -0.10f;
+    u.grade.foliage = -0.06f;
+    u.grade.firelight = 0.08f;
+    u.splitX = 85;
+    const auto fullGrade = draw(Mode::Off, 1.0f, 1.3f, false, true);
+    const auto retainedGrade = draw(Mode::Scene, 1.0f, 1.3f, false, true);
+    const auto actual = Decode(f, retainedGrade.data() + at(98, 8));
+    const auto expected = Decode(f, fullGrade.data() + at(98, 8));
+    const float difference = std::max({ std::fabs(actual.r - expected.r), std::fabs(actual.g - expected.g),
+                                        std::fabs(actual.b - expected.b) });
+    Check(!std::memcmp(retainedGrade.data() + at(0, 8), s.bytes.data() + at(0, 8), 83 * f.bytes) &&
+              difference < WhiteOf(u) * 0.012f && actual.a == expected.a,
+          "sky: %s retains graded NR lighting with split, RGB error / white %.5f", f.name, difference / WhiteOf(u));
+    // Lose the sky for one frame. Its first reappearance should not inherit the correction
+    // from an earlier view, even without an explicit camera reset.
+    draw(Mode::Scene, 1.0f, 0.9f, true, false);
+    depth = {};
+    draw(Mode::Scene, 1.0f, 0.9f, true, false);
+    depth = { z, DXGI_FORMAT_R32_FLOAT };
+    const auto returned = draw(Mode::Scene, 1.0f, 1.3f, false, false);
+    Check(!std::memcmp(returned.data() + at(98, 8), retainedGrade.data() + at(98, 8), f.bytes),
+          "sky: %s reacquisition discards earlier exposure", f.name);
+    z->Release();
+    mv->Release();
+    history->Release();
+    Drop(s);
+}
+
+// A stable wall with different NR illumination on each side. Symmetric, opposite pulses
+// leave the global histogram almost stationary. Compare against actual unfiltered NR+ pixels.
+void TestRegionalLighting(const Format& f)
+{
+    using ref::F3;
+    Setup u;
+    u.outputMode = OutputMode::PurePlus;
+    u.stability = ExposureStability::Scene;
+    u.linear = f.linear;
+    u.useExposure = f.linear;
+    u.whiteScale = 2.0f;
+    u.exposure = 24.0f;
+    u.highlightProtection = 65.0f;
+    constexpr UINT w = 512, h = 64;
+    constexpr float pi = 3.14159265f;
+    const float value = f.linear ? WhiteOf(u) * 0.028f : ref::SrgbEncode1(0.085f);
+    Scene s = MakeSceneOf(f, w, h, 4, [&](UINT, UINT) { return Pixel { value, value, value, 0.75f }; });
+    const auto proxy = DecodeAll(kHalf, EncodeAndReadProxy(s, u));
+    constexpr UINT64 size = NR_STABILITY_BYTES;
+    auto* history = MakeBuffer(size, D3D12_HEAP_TYPE_DEFAULT);
+    constexpr auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    auto* depth = MakeTexture(DXGI_FORMAT_R32_FLOAT, w / 2, h / 2, srv);
+    auto* motion = MakeTexture(DXGI_FORMAT_R32G32_FLOAT, w / 2, h / 2, srv);
+    auto guides = [&](float movement, float z) {
+        std::vector<uint8_t> depths(w * h), flow(2 * w * h);
+        const float vector = movement / float(w);
+        for (UINT i = 0; i < w * h / 4; ++i)
+        {
+            std::memcpy(depths.data() + 4 * i, &z, 4);
+            std::memcpy(flow.data() + 8 * i, &vector, 4);
+        }
+        Upload(depth, depths, 4, srv);
+        Upload(motion, flow, 8, srv);
+        Submit();
+    };
+    guides(0, 0.5f);
+    bool pan = false;
+    float dt = 0.025f;
+    auto draw = [&](float pulse, bool restart, bool active = true, float phase = 0.0f) {
+        ++u.frame;
+        auto model = proxy;
+        for (UINT x = 0; x < w; ++x)
+        {
+            const float stationary = x < 160 ? 0.46f + pulse : x >= 352 ? -0.39f - pulse : 0.12f;
+            const float moving = 0.55f * std::sin(2.0f * pi * (x + phase) / float(w));
+            const float ev = (pan ? moving + pulse : stationary) + ((x & 1) ? 0.11f : -0.11f);
+            const F3 colour = ref::SrgbDecode(Rgb(proxy[x])) * std::exp2(ev);
+            const Pixel p = WithAlpha(ref::SrgbEncode(colour), 1);
+            for (UINT y = 0; y < h; ++y)
+                model[x + y * w] = p;
+        }
+        const auto data = Encode(model);
+        if (!active)
+            return RunComposite(s, u, data);
+        Reset(s, u);
+        RecordEncode(s, u);
+        Upload(s.model, data, 8, srv);
+        Barrier(s.proxy, uav, srv);
+        Barrier(history, D3D12_RESOURCE_STATE_COMMON, uav);
+        const unsigned table = Table({ depth, DXGI_FORMAT_R32_FLOAT }, { s.model, kHalf.dxgi },
+                                     { s.proxy, kHalf.dxgi }, ExposureView(s, u), OutputView(s), history, size,
+                                     { motion, DXGI_FORMAT_R32G32_FLOAT });
+        NrConstants c = Constants(s, u, NR_STATS_STABILIZE);
+        c.flags |= NR_FLAG_STABILIZE | NR_FLAG_STABLE_SCENE | NR_FLAG_STABLE_DEPTH |
+                   NR_FLAG_STABLE_MOTION | NR_FLAG_DEPTH_INVERTED;
+        c.guideWidth = c.outWidth = w / 2;
+        c.guideHeight = c.outHeight = h / 2;
+        c.stepX = c.stepY = 1.0f;
+        c.seconds = restart ? 0.0f : dt;
+        DispatchLighting(s, history, table, c);
+        Barrier(history, uav, D3D12_RESOURCE_STATE_COMMON);
+        Barrier(s.proxy, srv, uav);
+        return Read(s.output, f.bytes, uav);
+    };
+    const auto ev = [&](const std::vector<uint8_t>& data, UINT x) {
+        const auto index = (size_t(s.baseY + 27) * s.textureWidth + x + s.baseX) * f.bytes;
+        const float code = Decode(f, data.data() + index).r;
+        return std::log2(f.linear ? code : ref::SrgbDecode1(code));
+    };
+    const auto reference = draw(0, true, false);
+    auto stable = draw(0, true);
+    for (int i = 0; i < 5; ++i)
+        stable = draw(0, false);
+    Check(stable == reference && ev(stable, 64) - ev(stable, 448) > 0.80f,
+          "regions: %s static 0.85 EV lighting gradient and fine detail bit-exact", f.name);
+    float lo = 10, hi = -10, lo2 = 10, hi2 = -10, average = 0, center = 0, detail = 0;
+    for (int i = 0; i < 80; ++i)
+    {
+        const auto out = draw(0.30f * std::sin(i * pi / 8), i == 0);
+        if (i < 32)
+            continue;
+        const float a = ev(out, 64) - ev(reference, 64), b = ev(out, 448) - ev(reference, 448);
+        lo = std::min(lo, a);
+        hi = std::max(hi, a);
+        lo2 = std::min(lo2, b);
+        hi2 = std::max(hi2, b);
+        average += (ev(out, 64) - ev(out, 448)) / 48;
+        center = std::max(center, std::fabs(ev(out, 256) - ev(reference, 256)));
+        detail = std::max(detail, std::fabs(ev(out, 65) - ev(out, 64) - 0.22f));
+    }
+    Check(hi - lo < 0.12f && hi2 - lo2 < 0.12f && std::fabs(average - 0.85f) < 0.05f &&
+              center < 0.035f && detail < 0.055f,
+          "regions: %s opposite 0.600 EV -> %.4f/%.4f, steady %.4f of 0.850, center %.4f, texture error %.4f EV",
+          f.name, hi - lo, hi2 - lo2, average, center, detail);
+    draw(0.30f, false);
+    const auto stats = ReadBuffer(history, size, D3D12_RESOURCE_STATE_COMMON);
+    const auto* diag = stats.data() + NR_REGION_DIAG / 4;
+    Check(diag[-1] == u.frame && diag[0] == 8 && diag[1] == 8 && diag[2] >= 4 && diag[3] > 512,
+          "regions: %s tagged diagnostics, valid %u tracked %u active %u peak %.3f EV",
+          f.name, diag[0], diag[1], diag[2], double(diag[3]) / 4096.0);
+    guides(0, 0.10f);
+    Check(draw(0, false) == reference, "regions: %s disocclusion rejects the old wall", f.name);
+    draw(0.45f, false);
+    u.frame += 3;
+    Check(draw(0, false) == reference, "regions: %s skipped frame discards bank", f.name);
+    draw(-0.45f, false);
+    Check(draw(0, true) == reference, "regions: %s explicit cut restarts on current lighting", f.name);
+    const auto transient = draw(0.45f, false);
+    const float impulse = std::fabs(ev(transient, 64) - ev(reference, 64));
+    for (int i = 0; i < 12; ++i)
+        stable = draw(0.45f, false);
+    const float held = ev(stable, 64) - ev(reference, 64);
+    Check(impulse < 0.10f && std::fabs(held - 0.45f) < 0.045f,
+          "regions: %s 0.45 EV step, first frame %.4f EV, held 325 ms %.4f EV", f.name, impulse, held);
+    float ramp = 0;
+    for (int i = 0; i < 32; ++i)
+    {
+        const float rise = 0.006f * i;
+        const auto out = draw(rise, !i);
+        ramp = std::max(ramp, std::fabs(ev(out, 64) - ev(reference, 64) - rise));
+    }
+    Check(ramp < 0.045f, "regions: %s slow lighting ramp max error %.4f EV", f.name, ramp);
+    pan = true;
+    guides(8.0f, 0.1f);
+    float worst = 0;
+    for (int i = 0; i < 24; ++i)
+    {
+        const auto moved = draw(0, !i, true, i * 8.0f);
+        for (UINT x = 96; x < w - 96; x += 16)
+        {
+            const float delta = ev(moved, x) - ev(reference, 256) + 0.12f;
+            const float expected = 0.55f * std::sin(2.0f * pi * (x + i * 8.0f) / float(w));
+            worst = std::max(worst, std::fabs(delta - expected));
+        }
+    }
+    Check(worst < 0.065f, "regions: %s camera pan, worst error %.4f EV", f.name, worst);
+    float combined = 0.0f;
+    for (int i = 0; i < 48; ++i)
+    {
+        const auto out = draw(0.30f * std::sin(i * pi / 8), !i, true, i * 8.0f);
+        if (i < 16)
+            continue;
+        const float delta = ev(out, 160) - ev(reference, 256) + 0.12f;
+        const float expected = 0.55f * std::sin(2.0f * pi * (160 + i * 8.0f) / float(w));
+        combined = std::max(combined, std::fabs(delta - expected));
+    }
+    Check(combined < 0.11f, "regions: %s pan plus +/-0.30 EV oscillation, max error %.4f EV",
+          f.name, combined);
+    motion->Release();
+    depth->Release();
+    history->Release();
+    Drop(s);
+}
+
+// Recreate the low midtones and 3:2 output-to-guidance ratio of a dawn scene. The game
+// light moves in the foreground. The sky, two overlapping distance layers and the ground
+// have known independent NR gains. Read the actual composited HDR pixels, not meter state.
+void TestDawn()
+{
+    constexpr UINT w = 288, h = 144, gw = 192, gh = 96;
+    constexpr auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    constexpr UINT64 bytes = NR_STABILITY_BYTES;
+    Setup u;
+    u.outputMode = OutputMode::PurePlus;
+    u.stability = ExposureStability::Scene;
+    u.whiteScale = 2.0f;
+    u.useExposure = true;
+    u.exposure = 24.0f;
+    u.highlightProtection = 70;
+    Scene s = MakeSceneOf(kHalf, w, h, 4, [](UINT, UINT) { return Pixel{0, 0, 0, 0.75f}; });
+    auto* history = MakeBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT);
+    auto* z = MakeTexture(DXGI_FORMAT_R32_FLOAT, gw + 4, gh + 2, srv);
+    auto* mv = MakeTexture(DXGI_FORMAT_R32G32_FLOAT, gw + 4, gh + 2, srv);
+    std::vector<uint8_t> db((gw + 4) * (gh + 2) * 4), mb((gw + 4) * (gh + 2) * 8);
+    std::vector<uint8_t> model(w * h * 8);
+    const auto offset = [&](UINT x, UINT y) { return (size_t(s.baseY + y) * s.textureWidth + x + s.baseX) * 8; };
+    // Sky, a thin far ridge with gaps between trees, vegetation, and foreground.
+    UINT phase = 0;
+    bool pan = false;
+    auto layer = [&](UINT x, UINT y) -> UINT {
+        x += phase;
+        if (y < 16) return 0;
+        if (y >= 62) return 3;
+        if (y < 28 || (y < 52 && (x % 16) >= 10)) return 1;
+        return 2;
+    };
+    bool reversed = true, hasMotion = true;
+    unsigned depthMode = 0;
+    bool ambiguous = false;
+    auto guides = [&]() {
+        const float depths[] = {0.0f, 0.00016f, 0.0035f, 0.085f};
+        for (UINT y = 0; y < gh; ++y)
+            for (UINT x = 0; x < gw; ++x)
+            {
+                const float d = depths[layer(x, y)];
+                const float vx = pan ? 1.0f / float(gw) : 0.0f;
+                std::memcpy(mb.data() + (size_t(y + 1) * (gw + 4) + x + 2) * 8, &vx, 4);
+                // Negative view-space distances are legal. Put the foreground exactly
+                // at 1, which must never be taken for a cleared forward-Z sky.
+                const float viewZ[] = { -65536.0f, -4096.0f, -38.0f, 1.0f };
+                const float v = ambiguous ? 0.5f : depthMode == NR_FLAG_LINEAR_DEPTH ? viewZ[layer(x, y)] :
+                                reversed ? d : 1.0f - d;
+                std::memcpy(db.data() + (size_t(y + 1) * (gw + 4) + x + 2) * 4, &v, 4);
+            }
+        Upload(z, db, 4, srv);
+        Upload(mv, mb, 8, srv);
+        Submit();
+    };
+    guides();
+    const float mainGain[] = {0.22f, 0.38f, -0.27f, 0.13f};
+    bool hasDepth = true, unchanged = false;
+    float dt = 1.0f / 38.0f;
+    auto draw = [&](float lamp, float pulse, float white, bool restart) {
+        ++u.frame;
+        u.exposure = 24.0f * std::exp2(white);
+        uint8_t sourceCodes[4][2][8], outputCodes[4][2][8];
+        for (unsigned k = 0; k < 4; ++k)
+            for (unsigned tex = 0; tex < 2; ++tex)
+            {
+                const float level = k == 0 ? -2.0f : -7.45f + (tex ? 0.11f : -0.11f) + (k == 3 ? lamp : 0.0f);
+                const float v = (2.0f / 24.0f) * std::exp2(level);
+                Encode(kHalf, {v, v, v, 0.75f}, sourceCodes[k][tex]);
+                const float add = k == 1 ? pulse : k == 2 ? -pulse : 0.0f;
+                const float gain = unchanged ? 0.0f : mainGain[k] + add;
+                const float m = ref::SrgbEncode1(v * std::exp2(gain) / WhiteOf(u));
+                Encode(kHalf, {m, m, m, 1}, outputCodes[k][tex]);
+            }
+        for (UINT y = 0; y < h; ++y)
+            for (UINT x = 0; x < w; ++x)
+            {
+                const auto k = layer((2*x + 1) * gw / (2*w), (2*y + 1) * gh / (2*h));
+                std::memcpy(s.bytes.data() + offset(x, y), sourceCodes[k][x & 1], 8);
+                std::memcpy(model.data() + (size_t(y) * w + x) * 8, outputCodes[k][x & 1], 8);
+            }
+        if (unchanged)
+            model = EncodeAndReadProxy(s, u);
+        Reset(s, u);
+        RecordEncode(s, u);
+        Upload(s.model, model, 8, srv);
+        Barrier(s.proxy, uav, srv);
+        Barrier(history, D3D12_RESOURCE_STATE_COMMON, uav);
+        const View depth = hasDepth ? View{z, DXGI_FORMAT_R32_FLOAT} : View{};
+        const unsigned table = Table(depth, {s.model, kHalf.dxgi}, {s.proxy, kHalf.dxgi}, ExposureView(s, u),
+                                     OutputView(s), history, bytes, hasMotion ? View{mv, DXGI_FORMAT_R32G32_FLOAT} : View{});
+        auto c = Constants(s, u, NR_STATS_STABILIZE);
+        c.flags |= NR_FLAG_STABILIZE | NR_FLAG_STABLE_SCENE | depthMode;
+        if (depthMode) c.flags &= ~NR_FLAG_NR_SKY;
+        if (hasMotion) c.flags |= NR_FLAG_STABLE_MOTION;
+        if (hasDepth) c.flags |= NR_FLAG_STABLE_DEPTH;
+        if (reversed && !depthMode) c.flags |= NR_FLAG_DEPTH_INVERTED;
+        c.guideWidth = c.outWidth = gw;
+        c.guideHeight = c.outHeight = gh;
+        c.motionBaseX = c.depthBaseX = 2;
+        c.motionBaseY = c.depthBaseY = 1;
+        c.stepX = 1;
+        c.stepY = -1;
+        c.seconds = restart ? 0.0f : dt;
+        DispatchLighting(s, history, table, c);
+        Barrier(history, uav, D3D12_RESOURCE_STATE_COMMON);
+        Barrier(s.proxy, srv, uav);
+        return Read(s.output, 8, uav);
+    };
+    const UINT xs[] = {100, 100, 100, 100, 114, 101}, ys[] = {8, 34, 60, 120, 60, 60};
+    const auto gain = [&](const std::vector<uint8_t>& pixels, UINT i) {
+        const auto n = offset(xs[i], ys[i]);
+        return std::log2(Decode(kHalf, pixels.data() + n).r / Decode(kHalf, s.bytes.data() + n).r);
+    };
+    unchanged = true;
+    draw(0, 0, 0, true);
+    const auto identity = draw(0.85f, 0, 0, false);
+    Check(identity == s.bytes, "dawn: identity NR with lamp, remote shift %.4f EV", gain(identity, 1));
+    unchanged = false;
+    auto run = [&](const char* name, float lampEV, float pulseEV, float whiteEV) {
+        float maximum[6] = {}, mean[6] = {};
+        float textureError = 0.0f;
+        for (int i = 0; i < 64; ++i)
+        {
+            const float wave = std::sin(6.283185307f * i / 16.0f);
+            const auto out = draw(lampEV * wave, pulseEV * wave, whiteEV * wave, i == 0);
+            if (i < 16) continue;
+            for (UINT j = 0; j < 6; ++j)
+            {
+                const float d = gain(out, j);
+                maximum[j] = std::max(maximum[j], std::fabs(d - mainGain[j == 4 ? 1 : j == 5 ? 2 : j]));
+                mean[j] += d / 48.0f;
+            }
+            textureError = std::max(textureError, std::fabs(gain(out, 2) - gain(out, 5)));
+        }
+        const float limit = pulseEV > 0 ? 0.082f : 0.018f;
+        Check(maximum[1] < limit && maximum[2] < limit && maximum[4] < limit && maximum[0] < 0.018f &&
+                  maximum[3] < 0.035f && textureError < 0.02f,
+              "dawn: %s peak errors sky %.4f, ridge %.4f, trees %.4f, ground %.4f, gaps %.4f, detail %.4f EV",
+              name, maximum[0], maximum[1], maximum[2], maximum[3], maximum[4], textureError);
+        Check(std::fabs(mean[1] - 0.38f) < 0.03f && std::fabs(mean[2] + 0.27f) < 0.03f,
+              "dawn: %s retained %.4f / %.4f EV of steady +0.38 / -0.27 EV", name, mean[1], mean[2]);
+    };
+    run("lamp only", 0.75f, 0, 0);
+    run("white point", 0, 0, 0.20f);
+    run("opposing depths", 0, 0.22f, 0);
+    run("dawn combined", 0.75f, 0.22f, 0.16f);
+    const auto stats = ReadBuffer(history, bytes, D3D12_RESOURCE_STATE_COMMON);
+    const auto* cells = stats.data() + NR_REGION_DIAG / 4;
+    const auto* layers = stats.data() + NR_LAYER_DIAG / 4;
+    Check(cells[0] > 0 && layers[0] > cells[0] && layers[1] >= layers[2] && layers[1] <= layers[0] &&
+              layers[2] >= 2 && layers[3] > 0 && layers[3] <= cells[0],
+          "dawn: %u cells, %u valid / %u tracked / %u active bands, %u mixed cells",
+          cells[0], layers[0], layers[1], layers[2], layers[3]);
+
+    // One guide texel per frame. Include the half-texel ties at a 3:2 resolution ratio
+    // and check every crossing of a branch silhouette, not only the centres of the gaps.
+    pan = true;
+    float edgeError = 0, interiorError = 0;
+    unsigned edges = 0;
+    for (UINT i = 0; i < 64; ++i)
+    {
+        phase = i % 16;
+        guides();
+        const float wave = std::sin(6.283185307f * i / 16.0f);
+        const auto out = draw(0.75f * wave, 0.22f * wave, 0.16f * wave, i == 0);
+        if (i < 16) continue;
+        auto surface = [&](UINT x) { return layer((2*x + 1) * gw / (2*w), 40); };
+        for (UINT x = 32; x < w - 32; ++x)
+        {
+            const auto n = offset(x, 60);
+            const float ev = std::log2(Decode(kHalf, out.data() + n).r / Decode(kHalf, s.bytes.data() + n).r);
+            const float error = std::fabs(ev - mainGain[surface(x)]);
+            if (surface(x) != surface(x-1) || surface(x) != surface(x+1))
+            {
+                edgeError = std::max(edgeError, error);
+                ++edges;
+            }
+            else
+                interiorError = std::max(interiorError, error);
+        }
+    }
+    Check(edges > 1000 && edgeError < 0.082f && interiorError < 0.082f,
+          "dawn: moving foliage over ridge, %u edge samples, edge error %.4f, interior %.4f EV",
+          edges, edgeError, interiorError);
+    phase = 0;
+    pan = false;
+    reversed = false;
+    guides();
+    run("standard depth", 0.50f, 0.22f, 0.12f);
+    hasDepth = false;
+    run("no depth stable NR", 0.75f, 0, 0.16f);
+    hasMotion = false;
+    run("regions alone", 0.75f, 0, 0.16f);
+    hasDepth = true;
+    run("no motion scale", 0.50f, 0.22f, 0.12f);
+    depthMode = NR_FLAG_LINEAR_DEPTH;
+    guides();
+    run("linear view depth", 0.75f, 0.22f, 0.16f);
+    const auto hint = [&](UINT expected, bool restart) {
+        const auto data = ReadBuffer(history, bytes, D3D12_RESOURCE_STATE_COMMON);
+        return data[NR_DEPTH_HINT / 4] == expected && data[NR_DEPTH_HINT / 4 + 1] == u.frame &&
+               (!restart || data[NR_LAYER_DIAG / 4 + 1] == 0);
+    };
+    Check(hint(0, false), "dawn: linear depth never elects a device endpoint");
+    depthMode = NR_FLAG_RELATIVE_DEPTH;
+    guides();
+    run("unknown forward direction", 0.75f, 0.22f, 0.16f);
+    Check(hint(1, false), "dawn: dense high end gets full layer resolution");
+    reversed = true;
+    guides();
+    draw(0, 0, 0, false);
+    Check(hint(2, true), "dawn: opposite depth distribution discards incompatible history without a game reset");
+    run("unknown reverse direction", 0.75f, 0.22f, 0.16f);
+    Check(hint(2, false), "dawn: dense low end gets full layer resolution");
+    ambiguous = true;
+    guides();
+    draw(0, 0, 0, false);
+    Check(hint(0, true), "dawn: an ambiguous distribution returns to symmetric layers without stale history");
+    ambiguous = false;
+    depthMode = 0;
+    hasMotion = true;
+    guides();
+    run("recovered inputs", 0.75f, 0.22f, 0.16f);
+    mv->Release();
+    z->Release();
+    history->Release();
+    Drop(s);
+}
+
+// Exercise the last cell, both banks and vertical interpolation at the game's 4K output size.
+// Alternating quadrants brighten and dim together while the central patch stays fixed.
+void TestRegionalGrid()
+{
+    constexpr UINT w = 3840, h = 2160;
+    constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    constexpr auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr UINT64 bytes = NR_STABILITY_BYTES;
+    Setup u;
+    u.outputMode = OutputMode::PurePlus;
+    u.stability = ExposureStability::Scene;
+    u.whiteScale = 1.0f;
+    u.highlightProtection = 65.0f;
+    Scene s = MakeSceneOf(kHalf, w, h, 4, [](UINT, UINT) { return Pixel{ 0.03125f, 0.03125f, 0.03125f, 0.75f }; });
+    auto* history = MakeBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT);
+    std::vector<uint8_t> model(size_t(w) * h * 8);
+    auto render = [&](float flash, bool first) {
+        ++u.frame;
+        uint8_t levels[5][8];
+        for (unsigned i = 0; i < 5; ++i)
+        {
+            const float fixed = 0.10f * (float(i) - 2.0f);
+            const float swing = i == 4 ? 0.0f : (i == 0 || i == 3) ? flash : -flash;
+            const float c = ref::SrgbEncode1(0.03125f * std::exp2(fixed + swing));
+            Encode(kHalf, { c, c, c, 1.0f }, levels[i]);
+        }
+        for (UINT y = 0; y < h; ++y)
+            for (UINT x = 0; x < w; ++x)
+            {
+                const bool center = x >= w * 3 / 8 && x < w * 5 / 8 && y >= h / 3 && y < h * 2 / 3;
+                const UINT index = center ? 4 : (y >= h / 2 ? 2u : 0u) + (x >= w / 2 ? 1u : 0u);
+                std::memcpy(model.data() + 8 * (size_t(y) * w + x), levels[index], 8);
+            }
+        Reset(s, u);
+        RecordEncode(s, u);
+        Upload(s.model, model, 8, srv);
+        Barrier(s.proxy, uav, srv);
+        Barrier(history, D3D12_RESOURCE_STATE_COMMON, uav);
+        const auto table = Table({}, {s.model, kHalf.dxgi}, {s.proxy, kHalf.dxgi}, {}, OutputView(s), history, bytes);
+        auto c = Constants(s, u, NR_STATS_STABILIZE);
+        c.flags |= NR_FLAG_STABILIZE | NR_FLAG_STABLE_SCENE;
+        c.seconds = first ? 0.0f : 1.0f / 60.0f;
+        DispatchLighting(s, history, table, c);
+        Barrier(history, uav, D3D12_RESOURCE_STATE_COMMON);
+        Barrier(s.proxy, srv, uav);
+        return Read(s.output, kHalf.bytes, uav);
+    };
+    const auto base = render(0, true);
+    float worst = 0.0f, center = 0.0f;
+    for (float delta : { 0.375f, -0.375f })
+    {
+        const auto out = render(delta, false);
+        auto error = [&](UINT x, UINT y) {
+            const auto offset = (size_t(y + s.baseY) * s.textureWidth + x + s.baseX) * kHalf.bytes;
+            return std::fabs(std::log2(Decode(kHalf, out.data() + offset).r / Decode(kHalf, base.data() + offset).r));
+        };
+        for (UINT y : { 0u, h - 1 })
+            for (UINT x : { 0u, w - 1 })
+                worst = std::max(worst, error(x, y));
+        center = std::max(center, error(w / 2, h / 2));
+    }
+    const auto data = ReadBuffer(history, bytes, D3D12_RESOURCE_STATE_COMMON);
+    const auto* diag = data.data() + NR_REGION_DIAG / 4;
+    Check(diag[0] == 240 && diag[1] == 240 && diag[2] >= 180 && diag[2] < 240 &&
+              worst < 0.055f && center < 0.005f,
+          "regions: 3840x2160 FP16, %u/240 tracked, +/-0.375 EV -> corner error %.4f, center %.4f EV",
+          diag[1], worst, center);
+    history->Release();
+    Drop(s);
+}
+
+// Measure the amplitude of NR shading at several scales on a 3840-wide strip. Interleave
+// high, medium and low spatial frequencies on the same surface while changing the common
+// log gain by half a stop. Exclude neither tile edges nor the first/last column.
+void TestGameContrast(const Format& f)
+{
+    using ref::F3;
+    constexpr UINT w = 3840, h = 67;
+    constexpr unsigned periods[] = { 8, 16, 32, 64, 128, 256 };
+    constexpr size_t count = sizeof periods / sizeof periods[0];
+    constexpr float amplitude = 0.12f;
+    Setup u;
+    u.outputMode = OutputMode::PurePlus;
+    u.stability = ExposureStability::Game;
+    u.linear = f.linear;
+    u.useExposure = f.linear;
+    u.whiteScale = 2.0f;
+    u.exposure = 24.0f;
+    u.highlightProtection = 66.0f;
+    const float v = f.linear ? WhiteOf(u) * 0.012f : ref::SrgbEncode1(0.09f);
+    Scene s = MakeSceneOf(f, w, h, 4, [&](UINT, UINT) { return Pixel { v, v, v, 0.75f }; });
+    const auto proxy = EncodeAndReadProxy(s, u);
+    const auto original = DecodeAll(kHalf, proxy);
+    const UINT64 size = NR_S_WORDS * 4;
+    auto* history = MakeBuffer(size, D3D12_HEAP_TYPE_DEFAULT);
+    auto tone = [&](unsigned x, unsigned i) {
+        return std::sin(6.283185307179586 * (x + 0.5) / periods[i]);
+    };
+    auto render = [&](float setting, float commonEV, unsigned shift) {
+        ++u.frame;
+        u.nrContrast = setting;
+        auto model = original;
+        for (unsigned x = 0; x < w; ++x)
+        {
+            double ev = commonEV;
+            for (unsigned i = 0; i < count; ++i)
+                ev += amplitude * tone(x + shift, i);
+            const F3 p = ref::SrgbDecode(Rgb(original[x]));
+            const Pixel pixel = WithAlpha(ref::SrgbEncode(p * float(std::exp2(ev))), 1.0f);
+            for (unsigned y = 0; y < h; ++y)
+                model[y * w + x] = pixel;
+        }
+        Reset(s, u);
+        RecordEncode(s, u);
+        Upload(s.model, Encode(model), 8, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        Barrier(s.proxy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        Barrier(history, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const unsigned table = Table({}, { s.model, kHalf.dxgi }, { s.proxy, kHalf.dxgi }, ExposureView(s, u),
+                                     OutputView(s), history, size);
+        NrConstants c = Constants(s, u, NR_STATS_STABILIZE);
+        c.flags |= NR_FLAG_STABILIZE;
+        c.seconds = 0.0f;
+        DispatchLighting(s, history, table, c);
+        Barrier(history, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        Barrier(s.proxy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const auto out = Read(s.output, f.bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        std::vector<double> result(w);
+        const float base = f.linear ? s.Frame(0, 0).r : ref::SrgbDecode1(s.Frame(0, 0).r);
+        for (unsigned x = 0; x < w; ++x)
+        {
+            const auto offset = (size_t(s.baseY + 30) * s.textureWidth + s.baseX + x) * f.bytes;
+            const float code = Decode(f, out.data() + offset).r;
+            result[x] = std::log2((f.linear ? code : ref::SrgbDecode1(code)) / base);
+        }
+        return result;
+    };
+    auto response = [&](const std::vector<double>& frame, unsigned i) {
+        double sum = 0;
+        for (unsigned x = 0; x < w; ++x)
+            sum += frame[x] * tone(x, i);
+        return sum * 2 / w / amplitude;
+    };
+    auto old = render(0, -0.25f, 0);
+    auto mid = render(50, -0.25f, 0);
+    auto normal = render(90, -0.25f, 0);
+    auto high = render(100, -0.25f, 0);
+    auto pulse = render(90, 0.25f, 0);
+    auto pan = render(90, 0.25f, 13);
+    for (unsigned i = 0; i < count; ++i)
+    {
+        const double a = response(old, i), b = response(mid, i), c = response(normal, i), d = response(high, i);
+        Check(a < b && b < c && c < d && c > 0.77 && d > 0.84 && d < 1.10,
+              "contrast: %s %3u px, 0/50/90/100 percent settings retain %.1f/%.1f/%.1f/%.1f percent",
+              f.name, periods[i], a * 100, b * 100, c * 100, d * 100);
+    }
+    double flicker = 0.0, motion = 0.0;
+    for (unsigned x = 0; x < w; ++x)
+    {
+        const double flash = pulse[x] - normal[x];
+        const double move = pan[x] - normal[(x + 13) % w];
+        flicker += flash * flash;
+        motion += move * move;
+    }
+    flicker = std::sqrt(flicker / w);
+    motion = std::sqrt(motion / w);
+    Check(flicker < 0.031 && motion < 0.038,
+          "contrast: %s 3840-wide RMS EV for 0.5 EV pulse %.5f, pulse+13px pan %.5f", f.name, flicker, motion);
+    history->Release();
+    Drop(s);
+}
+
+// The patch must be a sample of the same roll-off as an actual new highlight. It must never enter
+// the model input. Measure an 8x8 area at the centre of the sun and another in the empty corner so
+// that the spatial dither is included at its true average level.
+void TestHighlightPatch(const Format& f)
+{
+    using ref::F3;
+    Scene s = MakeSceneOf(f, 400, 320, 4, [](UINT, UINT) { return Pixel { 0.15f, 0.20f, 0.10f, 0.75f }; });
+    Setup u;
+    u.outputMode = OutputMode::PurePlus;
+    u.linear = f.linear;
+    u.whiteScale = f.linear ? 4.0f : 1.0f;
+    u.useExposure = f.linear;
+    u.exposure = 2.0f;
+    u.knobs.shoulder = 0.65f;
+    const auto proxy = EncodeAndReadProxy(s, u);
+    u.highlightTest = true;
+    Check(EncodeAndReadProxy(s, u) == proxy, "highlight patch: %s never enters the model input", f.name);
+    const auto at = [&](UINT x, UINT y) { return (size_t(s.baseY + y) * s.textureWidth + s.baseX + x) * f.bytes; };
+    const auto sample = [&](const auto& image, UINT x, UINT y) {
+        return Decode(f, image.data() + at(x, y));
+    };
+    const auto average = [&](const auto& image, UINT x, UINT y) {
+        double total = 0.0;
+        for (UINT i = 0; i < 8; ++i)
+            for (UINT j = 0; j < 8; ++j)
+            {
+                const Pixel p = sample(image, x + i, y + j);
+                total += f.linear ? p.r / WhiteOf(u) : ref::SrgbDecode1(p.r);
+            }
+        return float(total / 64.0);
+    };
+    const auto reference = RunComposite(s, u, proxy);
+    // Rectangle [304, 368) x [128, 192) inside the output subrect, centred at (336,160).
+    bool outside = true, neutral = true;
+    for (UINT ty = 0; ty < s.textureHeight; ++ty)
+        for (UINT tx = 0; tx < s.textureWidth; ++tx)
+        {
+            const size_t off = (size_t(ty) * s.textureWidth + tx) * f.bytes;
+            if (tx - s.baseX - 304 >= 64 || ty - s.baseY - 128 >= 64)
+                outside &= !std::memcmp(reference.data() + off, s.bytes.data() + off, f.bytes);
+            else
+            {
+                const Pixel p = Decode(f, reference.data() + off);
+                neutral &= Finite(p) && p.r == p.g && p.g == p.b && p.a == s.texture[off / f.bytes].a;
+            }
+        }
+    Check(outside && neutral, "highlight patch: %s neutral RGB, alpha and every outside pixel untouched", f.name);
+    u.grade.tint = 0.2f;
+    u.grade.warmth = -0.15f;
+    u.grade.foliage = 0.8f;
+    u.splitX = 200;
+    const auto graded = RunComposite(s, u, proxy);
+    bool match = true;
+    for (UINT y = 128; y < 192; ++y)
+        match &= !std::memcmp(graded.data() + at(304, y), reference.data() + at(304, y), 64 * f.bytes);
+    Check(match && !std::memcmp(graded.data() + at(0, 160), s.bytes.data() + at(0, 160), 198 * f.bytes) &&
+              std::memcmp(graded.data() + at(240, 160), s.bytes.data() + at(240, 160), f.bytes) != 0,
+          "highlight patch: %s bypasses manual grade, split and left side preserved", f.name);
+    u.grade = {};
+    u.splitX = 0;
+    const auto model = Encode(MakeModel(DecodeAll(kHalf, proxy), [&](F3, size_t i) {
+        const bool sun = i % s.width < 200;
+        const float m = f.linear ? ref::Shoulder(sun ? 4.0f : 8.0f, u.knobs.shoulder) : (sun ? 0.95f : 1.0f);
+        return F3 { m, m, m };
+    }));
+    float prev = 100.0f;
+    bool decreasing = true;
+    for (float percent : { 0.0f, 50.0f, 80.0f, 100.0f })
+    {
+        u.highlightProtection = percent;
+        const auto samples = RunComposite(s, u, model);
+        const float sun = average(samples, 332, 156);
+        const float field = average(samples, 352, 176);
+        const float delta = field - sun;
+        decreasing &= delta >= 0.0f && delta < prev;
+        prev = delta;
+        const float tol = f.linear ? 0.045f : 0.006f;
+        const float knee = f.linear ? 2.0f : 0.8f;
+        const float room = f.linear ? 2.0f : 0.6f;
+        const auto expected = [&](float value) {
+            const float slope = percent / std::max(1.0f, 100.0f - percent);
+            return knee + (value - knee) / (1.0f + slope * (value - knee) / room);
+        };
+        Check(std::fabs(sun - expected(f.linear ? 4.0f : 0.95f)) < tol &&
+                  std::fabs(field - expected(f.linear ? 8.0f : 1.0f)) < tol &&
+                  std::fabs(sun - average(samples, 80, 120)) < (f.linear ? 0.035f * sun : tol) &&
+                  std::fabs(field - average(samples, 240, 120)) < (f.linear ? 0.055f * field : tol),
+              "highlight patch: %s %.0f%% sun %.5f field %.5f match new highlights", f.name, percent, sun, field);
+    }
+    Check(decreasing && prev < 0.002f, "highlight patch: %s sun contrast falls to near zero", f.name);
+    u.highlightTest = false;
+    u.highlightProtection = 0.0f;
+    const auto noProtection = RunComposite(s, u, model);
+    u.outputMode = OutputMode::PureNR;
+    u.highlightTest = true; // stale request in another mode cannot paint a patch
+    Check(RunComposite(s, u, model) == noProtection, "highlight patch: %s 0 percent matches Pure NR", f.name);
+    u.outputMode = OutputMode::PurePlus;
+    u.knobs.detail = 0.0f;
+    CheckUntouched(s, RunComposite(s, u, model), "highlight patch: zero strength");
+    Drop(s);
+}
+
+// A 1-pixel pattern exists only in the model. Neighbouring samples are deliberately much brighter.
+// Compare against Pure NR itself, including all quantisation, then check a separate highlight ramp.
+void TestPurePlus(const Format& f)
+{
+    using ref::F3;
+    Scene s = MakeSceneOf(f, 64, 16, 4, [&](UINT x, UINT) {
+        if (x >= 56)
+            return Pixel { f.linear ? 1000.0f : 1.0f, 0.5f, 0.25f, 0.75f };
+        if (x >= 53)
+            return Pixel { f.linear ? 12.0f : 0.96f, 0.5f, 0.25f, 0.75f };
+        return Pixel { 0.0f, 0.0f, 0.0f, 0.75f };
+    });
+    Setup u;
+    u.linear = f.linear;
+    u.whiteScale = f.linear ? 4.0f : 1.0f;
+    u.useExposure = f.linear;
+    u.exposure = 2.0f;
+    u.knobs.shoulder = 0.65f;
+    u.knobs.detail = 0.25f;
+    u.knobs.maxGain = 0.0f;
+    u.knobs.colour = 0.0f;
+    u.castColour = 1.0f;
+    const auto proxy = EncodeAndReadProxy(s, u);
+    const auto model = MakeModel(DecodeAll(kHalf, proxy), [&](F3, size_t i) {
+        const unsigned x = unsigned(i % s.width);
+        if (x < 32)
+        {
+            const float v = (x ^ unsigned(i / s.width)) & 1 ? 0.18f : 0.22f;
+            return F3 { v, v * 0.65f, v * 0.4f };
+        }
+        // A ramp at constant hue starts below the knee and ends at the model's brightest value.
+        const float peak = x >= 48 ? 1.0f : (f.linear ? 0.90f + 0.10f * (x - 32) / 15.0f
+                                                      : 0.76f + 0.24f * (x - 32) / 15.0f);
+        return F3 { peak, 0.50f * peak, 0.25f * peak };
+    });
+    auto bytes = Encode(model);
+    Encode(kHalf, { NAN, 0.2f, 0.3f }, bytes.data() + 52 * kHalf.bytes);
+    u.outputMode = OutputMode::PureNR;
+    const auto direct = RunComposite(s, u, bytes);
+    u.outputMode = OutputMode::PurePlus;
+    CheckUntouched(s, RunComposite(s, u, proxy), "Pure NR+: identity even above white");
+    const auto safe = RunComposite(s, u, bytes);
+    const auto at = [&](UINT x, UINT y) { return (size_t(s.baseY + y) * s.textureWidth + s.baseX + x) * f.bytes; };
+    const auto read = [&](const auto& image, UINT x) {
+        const F3 p = Rgb(Decode(f, image.data() + at(x, 0)));
+        return f.linear ? p : ref::SrgbDecode(p);
+    };
+    bool exact = true;
+    for (UINT y = 0; y < s.height; ++y)
+        exact &= !std::memcmp(safe.data() + at(0, y), direct.data() + at(0, y), 33 * f.bytes);
+    Check(exact && read(safe, 0).r > read(safe, 1).r && read(safe, 1).r > 0.0f,
+          "Pure NR+: %s new 1-pixel detail over black matches Pure NR byte for byte", f.name);
+    bool ramp = true;
+    unsigned steps = 0;
+    for (UINT x = 33; x <= 47; ++x)
+    {
+        const F3 c = read(safe, x);
+        const float previous = read(safe, x - 1).r;
+        steps += c.r > previous;
+        ramp &= c.r >= previous && std::fabs(c.g / c.r - 0.50f) < 0.02f && std::fabs(c.b / c.r - 0.25f) < 0.02f;
+    }
+    const float hot = read(safe, 47).r;
+    Check(ramp && steps >= 14 && hot < read(direct, 47).r &&
+              (f.linear ? hot > 3.90f * WhiteOf(u) && hot < 4.0f * WhiteOf(u) : std::fabs(hot - 0.95f) < 0.01f),
+          "Pure NR+: %s smooth highlights, colour ratios intact, %u distinct steps, peak %g", f.name, steps, hot);
+    Check(!std::memcmp(safe.data() + at(56, 0), direct.data() + at(56, 0), 8 * f.bytes) &&
+              read(safe, 56).r == s.Frame(56, 0).r, "Pure NR+: %s existing bright peak retained", f.name);
+    u.highlightProtection = 100.0f;
+    const auto strong = RunComposite(s, u, bytes);
+    const float source = f.linear ? s.Frame(54, 0).r : ref::SrgbDecode1(s.Frame(54, 0).r);
+    Check(read(strong, 54).r >= source && read(strong, 54).r < read(safe, 54).r &&
+              read(strong, 47).r < read(safe, 47).r &&
+              !std::memcmp(strong.data() + at(0, 0), direct.data() + at(0, 0), 32 * f.bytes),
+          "highlight patch: %s strongest setting trims only extra light, preserves detail and original peak", f.name);
+    u.highlightProtection = 50.0f;
+    u.grade.hue = 24.0f;
+    u.grade.warmth = 0.11f;
+    u.grade.tint = -0.10f;
+    u.grade.vibrance = 0.25f;
+    const auto graded = RunComposite(s, u, bytes);
+    bool luma = true;
+    for (UINT x = 0; x < 32; ++x)
+        luma &= std::fabs(Dot(read(graded, x) - read(safe, x), ref::kLuma)) < (f.linear ? 0.009f : 0.004f);
+    Check(luma && std::fabs(read(graded, 0).g - read(safe, 0).g) > 0.01f &&
+              Decode(f, graded.data() + at(0, 0)).a == s.Frame(0, 0).a,
+          "Pure NR+: %s manual grade changes colour and keeps model detail, luma and alpha", f.name);
+    Check(!std::memcmp(graded.data() + at(52, 0), s.bytes.data() + at(52, 0), f.bytes),
+          "Pure NR+: %s invalid output falls back to original", f.name);
+    u.grade.enabled = false;
+    Check(RunComposite(s, u, bytes) == safe, "Pure NR+: %s disabling manual colour leaves protection on", f.name);
+    u.grade.enabled = true;
+    u.knobs.detail = 0.0f;
+    CheckUntouched(s, RunComposite(s, u, bytes), "Pure NR+: zero strength");
+    Drop(s);
+}
+
+// Test full-size output in a subrect. Include new detail over black, over-range lights and
+// bad model values. The SDR reference is a direct byte conversion, independent of the composite.
+void TestOutputModes(const Format& f)
+{
+    using ref::F3;
+    Scene s = MakeSceneOf(f, 64, 16, 4, [&](UINT x, UINT) {
+        if (x < 8)
+            return Pixel { 0, 0, 0, 0.75f };
+        if (f.linear && x >= 48)
+            return Pixel { 1000, 300, 120, 0.75f };
+        return Pixel { 0.10f, 0.15f, 0.20f, 0.75f };
+    });
+    Setup u;
+    u.linear = f.linear;
+    u.whiteScale = 4.0f;
+    u.useExposure = f.linear;
+    u.exposure = 2.0f;
+    u.knobs.shoulder = 0.65f;
+    u.knobs.maxGain = 0.25f;
+    const auto proxyBytes = EncodeAndReadProxy(s, u);
+    const auto proxy = DecodeAll(kHalf, proxyBytes);
+    auto model = MakeModel(proxy, [](F3 p, size_t i) { return p * (i % 2 ? 0.1f : 6.0f); });
+    const auto varied = Encode(model);
+    const auto limited = RunComposite(s, u, varied);
+    CheckComposite(s, u, proxy, model, limited, "original output with a narrow gain limit");
+    u.outputMode = OutputMode::Unrestricted;
+    const auto lifted = RunComposite(s, u, varied);
+    Setup noLimit = u;
+    noLimit.knobs.maxGain = 90.0f; // above any possible model change
+    CheckComposite(s, noLimit, proxy, model, lifted, "unrestricted: both signs of gain");
+    Check(lifted != limited, "unrestricted: %s removes MaxGainEV", f.name);
+    u.knobs.detail = 0.0f;
+    CheckUntouched(s, RunComposite(s, u, varied), "unrestricted: zero strength");
+
+    u.outputMode = OutputMode::PureNR;
+    u.knobs.detail = 0.35f;
+    u.knobs.colour = 0.0f;
+    u.castColour = 0.75f;
+    u.grade.hue = 60.0f;
+    u.grade.vibrance = -0.8f;
+    CheckUntouched(s, RunComposite(s, u, proxyBytes), "Pure NR: identity and HDR headroom");
+    const Pixel colours[] = {
+        { 0.25f, 0.40f, 0.52f }, { 0.1f, 0.25f, 0.94f }, { 1.0f, 0.45f, 0.12f }, { 0.0f, 0.0f, 0.0f },
+        { NAN, 0.8f, 0.3f }, { 0.3f, INFINITY, 0.2f }, { 1.0f, 0.85f, 0.05f }, { 0.04f, 0.12f, 0.03f }
+    };
+    for (size_t i = 0; i < model.size(); ++i)
+        model[i] = Quantise(kHalf, colours[(i % s.width) / 8]);
+    const auto bytes = Encode(model);
+    const auto direct = RunComposite(s, u, bytes);
+    auto exactBytes = s.bytes;
+    CheckOutput(s, direct, [&](UINT tx, UINT ty, bool* exact) {
+        *exact = true;
+        const size_t index = size_t(ty) * s.textureWidth + tx;
+        const Pixel original = s.texture[index];
+        const UINT x = tx - s.baseX, y = ty - s.baseY;
+        if (x >= s.width || y >= s.height)
+            return original;
+        const Pixel sample = model[size_t(y) * s.width + x];
+        if (!Finite(sample))
+            return original;
+        *exact = false;
+        F3 rgb = Rgb(sample);
+        if (f.linear)
+        {
+            rgb = ref::SrgbDecode(rgb);
+            const float m = ref::Max3(rgb);
+            if (m == 1.0f)
+            {
+                // The second patch is brighter than the last reversible bin. A model peak of 1 must
+                // preserve that light even when the proxy was rounded down to the previous half.
+                const float last = ref::SrgbDecode1(HalfToFloat(0x3bff));
+                rgb = rgb * (x >= 48 ? original.r : WhiteOf(u) * ref::ShoulderInverse(last, u.knobs.shoulder));
+            }
+            else
+                rgb = rgb * (WhiteOf(u) * ref::InverseScale(m, u.knobs.shoulder));
+        }
+        const Pixel p = WithAlpha(rgb, original.a);
+        if (!f.linear)
+            Encode(f, p, exactBytes.data() + index * f.bytes);
+        return Quantise(f, p);
+    }, "Pure NR: raw RGB, HDR inverse, clipping, invalid pixels and alpha");
+    if (!f.linear)
+        Check(direct == exactBytes, "Pure NR: exact SDR conversion including black input");
+    u.splitX = 12;
+    const auto split = RunComposite(s, u, bytes);
+    const auto at = [&](UINT x) { return (size_t(s.baseY + 4) * s.textureWidth + s.baseX + x) * f.bytes; };
+    Check(!std::memcmp(split.data() + at(0), s.bytes.data() + at(0), 10 * f.bytes) &&
+              Decode(f, split.data() + at(10)).g == 0 && Decode(f, split.data() + at(12)).g == WhiteOf(u) &&
+              !std::memcmp(split.data() + at(14), direct.data() + at(14), (s.width - 14) * f.bytes),
+          "Pure NR: %s split-screen and original side", f.name);
+    u.splitX = 0;
+    u.knobs.detail = 0.0f;
+    CheckUntouched(s, RunComposite(s, u, bytes), "Pure NR: zero strength");
+    Drop(s);
+
+    TestPurePlus(f);
+    TestColourCorrection(f, OutputMode::PurePlus);
+    TestHighlightPatch(f);
+    TestExposureStability(f);
+    TestRegionalLighting(f);
+    if (f.dxgi == kHalf.dxgi)
+        TestRegionalGrid();
+    TestGameContrast(f);
+}
+
 void TestLinear(const Format& f, UINT border)
 {
     if (!TypedLoad(f.dxgi))
@@ -2982,6 +4392,8 @@ void TestLinear(const Format& f, UINT border)
         Say("skip  %s: this GPU cannot load it through a UAV, so dxgi.dll stands down for it too", f.name);
         return;
     }
+    TestOutputModes(f);
+    TestColourCorrection(f);
     Scene s = MakeScene(f, 203, 117, border);
     Setup base;
 
@@ -3034,7 +4446,6 @@ void TestLinear(const Format& f, UINT border)
     CheckColourLight(s, display, proxy, mixed, output, "mixed model, HighlightColour 2");
     CheckClippedWhite(s, proxy);
 
-    CheckCard(s);
     CheckStats(s, base, brighterBytes);
     Setup statsExposure = exposure;
     statsExposure.frame = 777;
@@ -3056,6 +4467,8 @@ void TestDisplayEncoded(const Format& f)
         Say("skip  %s: this GPU cannot load it through a UAV, so dxgi.dll stands down for it too", f.name);
         return;
     }
+    TestOutputModes(f);
+    TestColourCorrection(f);
     Scene s = MakeScene(f, 160, 90, 0);
     Setup base;
     base.linear = false;
@@ -3460,6 +4873,57 @@ void CheckClone(ID3D12Resource* depth, const DepthCase& d, bool inverted, const 
     Check(wrong == 0, "depth, %s: the typed clone of the whole texture holds every texel where it lay (%u wrong)", what,
           wrong);
     clone->Release();
+}
+
+void TestMaterial()
+{
+    constexpr unsigned w=20,h=10;
+    constexpr auto srv=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr auto uav=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    auto make=[&](Pixel left,Pixel right) {
+        auto* tex=MakeTexture(kHalf.dxgi,w,h,srv);
+        std::vector<uint8_t> pixels(w*h*8);
+        for(unsigned i=0;i<w*h;++i) Encode(kHalf,(i%w)<w/2?left:right,pixels.data()+i*8);
+        Upload(tex,pixels,8,srv);
+        return tex;
+    };
+    auto* diffuse=make({.35f,.24f,.18f,1},{.06f,.04f,.03f,1});
+    auto* spec=make({.04f,.04f,.04f,1},{.65f,.6f,.61f,1});
+    auto* normals=make({0,0,1,.90f},{0,0,1,.05f});
+    auto* rough=make({.90f,0,0,1},{.05f,0,0,1});
+    auto* depth=make({0,0,0,0},{.76f,0,0,1});
+    auto* bad=make({NAN,NAN,NAN,NAN},{0,0,0,0});
+    auto* mask=MakeTexture(kHalf.dxgi,w,h,uav);
+    auto run=[&](unsigned bits,bool invalid=false) {
+        NrConstants c{};
+        c.mode=NR_MODE_MATERIAL;c.reserved=bits;
+        c.flags=NR_FLAG_DEPTH_INVERTED;
+        c.skyTone=.75f;c.skyStructure=1.25f;
+        c.width=c.outWidth=w;c.height=c.outHeight=h;
+        auto* d=invalid?bad:diffuse;
+        unsigned table=Table({depth},{d},{invalid?bad:spec},{invalid?bad:rough},{mask},
+                             nullptr,0,{invalid?bad:normals},{},{});
+        Dispatch(g.nr,table,c,Groups(w,8),Groups(h,8));
+        return DecodeAll(kHalf,Read(mask,8,uav));
+    };
+    auto neutral=[](const Pixel& p){return p.r==1 && p.g==1 && p.b==1 && p.a==1;};
+    auto packed=run(NR_MAT_PRIMARY|NR_MAT_PACKED);
+    auto separate=run(NR_MAT_PRIMARY);
+    Check(packed[3].b>1.25f && packed[3].g>1.f && packed[15].b<.8f && packed[15].g<1.f,
+          "material: matte relief rises and glossy control falls");
+    Check(packed[3].b==separate[3].b && packed[15].b==separate[15].b && separate[3].r==1.f && separate[15].r==1.f,
+          "material: packed equals separate, global intensity unchanged");
+    auto sky=run(NR_MAT_PRIMARY|NR_MAT_DEPTH);
+    Check(sky[2].g==.75f && sky[2].b==1.25f && sky[15].b==separate[15].b,
+          "material: sky overrides surface with user controls");
+    auto empty=run(0);
+    auto invalid=run(NR_MAT_PRIMARY,true);
+    Check(std::all_of(empty.begin(),empty.end(),neutral) && std::all_of(invalid.begin(),invalid.end(),neutral),
+          "material: missing guides, NaN and cleared inputs return neutral factors");
+    auto single=run(NR_MAT_ROUGHNESS);
+    Check(single[2].b>1.f && single[2].b<packed[2].b && single[15].b<1.f && single[15].b>packed[15].b,
+          "material: partial inputs reduce effect");
+    for(auto* r:{diffuse,spec,normals,rough,depth,bad,mask})r->Release();
 }
 
 void TestDepth()
@@ -3959,9 +5423,37 @@ void TestMarker()
     markers->Release();
 }
 
-int main()
+#include "adaptive_gpu.inl"
+int main(int argc, char** argv)
 {
-    Init();
+    const bool dawnOnly = argc == 2 && std::strcmp(argv[1], "--warp-dawn") == 0;
+    const bool software = dawnOnly || (argc == 2 && std::strcmp(argv[1], "--warp-output") == 0);
+    if (argc != 1 && !software)
+        return 1;
+    Init(software);
+    TestAdaptive();
+    TestMaterial();
+    if (software)
+    {
+        TestDawn();
+        if (dawnOnly)
+        {
+            Say("shadertest WARP dawn: %d checks, %d failed", g_checks, g_failed);
+            return g_checks == 0 ? 1 : g_failed;
+        }
+        for (const Format& f : { kHalf, kSmall, kUnorm })
+        {
+            if (!TypedLoad(f.dxgi))
+            {
+                Say("skip  %s lacks typed loads", f.name);
+                continue;
+            }
+            TestOutputModes(f);
+            TestColourCorrection(f);
+        }
+        Say("shadertest WARP: %d checks, %d failed", g_checks, g_failed);
+        return g_checks == 0 ? 1 : g_failed;
+    }
     TestListState();
     TestMarker();
     D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};

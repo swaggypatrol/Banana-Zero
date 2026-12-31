@@ -11,6 +11,7 @@
 #include "imgui.h"
 #include "log.h"
 #include "menu_model.h"
+#include "nr_dx12.h"
 #include "overlay_dx12.h"
 #include "settings.h"
 #include "settings_write.h"
@@ -107,11 +108,18 @@ void RequestWrite(const Settings& s)
 // Under g_lock. Publishes the draft and logs what changed.
 void CommitLocked(const char* why)
 {
+    if (!g_model.open || g_model.abOff || !g_model.draft.enabled || g_model.draft.detailStrength <= 0.0f)
+        g_model.draft.highlightTest = g_model.draft.showSky = false;
     const Settings before = g_model.published;
     const Settings after = MenuModelCommit(&g_model, LogClock(), &SettingsPublish);
     char diff[512];
     SettingsDiff(before, after, diff, sizeof diff);
-    Log("menu%s%s: %s", why != nullptr ? " " : "", why != nullptr ? why : "", diff[0] != '\0' ? diff : "no change");
+    if (!diff[0] && before.highlightTest != after.highlightTest)
+        Log("menu: highlight test %s", after.highlightTest ? "on" : "off");
+    else if (!diff[0] && before.showSky != after.showSky)
+        Log("menu: sky overlay %s", after.showSky ? "on" : "off");
+    else
+        Log("menu%s%s: %s", why != nullptr ? " " : "", why != nullptr ? why : "", diff[0] != '\0' ? diff : "no change");
 }
 
 // A slider being dragged: each step is published as it happens and the drag is logged once, when it ends.
@@ -142,13 +150,11 @@ void SetOpenLocked(bool open, ID3D12GraphicsCommandList* list)
     Log("menu: %s", open ? "opened" : "closed");
     if (!open)
     {
+        MenuPanelCancelInput();
         OverlayClose();
         FreezeRequest(false); // a frozen frame never outlives the menu: it would look like a hang
-        if (g_model.draft.card)
-        {
-            g_model.draft.card = false;
-            CommitLocked("card off with the menu");
-        }
+        if (g_model.draft.showSky || g_model.draft.highlightTest)
+            CommitLocked("test overlay off with the menu");
         if (MenuModelWriteDue(g_model, LogClock()))
         {
             RequestWrite(g_model.draft);
@@ -201,6 +207,15 @@ void MenuOnEvaluate(ID3D12GraphicsCommandList* list)
         menuEdge = toggleEdge = freezeEdge = false; // the key goes to the binding
     if (menuEdge)
         SetOpenLocked(!g_model.open, list);
+    if (toggleEdge || freezeEdge)
+    {
+        // Mirror the visible controls. Do not queue a freeze on an unavailable
+        // frame, but always let the user release a freeze or leave A/B.
+        NrStatusState status = {};
+        NrStatus(&status);
+        toggleEdge &= status.CanCompare(g_model.draft.enabled, g_model.abOff);
+        freezeEdge &= status.CanFreeze(FreezeWanted());
+    }
     if (toggleEdge)
     {
         g_model.abOff = !g_model.abOff;
@@ -213,13 +228,6 @@ void MenuOnEvaluate(ID3D12GraphicsCommandList* list)
         Log("menu: freeze %s", freeze ? "asked" : "released");
         if (freeze)
             SetOpenLocked(true, list);
-    }
-    // The card lives on the frozen frame: when the freeze goes, by the key, the panel or a size change
-    // in the pass, the card goes with it.
-    if (!FreezeWanted() && g_model.draft.card)
-    {
-        g_model.draft.card = false;
-        CommitLocked("card off with the freeze");
     }
     if (MenuModelWriteDue(g_model, now))
     {
@@ -266,7 +274,8 @@ bool MenuTryLock(unsigned milliseconds)
 bool MenuKeyPressedInWindow(unsigned vk)
 {
     AcquireSRWLockExclusive(&g_lock);
-    const bool close = g_inited && g_model.open && (vk == VK_ESCAPE || (vk != 0 && vk == g_model.draft.menuKey));
+    const bool close = g_inited && g_model.open && !MenuPanelListening() &&
+                       (vk == VK_ESCAPE || (vk != 0 && vk == g_model.draft.menuKey));
     if (close)
     {
         g_menuEdge.down = true; // the poll on the render thread must not see this press as a new one
@@ -306,6 +315,8 @@ void MenuBeforeCoreShutdown()
     if (g_inited)
     {
         g_model.open = false;
+        if (g_model.draft.highlightTest || g_model.draft.showSky)
+            CommitLocked("test overlay off with the menu");
         if (g_model.dirty)
         {
             if (g_writeThread != nullptr)

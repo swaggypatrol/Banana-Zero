@@ -8,6 +8,7 @@
 // defaults; for the model's own parameters, that is the model's own default.
 
 #include <cstddef>
+#include "colour_grade.h"
 
 // A model parameter as the user may have set it. `set` false: not in the file, so the model's own default.
 template <typename T> struct Tunable
@@ -20,7 +21,7 @@ template <typename T> struct Tunable
 
 enum class InputType : unsigned
 {
-    Auto = 0,       // follow the game's IsHDR creation flag
+    Auto = 0,       // trust IsHDR, otherwise require float colour and exposure evidence
     LinearHdr = 1,  // linear HDR: white point, shoulder, sRGB
     ToneMapped = 2, // display-encoded already: the encode is a copy, the composite has no shoulder
 };
@@ -30,7 +31,7 @@ enum class WhiteSource : unsigned
     Exposure = 0, // the game's pre-exposure over its exposure texture (whichever it gives), times 2^WhiteEV
     Manual = 1,   // 2^WhiteEV in the frame's own units
     Scene = 2,    // the scene meter: the frame's middle brightness 2.32 EV below the white point, times 2^WhiteEV
-    Auto = 3,     // Exposure when the game gives an exposure texture, else Scene
+    Auto = 3,     // game exposure texture, scene meter, pre-exposure, then manual EV
 };
 
 enum class Preview : unsigned
@@ -38,14 +39,6 @@ enum class Preview : unsigned
     Off = 0,
     Input = 1,  // what the model sees
     Output = 2, // what the model made, before the composite
-};
-
-enum class Corner : unsigned
-{
-    TopLeft = 0,
-    TopRight = 1,
-    BottomLeft = 2,
-    BottomRight = 3,
 };
 
 // How the menu is composited onto the swap chain (M3): by the back buffer's format and the display's mode,
@@ -83,6 +76,16 @@ struct Settings
 {
     unsigned generation = 0; // 0 for the built-in defaults, then 1, 2, ... for each read of the file
 
+    bool materialMask = true; // Use available material and effect guides, neutral without them
+    bool secondPass = false;
+    bool preFG = true;
+    float passDetail = 1.0f;
+    float passLight = 0.0f;
+    float passTone = 0.70f;
+    float passStructure = 1.10f;
+    float passIntensity = 1.0f;
+    unsigned lateNR = 0; // research build: probe only, HDR10, scRGB or SDR
+    // An offscreen copy may never be promoted to a write point with an INI override.
     bool enabled = true;       // Enabled: the whole NR pass. 0 = the game runs as if dxgi.dll only forwarded.
     float badgeSeconds = 3.0f; // Badge: the corner square for this many seconds after NR starts; 0 = never.
 
@@ -94,23 +97,26 @@ struct Settings
     float whiteEV = 0.0f;                        // WhiteEV: -4 .. +4
     float shoulder = 0.70f;                      // Shoulder: 0.50 .. 0.95
 
-    // The composite.
+    // Pure NR+ is the only output. Older settings are accepted for upgrades.
+    float highlightProtection = 50.0f; // Pure NR+ highlight protection, percent
+    bool highlightTest = false;        // live highlight patch on the Pure NR+ page
+    bool adaptive = true;     // regional, depth-aware NR stability
+    bool nrSky = true;        // Stabilise NR lighting on the sky. Off restores the original sky.
     float detailStrength = 1.0f;   // DetailStrength: 0 .. 2; 0 leaves the frame exactly as DLSS made it
     float colourStrength = 1.0f;   // ColourStrength: 0 .. 2
+    NrGrade grade;
     float maxGainEV = 1.0f;        // MaxGainEV: 0 .. 2
     // How much of the model's white balance is kept (nr.hlsl, TakeCastOff): it drifts with the scene (Forza Horizon 6,
     // The Witcher 3's sky). The menu calls it Model white balance.
-    float globalColour = 0.0f;     // GlobalColour: 0 .. 1
+    float globalColour = 1.0f;     // GlobalColour: 0 .. 1, no adaptive correction by default
     // How far above the white point the model's colour change still goes in at a pixel's own light (nr.hlsl, Shown).
     float highlightColour = 2.0f;  // HighlightColour: 0 .. 6 EV
 
     // The tuning aids.
     Preview preview = Preview::Off;       // Preview
     bool zebra = true;                    // Zebra
-    Corner cardCorner = Corner::BottomLeft; // CardCorner
 
-    // Three switches only the file can set.
-    bool card = false;          // Card: the calibration card on the live frame (the menu will not store it)
+    // File-only diagnostics.
     // DumpEvery off since the defaults were measured (DumpEvery 60 measures again; tools/bzdump.py reads the dumps).
     // StatsLog on while Banana-Zero is being developed: a line every 10 s with the white point, the exposure and the
     // picture's levels, for what the log says about a picture that looks wrong (tools/bzstats.py reads them); the
@@ -128,16 +134,19 @@ struct Settings
     float menuNits = 200.0f;                   // MenuNits: the menu's white on an HDR display, 80 .. 400
     MenuTheme menuTheme = MenuTheme::Paper;    // MenuTheme: dark | paper
 
-    // What the game's depth adds: the menu's experimental page. All of it does nothing until set.
+    // Model page. These overrides only apply when the game supplies depth.
     bool dilateMotion = false; // DilateMotion: the model gets the motion vectors dilated by depth
     float skyTone = 1.0f;      // SkyTone: Local tone on the sky, as a factor on LocalTone: 0 .. 2; 1 = as elsewhere
     float skyStructure = 1.0f; // SkyStructure: the same for Local structure
     bool showSky = false;      // ShowSky: stripes over what counts as sky (the menu will not store it)
 
-    // Speed: the menu's other experimental page.
+    // Retained for compatibility with older files.
     float modelScale = 100.0f; // ModelScale: the model works on a copy of the frame this many percent of its size
                                // on each side, its change brought back to the full frame: 33.3 .. 100 in the steps
                                // ModelScaleStep gives; 100 = as before
+
+    // Old scale values are retained for rollback. Direct output always needs a 1:1 input.
+    float ModelInputPercent() const { return 100.0f; }
 
     bool operator==(const Settings&) const = default;
 };

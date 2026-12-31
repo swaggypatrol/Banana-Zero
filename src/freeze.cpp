@@ -250,6 +250,10 @@ bool FreezeApply(ID3D12GraphicsCommandList* list, Frame* f)
     f->guideWidth = z.guideWidth;
     f->guideHeight = z.guideHeight;
     f->depthInverted = z.depthInverted;
+    f->hdr = z.hdr;
+    f->renderSubrectGiven = z.renderSubrectGiven;
+    f->inputs = z.inputs;
+    f->inputs.motion = NrMotion::Frozen;
     f->motion = g_freeze.motion.resource;
     f->motionDesc = g_freeze.motion.resource->GetDesc();
     f->motionBaseX = z.motionBaseX;
