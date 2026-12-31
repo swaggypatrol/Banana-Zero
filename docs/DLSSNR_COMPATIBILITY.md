@@ -117,8 +117,9 @@ Only the aggregate report and the two shader constants are tracked.
 
 Only a late HDR10 or scRGB scene has a known display transform here. Sending a new gamut-compressed
 proxy to the network affected other pixels in the frame. The composite therefore keeps the
-existing proxy. In the composite, the range fit is applied against the same nonnegative reference
-that the network saw. The meter keeps its original signed input and excludes out-of-range samples.
+existing proxy. In the composite, the range fit, GameLight, SkyLighting, sky-only grading and
+isolated unchanged pixels use the same nonnegative reference that the network saw. The meter keeps
+its original signed input and excludes out-of-range samples.
 
 As the negative channel grows from zero to 2.5% of the peak, the colour result fades to a luminance
 change on the original signed RGB. The relative change `d` is limited by `d / (1 + 4 abs(d))`.

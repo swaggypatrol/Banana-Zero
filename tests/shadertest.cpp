@@ -4298,6 +4298,8 @@ void TestWideDisplay()
     });
     u.matchRange=true;
     const auto codes=DecodeAll(kHalf,EncodeAndReadProxy(ramp,u));
+    CheckUntouched(ramp,RunComposite(ramp,u,Encode(codes)),
+                   "wide: identity with MatchRange stays bit-exact including signed values");
     for(float gain:{.65f,1.32f})
     {
         const auto model=MakeModel(codes,[gain](ref::F3 c,size_t){
@@ -4315,8 +4317,136 @@ void TestWideDisplay()
         }
         Check(correction>.06f && step<.01f,
               "wide: active range fit %.4f EV, largest step across green=0 %.6f EV",correction,step);
+
+        // Isolated curve-crossing pixels (model == proxy) on both sides of green=0
+        // must still receive the same active MatchRange gain.
+        auto crossing=model;
+        for (UINT y=0;y<ramp.height;++y)
+        {
+            crossing[size_t(y)*ramp.width+254]=codes[size_t(y)*ramp.width+254];
+            crossing[size_t(y)*ramp.width+256]=codes[size_t(y)*ramp.width+256];
+        }
+        const auto crossed=DecodeAll(kHalf,RunComposite(ramp,u,Encode(crossing)));
+        float isoStep=0, isoGain=0;
+        for (UINT y=8;y<120;++y)
+        {
+            auto ev=[&](UINT x){
+                const auto& dst=crossed[(y+ramp.baseY)*ramp.textureWidth+x+ramp.baseX];
+                return std::log2(Luma(dst)/Luma(ramp.Frame(x,y)));
+            };
+            isoStep=std::max(isoStep,std::abs(ev(256)-ev(254)));
+            isoGain=std::max(isoGain,std::abs(ev(256)));
+        }
+        Check(isoGain>.06f && isoStep<.01f,
+              "wide: isolated unchanged pixel across green=0 gets range fit %.4f EV, step %.6f EV",
+              isoGain,isoStep);
     }
     Drop(ramp);
+
+    u.matchRange=false;
+
+    // GameLight on signed wide-gamut scRGB must use the nonnegative reference so a
+    // uniform shift does not falsely darken textures, while local contrast survives.
+    Scene gl=MakeSceneOf(kHalf,96,24,0,[](UINT x,UINT y){
+        if (x<16) return Pixel{-.15f,1.2f,.11f,.5f};
+        const float v=(y&1) ? .72f:1.f;
+        return Pixel{1.1f*v,-.055f*v,.07f*v,.5f};
+    });
+    Setup gu=u;
+    gu.stability=ExposureStability::Game;
+    gu.nrContrast=0.0f;
+    const auto glProxy=DecodeAll(kHalf,EncodeAndReadProxy(gl,gu));
+    const auto glUniform=MakeModel(glProxy,[](ref::F3 c,size_t){
+        return ref::F3{c.r*1.2f,c.g*1.2f,c.b*1.2f};
+    });
+    const auto glFlatOut=DecodeAll(kHalf,RunComposite(gl,gu,Encode(glUniform)));
+    bool glNoDarken=true, glKeepFlat=true;
+    for (UINT y=4;y<20;++y)
+    {
+        for (UINT x=0;x<96;++x)
+        {
+            const auto& a=gl.Frame(x,y);
+            const auto& b=glFlatOut[size_t(y)*gl.textureWidth+x];
+            if (x<16) glKeepFlat &= a.r==b.r && a.g==b.g && a.b==b.b;
+            else if (x>=20 && x<92)
+                glNoDarken &= Finite(b) && std::abs(Luma(b)/Luma(a)-1.f)<.015f;
+        }
+    }
+    Check(glKeepFlat && glNoDarken,
+          "wide: GameLight uniform shift does not falsely darken textured signed colours");
+    const auto glLocal=MakeModel(glProxy,[&](ref::F3 c,size_t idx){
+        const float k=(idx%gl.width)==48 ? 1.35f : 1.0f;
+        return ref::F3{c.r*k,c.g*k,c.b*k};
+    });
+    const auto glDetailOut=DecodeAll(kHalf,RunComposite(gl,gu,Encode(glLocal)));
+    bool glDetailOk=true;
+    for (UINT y=4;y<20;++y)
+    {
+        const auto& a=gl.Frame(48,y);
+        const auto& b=glDetailOut[size_t(y)*gl.textureWidth+48];
+        const float k=Luma(b)/Luma(a);
+        glDetailOk &= Finite(b) && k>1.04f && k<=1.25f &&
+                      std::abs(b.r-a.r*k)<.002f && std::abs(b.g-a.g*k)<.002f &&
+                      std::abs(b.b-a.b*k)<.002f;
+    }
+    Check(glDetailOk,"wide: GameLight local contrast applies bounded luminance detail on signed colours");
+    Drop(gl);
+
+    // Wide-gamut sunset sky crossing green=0 must fade smoothly out of SkyLighting
+    // instead of snapping at green=0, while deep wide sky stays untouched.
+    Scene skyRamp=MakeSceneOf(kHalf,128,16,0,[](UINT x,UINT){
+        const float green=std::clamp((63.f-float(x))*.0008f,-.04f,.04f);
+        return Pixel{1.0f,green,.08f,.5f};
+    });
+    constexpr auto srvState=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    auto* skyDepth=MakeTexture(DXGI_FORMAT_R32_FLOAT,128,16,srvState);
+    std::vector<uint8_t> skyZ(128*16*4);
+    for (size_t i=0;i<128*16;++i)
+    {
+        const float d=1.0f;
+        std::memcpy(skyZ.data()+i*4,&d,4);
+    }
+    Upload(skyDepth,skyZ,4,srvState);
+    constexpr UINT64 skyHistBytes=NR_STABILITY_BYTES+NR_RANGE_BYTES;
+    auto* skyHist=MakeBuffer(skyHistBytes,D3D12_HEAP_TYPE_DEFAULT);
+    Setup su=u;
+    su.matchRange=false;
+    su.nrSky=true;
+    const auto skyProxy=DecodeAll(kHalf,EncodeAndReadProxy(skyRamp,su));
+    const auto skyModel=MakeModel(skyProxy,[](ref::F3 c,size_t){
+        return ref::F3{c.r*1.35f,c.g*1.35f,c.b*1.35f};
+    });
+    Reset(skyRamp,su);
+    RecordEncode(skyRamp,su);
+    Upload(skyRamp.model,Encode(skyModel),8,srvState);
+    Barrier(skyRamp.proxy,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,srvState);
+    Barrier(skyHist,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    const unsigned skyTable=Table({skyDepth,DXGI_FORMAT_R32_FLOAT},{skyRamp.model,kHalf.dxgi},
+                                  {skyRamp.proxy,kHalf.dxgi},ExposureView(skyRamp,su),
+                                  OutputView(skyRamp),skyHist,skyHistBytes);
+    NrConstants sc=Constants(skyRamp,su,NR_STATS_STABILIZE);
+    sc.flags|=NR_FLAG_STABILIZE|NR_FLAG_STABLE_SCENE|NR_FLAG_STABLE_DEPTH;
+    sc.guideWidth=128;
+    sc.guideHeight=16;
+    sc.seconds=0.0f;
+    DispatchLighting(skyRamp,skyHist,skyTable,sc);
+    Barrier(skyHist,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
+    Barrier(skyRamp.proxy,srvState,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    const auto skyOut=DecodeAll(kHalf,Read(skyRamp.output,kHalf.bytes,D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    const auto skyEV=[&](UINT x){
+        return std::log2(Luma(skyOut[8*skyRamp.textureWidth+x])/Luma(skyRamp.Frame(x,8)));
+    };
+    const float skyPos=skyEV(62);
+    const float skyStep=std::abs(skyEV(64)-skyEV(62));
+    const auto& deepIn=skyRamp.Frame(120,8);
+    const auto& deepOut=skyOut[8*skyRamp.textureWidth+120];
+    const bool deepExact=deepIn.r==deepOut.r && deepIn.g==deepOut.g && deepIn.b==deepOut.b;
+    Check(skyPos>0.25f && skyStep<0.03f && deepExact,
+          "wide: SkyLighting crosses green=0 smoothly (gain %.4f EV, step %.4f EV) and keeps deep wide sky exact",
+          skyPos,skyStep);
+    skyHist->Release();
+    skyDepth->Release();
+    Drop(skyRamp);
 }
 
 // A 1-pixel pattern exists only in the model. Neighbouring samples are deliberately much brighter.
