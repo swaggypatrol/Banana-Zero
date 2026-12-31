@@ -761,9 +761,143 @@ void Regions(uint2 cell, uint gi)
     }
 }
 
+// Estimate a relative foreground plane without assuming a camera near clip.
+// Only the scalar anchor persists. Current pixels and current depth determine
+// the mask every frame, including the first frame after a cut.
+void HazeRange(uint gi)
+{
+    if (gi < 80) sHist[gi] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    const uint2 size = uint2(g.guideWidth, g.guideHeight);
+    [loop] for (uint i = gi; i < 4096; i += 256)
+    {
+        const uint2 cell = uint2(i & 63u, i >> 6);
+        const uint2 q = (2 * MeterPixel(cell) + 1) * size / (128 * NR_METER_STEP);
+        const float z = gFrame.Load(int3(q + uint2(g.depthBaseX, g.depthBaseY), 0)).x;
+        if (isfinite(z) && z > 0 && z < 1 && !IsSky(z))
+        {
+            const float distance = -SurfaceLogDepth(z, 0);
+            InterlockedAdd(sHist[min(79u, uint(4.0 * distance))], 1u);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi != 0) return;
+    uint total = 0;
+    [loop] for (uint b = 0; b < 80; ++b) total += sHist[b];
+    if (total < 256)
+    {
+        gStats.Store4(NR_HAZE_RANGE, 0u);
+        return;
+    }
+    // The mean of ranks 12..36% tolerates a small nearby weapon or branch.
+    const float low = total * 0.12, high = total * 0.36;
+    float sum = 0.0, below = 0.0;
+    [loop] for (uint k = 0; k < 80; ++k)
+    {
+        const float count = sHist[k];
+        sum += max(0.0, min(high, below + count) - max(low, below)) * (k + 0.5) * 0.25;
+        below += count;
+    }
+    float nearEV = sum / (high - low);
+    const uint4 last = gStats.Load4(NR_HAZE_RANGE);
+    const uint tag = 0xA170u | uint((g.flags & NR_FLAG_DEPTH_INVERTED) != 0);
+    const float previous = asfloat(last.x);
+    if (last.w == g.frame - 1 && last.z == tag && previous > 0 && previous < 20 &&
+        g.seconds > 0 && g.seconds < 0.25 && abs(nearEV - previous) < 3.0)
+        nearEV = lerp(nearEV, previous, exp(-g.seconds / 0.32));
+    gStats.Store4(NR_HAZE_RANGE, uint4(asuint(nearEV), total, tag, g.frame));
+}
+
+// Four trimmed quantiles in log luminance. Integrate over ranks to keep
+// bright pinpoints, black borders and isolated sparks from moving the curve.
+float4 RangeKnots(uint start, float total)
+{
+    const float4 a = float4(0.010, 0.45, 0.875, 0.990);
+    const float4 b = float4(0.035, 0.55, 0.925, 0.998);
+    float4 sum = 0;
+    float past = 0;
+    [loop] for (uint i = 0; i < NR_HIST_BINS; ++i)
+    {
+        const float next = past + sHist[start + i];
+        const float4 w = max(0.0, min(b * total, next) - max(a * total, past));
+        sum += w * (NR_HIST_EV_MIN + (i + 0.5) / NR_HIST_PER_EV);
+        past = next;
+    }
+    return sum / ((b - a) * total);
+}
+
+void ResolveRange(uint gi)
+{
+    for (uint i = gi; i < NR_HIST_BINS * 2; i += 256) sHist[i] = 0;
+    if (gi == 0) sCount[0] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    const uint count = 2 * g.outWidth * g.outHeight;
+    uint usable = 0;
+    [loop] for (uint j = gi; j < count; j += 256)
+    {
+        const float2 pair = asfloat(gStats.Load2(NR_STABILITY_BYTES + NR_WHITE_HEADER + j * 8));
+        if (!all(isfinite(pair))) continue;
+        const uint2 k = uint2(clamp(floor((pair - NR_HIST_EV_MIN) * NR_HIST_PER_EV), 0, NR_HIST_BINS - 1));
+        InterlockedAdd(sHist[k.x], 1u);
+        InterlockedAdd(sHist[NR_HIST_BINS + k.y], 1u);
+        ++usable;
+    }
+    InterlockedAdd(sCount[0], usable);
+    GroupMemoryBarrierWithGroupSync();
+    if (gi != 0) return;
+    const uint n = sCount[0];
+    const uint4 stamp = gStats.Load4(NR_STABILITY_BYTES);
+    const uint4 prior = gStats.Load4(NR_RANGE_OFFSET);
+    if (n < max(256u, count / 3) || any(stamp.xyz != uint3(g.frame, g.outWidth, g.outHeight)))
+    {
+        gStats.Store4(NR_RANGE_OFFSET, 0u);
+        return;
+    }
+    const float4 ref = RangeKnots(0, float(n));
+    const float4 nr = RangeKnots(NR_HIST_BINS, float(n));
+    if (min(nr.w - nr.x, ref.w - ref.x) < 1.0)
+    {
+        gStats.Store4(NR_RANGE_OFFSET, 0u);
+        return;
+    }
+    // Match ends more strongly than midtones. Never turn a tiny histogram
+    // difference into continuously varying exposure on otherwise static frames.
+    const float4 delta = ref - nr;
+    float4 bias = clamp(delta * smoothstep(0.035, 0.14, abs(delta)) *
+                       float4(0.85, 0.18, 0.74, 0.90), -0.95, 0.95);
+    const uint4 scene = gStats.Load4(NR_REGION_GLOBAL);
+    if (prior.x == g.frame - 1 && prior.y == g.flags && g.seconds > 0 && g.seconds <= 0.2 &&
+        scene.w == g.frame && !scene.z)
+    {
+        const float4 old = asfloat(gStats.Load4(NR_RANGE_OFFSET + 32));
+        const float4 oldKnots = asfloat(gStats.Load4(NR_RANGE_OFFSET + 16));
+        if (all(isfinite(old)) && all(abs(old) <= 1.0) && all(abs(nr - oldKnots) < 1.25))
+            bias = lerp(bias, old, exp(-g.seconds / 0.22));
+    }
+    // Bounded correction differences preserve ordering even if adjacent
+    // percentiles coincide. Smoothstep's maximum derivative is 1.5.
+    const float3 limit = max(0, nr.yzw - nr.xyz) * 0.40;
+    bias.x = clamp(bias.x, bias.y - limit.x, bias.y + limit.x);
+    bias.z = clamp(bias.z, bias.y - limit.y, bias.y + limit.y);
+    bias.w = clamp(bias.w, bias.z - limit.z, bias.z + limit.z);
+    gStats.Store4(NR_RANGE_OFFSET + 16, asuint(nr));
+    gStats.Store4(NR_RANGE_OFFSET + 32, asuint(bias));
+    gStats.Store4(NR_RANGE_OFFSET, uint4(g.frame, g.flags, n, 1u));
+}
+
 [numthreads(16, 16, 1)]
 void CSMain(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 {
+    if (g.mode == NR_STATS_RANGE)
+    {
+        ResolveRange(gi);
+        return;
+    }
+    if (g.mode == NR_STATS_HAZE)
+    {
+        HazeRange(gi);
+        return;
+    }
     if (g.mode == NR_STATS_REGIONS)
     {
         Regions(id.xy >> 4, gi);

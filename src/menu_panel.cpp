@@ -747,7 +747,7 @@ void SkyAutoMask(Settings& d, const NrStatusState& st, bool* commit)
     if (!st.model.MaskBlend())
         return;
     ModelSettings& mm = d.model;
-    const ModelSkyMask sky { (d.materialMask && st.materialUsed) ||
+    const ModelSkyMask sky { st.hazeActive || (d.materialMask && st.materialUsed) ||
         (st.inputs.Mask() && (d.skyTone != 1.0f || d.skyStructure != 1.0f)), d.skyStructure };
     const char* const names[] = { "Auto", "Sky only", "Average", "Keep the lower", "Keep the higher" };
     int v = mm.maskBlendMode.set ? int(mm.maskBlendMode.value <= 3 ? mm.maskBlendMode.value : 0) + 1 : 0;
@@ -821,6 +821,23 @@ bool PurePage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
             Explain("Inputs actually used by Adaptive. Without a sky mask, clouds follow their region.");
         }
     }
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(!d.adaptive || st.inputs.lightingFailed || !have || st.Blocked());
+    commit |= Bool("MatchRange", "Match game range", &d.matchRange, def.matchRange);
+    Explain("Follow the game's shadow floor, shoulder and bright tail. Keep NR midtones and colour.\n"
+            "Needs Adaptive. A flat or invalid frame passes through without range matching.");
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    const char* hazeReason = !d.adaptive ? "Enable Adaptive first." :
+        !have || !st.inputs.Sky() ? "Requires readable hardware depth with known direction." :
+        st.hazeFailed || st.inputs.maskFailed || st.inputs.lightingFailed ? "No usable mask or history resource." :
+        !st.model.KnownMulti() ? "Requires a tested mask-capable NR model." :
+        !ModelCanKeepHaze(st.model, d.model, d.skyStructure) ?
+            "Requires positive Local tone. With Auto mask use Average or Keep the lower." : nullptr;
+    ImGui::BeginDisabled(hazeReason != nullptr);
+    commit |= Bool("KeepHaze", "Keep haze", &d.keepHaze, def.keepHaze);
+    Explain(hazeReason ? hazeReason : "Reduce Local tone on distant, muted surfaces using depth and the model input.\n"
+            "Preserves Local structure and your sky settings. The mask is an estimate.");
     ImGui::EndDisabled();
     commit |= Float("HighlightProtection", "Protect whites", &d.highlightProtection, 0, 100, 101, false,
                     def.highlightProtection, "%.0f%%");
@@ -902,11 +919,29 @@ void HdrInput(Settings& d, const NrStatusState& st, bool have, bool& commit)
     commit |= Choice("WhiteSource", "White source", &d.whiteSource, g_defaults.whiteSource, whites, 4, unavailable);
     const WhiteSource selected = i.White(d.whiteSource);
     const bool fallback = d.whiteSource != WhiteSource::Auto && d.whiteSource != selected;
-    ImGui::TextDisabled("%s%s%s", fallback ? "Fallback   " : "Using   ", NrWhiteName(i, selected),
-                        i.badTexture ? "   (invalid exposure)" : "");
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("%s%s", fallback ? "Fallback   " : "Using   ", NrWhiteName(i, selected));
     Explain("Auto uses the game's exposure texture, then the scene meter. Your preference is retained.");
+    float suggested = 0.0f;
+    const bool canFit = have && !st.Blocked() && !st.pending && d.enabled && d.detailStrength > 0.0f &&
+                        !d.autoWhites && !commit && NrInputEV(d.generation, &suggested);
+    char fit[48] = "Fit EV###FitEV";
+    if (canFit) snprintf(fit, sizeof fit, "Fit EV  %+.2f###FitEV", double(suggested));
+    const float fitWidth = 7.5f * ImGui::GetFontSize();
+    AlignRight(fitWidth);
+    ImGui::BeginDisabled(!canFit);
+    if (ImGui::Button(fit, ImVec2(fitWidth, 0)))
+    {
+        d.whiteEV = suggested;
+        commit = true;
+    }
+    Record("FitEV");
+    Explain("Use one recent frame to reserve model input headroom. Choose a representative view.\n"
+            "Saves a fixed White point. Calibrate Protect whites afterwards.");
+    ImGui::EndDisabled();
     commit |= Float("WhiteEV", "White point", &d.whiteEV, -4, 4, 49, true, g_defaults.whiteEV, "%+.2f EV");
-    Explain("White point for the model's input in stops. This does not set the display peak.");
+    Explain("Higher values lower the light entering NR and leave more highlight headroom.\n"
+            "The inverse mapping restores the scale. This does not set display brightness.");
     commit |= Float("Shoulder", "Shoulder", &d.shoulder, 0.50f, 0.95f, 46, false, g_defaults.shoulder, "%.2f");
     Explain("Start compressing highlights at this fraction of input white.\n"
             "Use Protect whites on Pure NR+ to limit new peaks.");
@@ -998,7 +1033,7 @@ bool ModelPage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
     }
     ImGui::Separator();
 
-    const ModelSkyMask sky { (d.materialMask && st.materialUsed) ||
+    const ModelSkyMask sky { st.hazeActive || (d.materialMask && st.materialUsed) ||
         (st.inputs.Mask() && (d.skyTone != 1.0f || d.skyStructure != 1.0f)), d.skyStructure };
     const bool excludesAuto = ModelExternalExcludesAuto(st.model, mm, sky);
     const char* const masks[] = { "Off", "On" };
@@ -1047,6 +1082,7 @@ bool ModelPage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
     {
         mm = {};
         d.materialMask = def.materialMask;
+        d.keepHaze = def.keepHaze;
         d.secondPass = def.secondPass;
         d.preFG = def.preFG;
         d.passDetail = def.passDetail;

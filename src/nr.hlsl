@@ -343,6 +343,22 @@ float3 SkyLighting(float3 source, float3 proxy, float3 model, bool linearHdr)
     return lerp(source, sky, confidence);
 }
 
+// One monotone luminance curve for all depths. No source RGB is blended
+// into model detail. Above the last measured band, keep the endpoint gain.
+float3 MatchRange(float3 light, float white, bool linearHdr)
+{
+    if (!(g.reserved & NR_MATCH_RANGE) || any(light < 0.0)) return light;
+    const uint4 stamp = gDump.Load4(NR_RANGE_OFFSET);
+    if (stamp.x != g.frame || stamp.w != 1u) return light;
+    const float4 x = asfloat(gDump.Load4(NR_RANGE_OFFSET + 16));
+    const float4 y = asfloat(gDump.Load4(NR_RANGE_OFFSET + 32));
+    const float level = log2(max(1e-8, dot(light, kLuma) / white));
+    const float3 t = saturate((level - x.xyz) / max(0.001, x.yzw - x.xyz));
+    const float ev = y.x + dot(y.yzw - y.xyz, t*t*(3.0 - 2.0*t));
+    const float scale = min(exp2(ev), (linearHdr ? kMaxOutput : 1.0) / max(1e-8, Max3(light)));
+    return light * scale;
+}
+
 // A bright light keeps its immediate response. Both lighting paths meet in linear light.
 // Their highlights are protected separately and the player's manual grade is applied once.
 float3 ProtectOutput(float3 direct, float3 frame, float white, bool linearHdr, float exposure,
@@ -360,14 +376,18 @@ float3 ProtectOutput(float3 direct, float3 frame, float white, bool linearHdr, f
             factor = min(factor, 1.0 / max(Max3(light), 1.0e-8));
         light *= factor;
     }
+    const float3 uncorrected = light;
+    light = MatchRange(light, white, linearHdr);
     const float peak = Max3(light);
     const float rolled = NrProtectedPeak(peak, Max3(source), white, linearHdr, g.highlightCompression);
     if (rolled < peak)
         light *= rolled / peak;
-    else if (sky == 0.0 && factor == 1.0 && (g.flags & (NR_FLAG_GRADE | NR_FLAG_BANDS)) == 0)
+    else if (sky == 0.0 && factor == 1.0 && all(light == uncorrected) &&
+             (g.flags & (NR_FLAG_GRADE | NR_FLAG_BANDS)) == 0)
         return direct; // preserve even the SDR code values exactly
     if (sky > 0.0)
     {
+        skyLight = MatchRange(skyLight, white, linearHdr);
         const float skyPeak = Max3(skyLight);
         const float protectedPeak = NrProtectedPeak(skyPeak, Max3(source), white, linearHdr, g.highlightCompression);
         if (protectedPeak < skyPeak)
@@ -642,6 +662,43 @@ float4 DumpProxy(uint2 id, bool linearHdr)
 #include "material.hlsli"
 #include "nr_layers.hlsli"
 groupshared uint2 uiMatches[64];
+// Depth separates the foreground from a possible veil. A muted, raised
+// shadow floor shared by several nearby samples adds evidence. A saturated
+// surface, a nearly black silhouette or a glint alone cannot set the mask.
+// Work in the exact display proxy fed to the model, never in raw HDR units.
+float HazeConfidence(uint2 q, float d)
+{
+    const uint4 range = gDump.Load4(NR_HAZE_RANGE);
+    if (range.w != g.frame || range.y < 256 || !isfinite(d) || d <= 0 || d >= 1 ||
+        IsSky(d) || (g.flags & NR_DEPTH_NO_SKY)) return 0.0;
+    const float distance = -SurfaceLogDepth(d, 0) - asfloat(range.x);
+    const float farWeight = smoothstep(0.65, 2.35, distance);
+    if (farWeight <= 0) return 0.0;
+    const uint2 size = uint2(g.width, g.height);
+    const int2 center = int2((2 * q + 1) * size / (2 * uint2(g.guideWidth, g.guideHeight)));
+    const int step = max(1, int(g.width / 320));
+    float floorLight = 0, light = 0, square = 0, saturation = 0;
+    [unroll] for (int j = 0; j < 5; ++j)
+    {
+        const int2 dir = int2(j == 1 ? -1 : j == 2 ? 1 : 0, j == 3 ? -1 : j == 4 ? 1 : 0);
+        const int2 where = clamp(center + step * dir, 0, int2(size) - 1);
+        const float3 c = gProxy.Load(int3(where, 0)).rgb;
+        const float lo = min(c.r, min(c.g, c.b));
+        const float y = dot(c, kLuma);
+        floorLight += lo;
+        saturation += 1.0 - lo / max(Max3(c), 0.001);
+        light += y;
+        square += y*y;
+    }
+    const float y = light * 0.2;
+    const float spread = sqrt(max(0, square * 0.2 - y*y)) / (y + 0.10);
+    const float veil = smoothstep(0.058, 0.172, floorLight * 0.2)
+                     * (1.0 - smoothstep(0.22, 0.45, saturation * 0.2))
+                     * (1.0 - smoothstep(0.14, 0.37, spread))
+                     * (1.0 - smoothstep(0.68, 0.90, y));
+    return isfinite(veil) ? farWeight * veil : 0.0;
+}
+
 [numthreads(8, 8, 1)]
 void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex)
 {
@@ -723,6 +780,17 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         if (id.x < g.outWidth && id.y < g.outHeight) gTarget[id.xy] = MaterialControls(id.xy);
         return;
     }
+    if (g.mode == NR_MODE_HAZE)
+    {
+        if (id.x >= g.outWidth || id.y >= g.outHeight) return;
+        const float d = GuideDepth(id.xy);
+        const bool sky = IsSky(d);
+        float4 mask = g.part != 0 ? gModel.Load(int3(id.xy, 0)) :
+                      float4(1.0, sky ? g.skyTone : 1.0, sky ? g.skyStructure : 1.0, 1.0);
+        if (!sky) mask.g *= 1.0 - 0.78 * HazeConfidence(id.xy, d);
+        gTarget[id.xy] = mask;
+        return;
+    }
     if (g.mode == NR_MODE_SKY)
     {
         // The control mask, one texel per depth texel: .x times Intensity (the model's final blend), .y times
@@ -795,11 +863,13 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
 
     // A separate sparse dispatch uses the *same* current scene, pass mix, regional
     // corrections and sky as the composite. Never write u0 (scene) or u2 (pre-FG).
-    const bool measuring = g.mode == NR_MODE_WHITE_SAMPLE;
+    const bool rangeSample = g.mode == NR_MODE_RANGE_SAMPLE;
+    const bool measuring = rangeSample || g.mode == NR_MODE_WHITE_SAMPLE;
     uint tap = 0;
     if (measuring)
     {
-        const uint2 grid = uint2(NrWhiteCols(g.width), NrWhiteRows(g.height));
+        const uint2 grid = rangeSample ? uint2(g.outWidth, g.outHeight) :
+                           uint2(NrWhiteCols(g.width), NrWhiteRows(g.height));
         if (id.x >= 2 * grid.x || id.y >= grid.y) return;
         const uint2 cell = uint2(id.x / 2, id.y);
         const uint2 size = uint2(g.width, g.height);
@@ -921,7 +991,10 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
                 write = true;
             }
         }
-        else if (all(isfinite(model)) && (changed || useSky || (protect && (grade || exposure != 1.0 || g.nrContrast > 0.0))))
+        // An isolated pixel can round to the proxy code at a curve crossing.
+        // It must receive the same global correction as its neighbours.
+        else if (all(isfinite(model)) && (changed || useSky || (protect &&
+                 (grade || exposure != 1.0 || g.nrContrast > 0.0 || (g.reserved & NR_MATCH_RANGE)))))
         {
             float3 direct = frame.rgb;
             const float3 source = linearHdr ? frame.rgb : ProxyLinear(frame.rgb);
@@ -983,6 +1056,13 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
             ((g.flags & NR_FLAG_LATE_HDR) && Max3(a) >= 2.0)) return;
         const float2 peaks = float2(Max3(a), Max3(b));
         const float2 luma = float2(dot(a, kLuma), dot(b, kLuma));
+        if (rangeSample)
+        {
+            // Exclude true black bars. Keep real shadow crush in either image.
+            if (luma.x > 1.0e-5 && all(isfinite(luma)))
+                gDump.Store2(tap, asuint(log2(max(luma, 1.0e-6))));
+            return;
+        }
         gDump.Store2(tap, uint2(clamp(round(peaks * NR_WHITE_SCALE), 0, 65534)) |
                          (uint2(clamp(round(luma * NR_WHITE_SCALE), 0, 65534)) << 16));
         return;

@@ -428,6 +428,7 @@ struct Nr
 
     // Set by the menu (NrPreview): LogClock() of its last call.
     std::atomic<double> previewAskedAt { -1.0e9 };
+    std::atomic<double> evAskedAt { -1.0e9 };
     // The rest is under g_lock.
     bool settingsLoaded = false;
     bool wasDisabled = false; // skipping the pass left the model's history stale: reset when NR is back
@@ -533,6 +534,9 @@ struct Nr
     // What the game's depth adds (DilateMotion, the sky sliders): made the first frame each is wanted and again when
     // the guides change size or format, kept otherwise. Both rest in the UAV state.
     Texture dilated; // the motion vectors dilated by depth, in the motion vectors' own typed format
+    Texture hazeMask; // a distinct target so a material or aligned mask stays intact
+    bool hazeFailed = false, hazeActive = false;
+    double hazeClock = 0.0;
     Texture mask;    // the control mask: R16G16B16A16_FLOAT, one texel per depth texel
     bool dilatedFailed = false;
     bool maskFailed = false;
@@ -558,6 +562,7 @@ struct Nr
     NrSchedule previewSchedule;
     unsigned previewKind = 0; // requested content; a change restarts both schedules
     bool statsForLog = false; // the copy in flight was asked for by the log; else by the preview alone
+    double statsAt = -1.0e9;
     FrameInfo statsInfo;
 
     // The preview picture: made the first frame the menu asks for it, dropped when it stops asking.
@@ -597,6 +602,13 @@ NrObserverGate observers;
 // round); the menu holds the lock only to copy it out, so the render thread never waits longer than that copy.
 SRWLOCK g_previewLock = SRWLOCK_INIT;
 NrPreviewState g_preview = {};
+struct InputSuggestion
+{
+    unsigned generation{};
+    double captured = -1.0e9;
+    float value{};
+};
+InputSuggestion g_inputSuggestion; // guarded by g_previewLock
 
 void Off(const char* reason)
 {
@@ -1742,6 +1754,21 @@ void CollectStats(bool previewing)
     g_nr.statsPending = false;
     if (previewing)
         PublishStats(g_nr.statsInfo, slot);
+    if (LogClock() - g_nr.evAskedAt.load(std::memory_order_relaxed) < 0.3)
+    {
+        const auto& f = g_nr.statsInfo;
+        InputSuggestion next;
+        const auto* words = reinterpret_cast<const uint32_t*>(slot);
+        if (f.modelRan && (f.flags & NR_FLAG_LINEAR_HDR) && !(f.flags & NR_FLAG_LATE_HDR) &&
+            NrWhite::FitInput(words + NR_S_MAX_HIST, words + NR_S_COUNTS, f.whiteEV, f.shoulder, next.value))
+        {
+            next.generation = f.generation;
+            next.captured = g_nr.statsAt;
+        }
+        AcquireSRWLockExclusive(&g_previewLock);
+        g_inputSuggestion = next;
+        ReleaseSRWLockExclusive(&g_previewLock);
+    }
     if (g_nr.statsForLog)
     {
         memcpy(g_sample.words, slot, sizeof g_sample.words);
@@ -2447,7 +2474,9 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     }
     const bool preview = previewing && g_nr.previewSchedule.Due(now) && EnsurePreview(f);
     const bool logStats = g_nr.statsWanted.load(std::memory_order_relaxed);
-    const bool panelStats = previewing && g_nr.panelStatsSchedule.Due(now);
+    const bool inputStats = linear && !f.displayFlags &&
+                            now - g_nr.evAskedAt.load(std::memory_order_relaxed) < 0.3;
+    const bool panelStats = (previewing || inputStats) && g_nr.panelStatsSchedule.Due(now);
     const bool stats = !g_nr.statsPending && (logStats || panelStats) && EnsureStats();
     if (stats && logStats)
         g_nr.statsWanted.store(false, std::memory_order_relaxed);
@@ -2471,8 +2500,18 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
                         EnsureGuide(&g_nr.dilated, motionView, f.motionWidth, f.motionHeight, &g_nr.dilatedFailed,
                                     "dilated motion vector");
     const bool material = MaterialCurrent(f);
-    const Texture& control = material && alignedMask ? *alignedMask : g_nr.mask;
-    const bool sky = material || (SkyWanted(s) && f.inputs.Mask() &&
+    const Texture& originalMask = material && alignedMask ? *alignedMask : g_nr.mask;
+    const bool haze = s.keepHaze && stabilize && !scaled && f.inputs.Mask() &&
+                      ModelCanKeepHaze(g_nr.model, s.model, s.skyStructure) &&
+                      EnsureGuide(&g_nr.hazeMask, DXGI_FORMAT_R16G16B16A16_FLOAT, f.guideWidth, f.guideHeight,
+                                  &g_nr.hazeFailed, "haze control mask");
+    if (g_nr.hazeActive != haze)
+    {
+        Log("NR: depth-guided LocalTone mask %s, material=%d", haze ? "on" : "off", int(material));
+        g_nr.hazeActive = haze;
+    }
+    const Texture& control = haze ? g_nr.hazeMask : originalMask;
+    const bool sky = haze || material || (SkyWanted(s) && f.inputs.Mask() &&
                      EnsureGuide(&g_nr.mask, DXGI_FORMAT_R16G16B16A16_FLOAT, f.guideWidth, f.guideHeight,
                                  &g_nr.maskFailed, "control mask"));
     const bool showSky = (constants.flags & NR_FLAG_SHOW_SKY) != 0;
@@ -2540,7 +2579,10 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     if (dilate)
         WriteTable(dilateTable, { depthV, { f.motion, motionView, true }, none, none, none, none, none },
                    { g_nr.dilated.resource, g_nr.dilated.format }, nullptr);
-    if (sky && !material)
+    if (haze)
+        WriteTable(skyTable, { depthV, material ? View{originalMask.resource, originalMask.format} : none,
+                               proxyV, none, none, none, none }, { control.resource, control.format }, lightingBuffer);
+    else if (sky && !material)
         WriteTable(skyTable, { depthV, none, none, none, none, none, none }, { g_nr.mask.resource, g_nr.mask.format },
                    nullptr);
     const unsigned groupsX = Groups(f.width, 8);
@@ -2625,7 +2667,34 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         c.outHeight = f.motionHeight;
         Dispatch(list, g_nr.pipeline, dilateTable, c, Groups(f.motionWidth, 8), Groups(f.motionHeight, 8));
     }
-    if (sky && !material)
+    if (haze)
+    {
+        // Read the actual, full-size proxy after encoding. Material producers
+        // (including lens alignment) expect to get their original UAV back.
+        constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
+        Transition(&barriers[0], g_nr.proxy.resource, write, read);
+        Transition(&barriers[1], g_nr.lighting.resource, common, write);
+        if (material) Transition(&barriers[2], originalMask.resource, write, read);
+        list->ResourceBarrier(material ? 3 : 2, barriers);
+        NrConstants c = constants;
+        c.outWidth = f.guideWidth;
+        c.outHeight = f.guideHeight;
+        c.part = material ? 1u : 0u;
+        c.seconds = f.reset || g_nr.resetNext ? 0.0f : float(now - g_nr.hazeClock);
+        g_nr.hazeClock = now;
+        c.mode = NR_STATS_HAZE;
+        Dispatch(list, g_nr.statsPipeline, skyTable, c, 1, 1);
+        UavBarrier(&barriers[0], g_nr.lighting.resource);
+        list->ResourceBarrier(1, barriers);
+        c.mode = NR_MODE_HAZE;
+        Dispatch(list, g_nr.pipeline, skyTable, c, Groups(f.guideWidth, 8), Groups(f.guideHeight, 8));
+        Transition(&barriers[0], g_nr.lighting.resource, write, common);
+        if (material) Transition(&barriers[1], originalMask.resource, read, write);
+        list->ResourceBarrier(material ? 2 : 1, barriers);
+    }
+    else if (sky && !material)
     {
         NrConstants c = constants;
         c.mode = NR_MODE_SKY;
@@ -2634,8 +2703,9 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         Dispatch(list, g_nr.pipeline, skyTable, c, Groups(f.guideWidth, 8), Groups(f.guideHeight, 8));
     }
     count = 0;
-    Transition(&barriers[count++], g_nr.proxy.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (!haze)
+        Transition(&barriers[count++], g_nr.proxy.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (stats)
         UavBarrier(&barriers[count++], g_nr.stats.resource);
     if (dilate)
@@ -2785,6 +2855,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
             Transition(&barriers[count++], g_nr.lighting.resource, D3D12_RESOURCE_STATE_COMMON,
                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         list->ResourceBarrier(count, barriers);
+        float rangeSeconds = 0.0f;
         if (stabilize)
         {
             // Use this frame's proxy and model before compositing. Never sample a periodic log readback.
@@ -2799,6 +2870,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
                                  g_nr.adaptiveDepth != stableDepth || g_nr.adaptiveMotion != stableMotion ||
                                  g_nr.renderScale != f.inputs.renderScale;
             c.seconds = restart ? 0.0f : float(dt);
+            rangeSeconds = c.seconds;
             g_nr.stabilityClock = now;
             g_nr.stability = true;
             g_nr.adaptiveDepth = stableDepth;
@@ -2871,6 +2943,25 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
             LayerBarrier(list,proof.lighting.resource,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
         }
 #endif
+        if (stabilize && s.matchRange && !scaled && f.width >= 32 && f.height >= 16)
+        {
+            // Use the same pre-protection scene as Auto whites. Reuse its
+            // scratch only before the one-shot measurement is recorded.
+            auto r = NrWhite::Probe(constants);
+            r.mode = NR_MODE_RANGE_SAMPLE;
+            r.splitX = 0; // the divider must never influence the curve
+            r.seconds = rangeSeconds;
+            r.outWidth = Min(NR_RANGE_COLS, f.width / 2u);
+            r.outHeight = Min(NR_RANGE_ROWS, f.height);
+            Dispatch(list, g_nr.pipeline, finalTable, r, Groups(2 * r.outWidth, 8), Groups(r.outHeight, 8));
+            UavBarrier(&barriers[0], g_nr.lighting.resource);
+            UavBarrier(&barriers[1], f.output);
+            list->ResourceBarrier(2, barriers);
+            r.mode = NR_STATS_RANGE;
+            Dispatch(list, g_nr.statsPipeline, finalTable, r, 1, 1);
+            list->ResourceBarrier(1, barriers);
+            constants.reserved |= NR_MATCH_RANGE;
+        }
         if (sampleWhites)
         {
             auto& w = whiteProbe;
@@ -2964,6 +3055,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     if (stats)
     {
         CopyOut(list, g_nr.stats, g_nr.statsReadback, (frameIndex % kStatsSlots) * kStatsSlotBytes);
+        g_nr.statsAt = now;
         g_nr.statsInfo = Info(f, s, source, constants, frameIndex, feature);
         g_nr.statsInfo.modelRan = delivered;
         g_nr.statsForLog = logStats;
@@ -3518,6 +3610,8 @@ void PublishStatus(const Evaluation& current, unsigned feature, Skip skip)
     g_status.adaptiveFlags=live && MaterialCurrent(f)?f.adaptiveFlags:0;
     g_status.adaptiveFX=f.adaptiveFX;
     g_status.materialUsed=live && MaterialCurrent(f)?f.materialUsed:0;
+    g_status.hazeActive = live && g_nr.hazeActive;
+    g_status.hazeFailed = g_nr.hazeFailed;
     g_status.secondActive=live && second.active;
     g_status.secondFailed=second.failed;
     g_status.preFGSeen=fg.recent;
@@ -3684,6 +3778,7 @@ Skip Evaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* params, cons
         g_nr.sourceId.store(source.id, std::memory_order_relaxed);
         // Retry optional resources once on a new DLSS source. A failure on
         // the previous source should not disable the controls for this one.
+        g_nr.hazeFailed = g_nr.hazeActive = false;
         g_nr.maskFailed = g_nr.dilatedFailed = g_nr.previewFailed = false;
         g_nr.meterFailed = g_nr.lightingFailed = false;
         NoteReset(kResetHandle);
@@ -3931,7 +4026,7 @@ unsigned ReleaseEverything()
     g_nr.parked.clear();
     Texture* const textures[] = { &g_nr.proxy, &g_nr.modelOutput, &g_nr.depthClone, &g_nr.motionClone, &g_nr.preview,
                                   &g_nr.scene, &g_nr.dilated,     &g_nr.mask,       &g_nr.slope,       &g_nr.value,
-                                  &g_nr.raw, &late.colour, &late.depth, &late.motion,
+                                  &g_nr.raw, &g_nr.hazeMask, &late.colour, &late.depth, &late.motion,
                                   &late.alignedDepth, &late.alignedMotion, &late.alignedMask, &late.previousField,
                                   &uic.scene,&uic.depth,&uic.motion,&uic.work.original,&uic.work.coverage,
                                   &uic.work.packed,&uic.work.check };
@@ -4148,6 +4243,19 @@ bool NrStatus(NrStatusState* out)
     }
     ReleaseSRWLockShared(&g_statusLock);
     return out->observed;
+}
+
+bool NrInputEV(unsigned generation, float* ev)
+{
+    const double now = LogClock();
+    const double last = g_nr.evAskedAt.exchange(now, std::memory_order_relaxed);
+    AcquireSRWLockShared(&g_previewLock);
+    const auto fit = g_inputSuggestion;
+    ReleaseSRWLockShared(&g_previewLock);
+    if (fit.generation != generation || now - fit.captured > 0.6 || now - last > 0.3)
+        return false;
+    *ev = fit.value;
+    return true;
 }
 
 bool NrPreview(NrPreviewState* out)

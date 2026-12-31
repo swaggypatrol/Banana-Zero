@@ -4114,6 +4114,8 @@ void TestGameContrast(const Format& f)
 // full-size render targets byte-for-byte untouched.
 #include "lens_test.inl"
 
+#include "range_test.inl"
+
 void TestWhiteUI()
 {
     constexpr UINT w = 256, h = 128, n = w * h;
@@ -5512,6 +5514,11 @@ int main(int argc, char** argv)
     Init(software);
     TestAdaptive();
     TestMaterial();
+    TestInputFit();
+    TestMatchRange(kHalf, true);
+    TestMatchRange(kUnorm, false);
+    TestMatchRange(kHalf, false);
+    TestHaze();
     if (software)
     {
         TestDawn();

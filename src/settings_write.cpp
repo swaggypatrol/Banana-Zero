@@ -153,6 +153,8 @@ Plan MakePlan(const Settings& s)
     Add(&plan, "ExposureStability", nullptr, !s.adaptive, s.adaptive ? "scene" : "off");
     Omit(&plan, "NRContrast");
     AddBool(&plan, "NRSky", s.nrSky, d.nrSky);
+    AddBool(&plan, "MatchRange", s.matchRange, d.matchRange);
+    AddBool(&plan, "KeepHaze", s.keepHaze, d.keepHaze);
     // Discard even a hand-written test switch. Never include the live value in the writer or dirty check.
     Omit(&plan, "HighlightTest");
     AddFloat(&plan, "DetailStrength", s.detailStrength, d.detailStrength);
