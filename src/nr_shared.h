@@ -60,8 +60,6 @@
 #define NR_MODE_RANGE_SAMPLE 15 // sparse original and pre-guard NR luminance pairs
 #define NR_STATS_RANGE 11       // match game shadows, shoulder and bright tail
 #define NR_MATCH_RANGE 4u       // composite-only bit in reserved
-#define NR_MODE_HAZE 14       // depth, optional base mask and NR proxy -> tone-only attenuation
-#define NR_STATS_HAZE 10      // one group measures foreground depth from the current frame
 #define NR_MODE_SKY 6         // the game's depth -> the control mask: the sky sliders on the sky, 1 elsewhere
 #define NR_MODE_UNCOVER 9 // restore scene RGB from UI-corrected pass one
 #define NR_MODE_LAYERS 10 // extract only the second model's change
@@ -157,8 +155,7 @@
 #define NR_REGION_BANKS (NR_LIGHT_OFFSET + NR_REGION_RECORDS * 16)
 #define NR_REGION_STRIDE 80
 #define NR_RANGE_OFFSET (NR_REGION_BANKS + 2 * NR_REGION_RECORDS * NR_REGION_STRIDE)
-#define NR_HAZE_RANGE (NR_RANGE_OFFSET + 48) // foreground depth, sample count, projection tag, frame
-#define NR_STABILITY_BYTES (NR_HAZE_RANGE + 16)
+#define NR_STABILITY_BYTES (NR_RANGE_OFFSET + 48)
 #define NR_RANGE_COLS 96u
 #define NR_RANGE_ROWS 54u
 

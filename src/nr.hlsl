@@ -662,43 +662,6 @@ float4 DumpProxy(uint2 id, bool linearHdr)
 #include "material.hlsli"
 #include "nr_layers.hlsli"
 groupshared uint2 uiMatches[64];
-// Depth separates the foreground from a possible veil. A muted, raised
-// shadow floor shared by several nearby samples adds evidence. A saturated
-// surface, a nearly black silhouette or a glint alone cannot set the mask.
-// Work in the exact display proxy fed to the model, never in raw HDR units.
-float HazeConfidence(uint2 q, float d)
-{
-    const uint4 range = gDump.Load4(NR_HAZE_RANGE);
-    if (range.w != g.frame || range.y < 256 || !isfinite(d) || d <= 0 || d >= 1 ||
-        IsSky(d) || (g.flags & NR_DEPTH_NO_SKY)) return 0.0;
-    const float distance = -SurfaceLogDepth(d, 0) - asfloat(range.x);
-    const float farWeight = smoothstep(0.65, 2.35, distance);
-    if (farWeight <= 0) return 0.0;
-    const uint2 size = uint2(g.width, g.height);
-    const int2 center = int2((2 * q + 1) * size / (2 * uint2(g.guideWidth, g.guideHeight)));
-    const int step = max(1, int(g.width / 320));
-    float floorLight = 0, light = 0, square = 0, saturation = 0;
-    [unroll] for (int j = 0; j < 5; ++j)
-    {
-        const int2 dir = int2(j == 1 ? -1 : j == 2 ? 1 : 0, j == 3 ? -1 : j == 4 ? 1 : 0);
-        const int2 where = clamp(center + step * dir, 0, int2(size) - 1);
-        const float3 c = gProxy.Load(int3(where, 0)).rgb;
-        const float lo = min(c.r, min(c.g, c.b));
-        const float y = dot(c, kLuma);
-        floorLight += lo;
-        saturation += 1.0 - lo / max(Max3(c), 0.001);
-        light += y;
-        square += y*y;
-    }
-    const float y = light * 0.2;
-    const float spread = sqrt(max(0, square * 0.2 - y*y)) / (y + 0.10);
-    const float veil = smoothstep(0.058, 0.172, floorLight * 0.2)
-                     * (1.0 - smoothstep(0.22, 0.45, saturation * 0.2))
-                     * (1.0 - smoothstep(0.14, 0.37, spread))
-                     * (1.0 - smoothstep(0.68, 0.90, y));
-    return isfinite(veil) ? farWeight * veil : 0.0;
-}
-
 [numthreads(8, 8, 1)]
 void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex)
 {
@@ -778,17 +741,6 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
     if (g.mode == NR_MODE_MATERIAL)
     {
         if (id.x < g.outWidth && id.y < g.outHeight) gTarget[id.xy] = MaterialControls(id.xy);
-        return;
-    }
-    if (g.mode == NR_MODE_HAZE)
-    {
-        if (id.x >= g.outWidth || id.y >= g.outHeight) return;
-        const float d = GuideDepth(id.xy);
-        const bool sky = IsSky(d);
-        float4 mask = g.part != 0 ? gModel.Load(int3(id.xy, 0)) :
-                      float4(1.0, sky ? g.skyTone : 1.0, sky ? g.skyStructure : 1.0, 1.0);
-        if (!sky) mask.g *= 1.0 - 0.78 * HazeConfidence(id.xy, d);
-        gTarget[id.xy] = mask;
         return;
     }
     if (g.mode == NR_MODE_SKY)

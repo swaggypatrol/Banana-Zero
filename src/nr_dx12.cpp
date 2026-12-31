@@ -534,9 +534,6 @@ struct Nr
     // What the game's depth adds (DilateMotion, the sky sliders): made the first frame each is wanted and again when
     // the guides change size or format, kept otherwise. Both rest in the UAV state.
     Texture dilated; // the motion vectors dilated by depth, in the motion vectors' own typed format
-    Texture hazeMask; // a distinct target so a material or aligned mask stays intact
-    bool hazeFailed = false, hazeActive = false;
-    double hazeClock = 0.0;
     Texture mask;    // the control mask: R16G16B16A16_FLOAT, one texel per depth texel
     bool dilatedFailed = false;
     bool maskFailed = false;
@@ -2500,18 +2497,8 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
                         EnsureGuide(&g_nr.dilated, motionView, f.motionWidth, f.motionHeight, &g_nr.dilatedFailed,
                                     "dilated motion vector");
     const bool material = MaterialCurrent(f);
-    const Texture& originalMask = material && alignedMask ? *alignedMask : g_nr.mask;
-    const bool haze = s.keepHaze && stabilize && !scaled && f.inputs.Mask() &&
-                      ModelCanKeepHaze(g_nr.model, s.model, s.skyStructure) &&
-                      EnsureGuide(&g_nr.hazeMask, DXGI_FORMAT_R16G16B16A16_FLOAT, f.guideWidth, f.guideHeight,
-                                  &g_nr.hazeFailed, "haze control mask");
-    if (g_nr.hazeActive != haze)
-    {
-        Log("NR: depth-guided LocalTone mask %s, material=%d", haze ? "on" : "off", int(material));
-        g_nr.hazeActive = haze;
-    }
-    const Texture& control = haze ? g_nr.hazeMask : originalMask;
-    const bool sky = haze || material || (SkyWanted(s) && f.inputs.Mask() &&
+    const Texture& control = material && alignedMask ? *alignedMask : g_nr.mask;
+    const bool sky = material || (SkyWanted(s) && f.inputs.Mask() &&
                      EnsureGuide(&g_nr.mask, DXGI_FORMAT_R16G16B16A16_FLOAT, f.guideWidth, f.guideHeight,
                                  &g_nr.maskFailed, "control mask"));
     const bool showSky = (constants.flags & NR_FLAG_SHOW_SKY) != 0;
@@ -2579,10 +2566,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     if (dilate)
         WriteTable(dilateTable, { depthV, { f.motion, motionView, true }, none, none, none, none, none },
                    { g_nr.dilated.resource, g_nr.dilated.format }, nullptr);
-    if (haze)
-        WriteTable(skyTable, { depthV, material ? View{originalMask.resource, originalMask.format} : none,
-                               proxyV, none, none, none, none }, { control.resource, control.format }, lightingBuffer);
-    else if (sky && !material)
+    if (sky && !material)
         WriteTable(skyTable, { depthV, none, none, none, none, none, none }, { g_nr.mask.resource, g_nr.mask.format },
                    nullptr);
     const unsigned groupsX = Groups(f.width, 8);
@@ -2667,34 +2651,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         c.outHeight = f.motionHeight;
         Dispatch(list, g_nr.pipeline, dilateTable, c, Groups(f.motionWidth, 8), Groups(f.motionHeight, 8));
     }
-    if (haze)
-    {
-        // Read the actual, full-size proxy after encoding. Material producers
-        // (including lens alignment) expect to get their original UAV back.
-        constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
-        Transition(&barriers[0], g_nr.proxy.resource, write, read);
-        Transition(&barriers[1], g_nr.lighting.resource, common, write);
-        if (material) Transition(&barriers[2], originalMask.resource, write, read);
-        list->ResourceBarrier(material ? 3 : 2, barriers);
-        NrConstants c = constants;
-        c.outWidth = f.guideWidth;
-        c.outHeight = f.guideHeight;
-        c.part = material ? 1u : 0u;
-        c.seconds = f.reset || g_nr.resetNext ? 0.0f : float(now - g_nr.hazeClock);
-        g_nr.hazeClock = now;
-        c.mode = NR_STATS_HAZE;
-        Dispatch(list, g_nr.statsPipeline, skyTable, c, 1, 1);
-        UavBarrier(&barriers[0], g_nr.lighting.resource);
-        list->ResourceBarrier(1, barriers);
-        c.mode = NR_MODE_HAZE;
-        Dispatch(list, g_nr.pipeline, skyTable, c, Groups(f.guideWidth, 8), Groups(f.guideHeight, 8));
-        Transition(&barriers[0], g_nr.lighting.resource, write, common);
-        if (material) Transition(&barriers[1], originalMask.resource, read, write);
-        list->ResourceBarrier(material ? 2 : 1, barriers);
-    }
-    else if (sky && !material)
+    if (sky && !material)
     {
         NrConstants c = constants;
         c.mode = NR_MODE_SKY;
@@ -2703,9 +2660,8 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         Dispatch(list, g_nr.pipeline, skyTable, c, Groups(f.guideWidth, 8), Groups(f.guideHeight, 8));
     }
     count = 0;
-    if (!haze)
-        Transition(&barriers[count++], g_nr.proxy.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    Transition(&barriers[count++], g_nr.proxy.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (stats)
         UavBarrier(&barriers[count++], g_nr.stats.resource);
     if (dilate)
@@ -3610,8 +3566,6 @@ void PublishStatus(const Evaluation& current, unsigned feature, Skip skip)
     g_status.adaptiveFlags=live && MaterialCurrent(f)?f.adaptiveFlags:0;
     g_status.adaptiveFX=f.adaptiveFX;
     g_status.materialUsed=live && MaterialCurrent(f)?f.materialUsed:0;
-    g_status.hazeActive = live && g_nr.hazeActive;
-    g_status.hazeFailed = g_nr.hazeFailed;
     g_status.secondActive=live && second.active;
     g_status.secondFailed=second.failed;
     g_status.preFGSeen=fg.recent;
@@ -3778,7 +3732,6 @@ Skip Evaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* params, cons
         g_nr.sourceId.store(source.id, std::memory_order_relaxed);
         // Retry optional resources once on a new DLSS source. A failure on
         // the previous source should not disable the controls for this one.
-        g_nr.hazeFailed = g_nr.hazeActive = false;
         g_nr.maskFailed = g_nr.dilatedFailed = g_nr.previewFailed = false;
         g_nr.meterFailed = g_nr.lightingFailed = false;
         NoteReset(kResetHandle);
@@ -4026,7 +3979,7 @@ unsigned ReleaseEverything()
     g_nr.parked.clear();
     Texture* const textures[] = { &g_nr.proxy, &g_nr.modelOutput, &g_nr.depthClone, &g_nr.motionClone, &g_nr.preview,
                                   &g_nr.scene, &g_nr.dilated,     &g_nr.mask,       &g_nr.slope,       &g_nr.value,
-                                  &g_nr.raw, &g_nr.hazeMask, &late.colour, &late.depth, &late.motion,
+                                  &g_nr.raw, &late.colour, &late.depth, &late.motion,
                                   &late.alignedDepth, &late.alignedMotion, &late.alignedMask, &late.previousField,
                                   &uic.scene,&uic.depth,&uic.motion,&uic.work.original,&uic.work.coverage,
                                   &uic.work.packed,&uic.work.check };

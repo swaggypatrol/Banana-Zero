@@ -192,16 +192,6 @@ inline bool ModelExternalExcludesAuto(const ModelCapabilities& caps, const Model
     return m.maskBlendMode.set && (m.maskBlendMode.value == 0 || m.maskBlendMode.value > 3);
 }
 
-// A new mask must not displace the automatic face mask. Max blending
-// cannot lower LocalTone. Keep explicit user choices intact in both cases.
-inline bool ModelCanKeepHaze(const ModelCapabilities& caps, const ModelSettings& m, float skyStructure)
-{
-    if (!caps.KnownMulti() || (m.localTone.set && m.localTone.value <= 0.0f)) return false;
-    if (!ModelAutoMaskOn(m)) return true;
-    const int mode = ModelMaskBlendMode(caps, m, {true, skyStructure});
-    return mode == 1 || mode == 2;
-}
-
 // Whether the mode changes anything this frame: the GPU branch needs the sky mask, the auto mask and a nonzero mode.
 inline bool ModelMaskBlendActive(const ModelCapabilities& caps, const ModelSettings& m, const ModelSkyMask& sky)
 {

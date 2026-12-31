@@ -288,7 +288,6 @@ bool Apply(Settings* s, const char* key, const char* value, const char** problem
     if (_stricmp(key, "HighlightProtection") == 0)
         return ParseRange(value, 0.0f, 100.0f, &s->highlightProtection, problem);
     if (_stricmp(key, "MatchRange") == 0) return ParseBool(value, &s->matchRange);
-    if (_stricmp(key, "KeepHaze") == 0) return ParseBool(value, &s->keepHaze);
     if (_stricmp(key, "NRSky") == 0)
         return ParseBool(value, &s->nrSky);
     if (_stricmp(key, "ExposureStability") == 0)
@@ -469,12 +468,12 @@ void SettingsDescribe(const Settings& s, char* out, size_t size)
     out[0] = '\0';
     Append(out, size, &length,
            "Enabled %d, Badge %.1f s; HDR InputType %s, WhiteSource %s, WhiteEV %+.2f, Shoulder %.2f; OutputMode pureplus, "
-           "HighlightProtection %.3g%%, ExposureStability %s, NRSky %d, MatchRange %d, KeepHaze %d, DetailStrength %.2f; "
+           "HighlightProtection %.3g%%, ExposureStability %s, NRSky %d, MatchRange %d, DetailStrength %.2f; "
            "GradeEnabled %d, Hue %+.2f, Warmth %+.3f, Colour %+.3f (saved mix %+.3f); "
            "Preview %s, Zebra %d; StatsLog %.1f s, DumpEvery %.0f s; model parameters:",
            s.enabled ? 1 : 0, double(s.badgeSeconds), kInputText[unsigned(s.inputType) % 3],
            kWhiteText[unsigned(s.whiteSource) % 4], double(s.whiteEV), double(s.shoulder),
-           double(s.highlightProtection), s.adaptive ? "adaptive" : "off", int(s.nrSky), int(s.matchRange), int(s.keepHaze),
+           double(s.highlightProtection), s.adaptive ? "adaptive" : "off", int(s.nrSky), int(s.matchRange),
            double(s.detailStrength),
            int(s.grade.enabled), double(s.grade.hue), double(s.grade.warmth), double(s.grade.Amount()),
            double(s.grade.Reference()), kPreviewText[unsigned(s.preview) % 3], s.zebra ? 1 : 0,

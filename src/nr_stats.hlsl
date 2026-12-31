@@ -761,53 +761,6 @@ void Regions(uint2 cell, uint gi)
     }
 }
 
-// Estimate a relative foreground plane without assuming a camera near clip.
-// Only the scalar anchor persists. Current pixels and current depth determine
-// the mask every frame, including the first frame after a cut.
-void HazeRange(uint gi)
-{
-    if (gi < 80) sHist[gi] = 0;
-    GroupMemoryBarrierWithGroupSync();
-    const uint2 size = uint2(g.guideWidth, g.guideHeight);
-    [loop] for (uint i = gi; i < 4096; i += 256)
-    {
-        const uint2 cell = uint2(i & 63u, i >> 6);
-        const uint2 q = (2 * MeterPixel(cell) + 1) * size / (128 * NR_METER_STEP);
-        const float z = gFrame.Load(int3(q + uint2(g.depthBaseX, g.depthBaseY), 0)).x;
-        if (isfinite(z) && z > 0 && z < 1 && !IsSky(z))
-        {
-            const float distance = -SurfaceLogDepth(z, 0);
-            InterlockedAdd(sHist[min(79u, uint(4.0 * distance))], 1u);
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (gi != 0) return;
-    uint total = 0;
-    [loop] for (uint b = 0; b < 80; ++b) total += sHist[b];
-    if (total < 256)
-    {
-        gStats.Store4(NR_HAZE_RANGE, 0u);
-        return;
-    }
-    // The mean of ranks 12..36% tolerates a small nearby weapon or branch.
-    const float low = total * 0.12, high = total * 0.36;
-    float sum = 0.0, below = 0.0;
-    [loop] for (uint k = 0; k < 80; ++k)
-    {
-        const float count = sHist[k];
-        sum += max(0.0, min(high, below + count) - max(low, below)) * (k + 0.5) * 0.25;
-        below += count;
-    }
-    float nearEV = sum / (high - low);
-    const uint4 last = gStats.Load4(NR_HAZE_RANGE);
-    const uint tag = 0xA170u | uint((g.flags & NR_FLAG_DEPTH_INVERTED) != 0);
-    const float previous = asfloat(last.x);
-    if (last.w == g.frame - 1 && last.z == tag && previous > 0 && previous < 20 &&
-        g.seconds > 0 && g.seconds < 0.25 && abs(nearEV - previous) < 3.0)
-        nearEV = lerp(nearEV, previous, exp(-g.seconds / 0.32));
-    gStats.Store4(NR_HAZE_RANGE, uint4(asuint(nearEV), total, tag, g.frame));
-}
-
 // Four trimmed quantiles in log luminance. Integrate over ranks to keep
 // bright pinpoints, black borders and isolated sparks from moving the curve.
 float4 RangeKnots(uint start, float total)
@@ -891,11 +844,6 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     if (g.mode == NR_STATS_RANGE)
     {
         ResolveRange(gi);
-        return;
-    }
-    if (g.mode == NR_STATS_HAZE)
-    {
-        HazeRange(gi);
         return;
     }
     if (g.mode == NR_STATS_REGIONS)

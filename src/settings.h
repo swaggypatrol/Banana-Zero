@@ -102,7 +102,6 @@ struct Settings
     bool autoWhites = false;        // one-shot request, never stored or read from the INI
     bool adaptive = true;     // regional, depth-aware NR stability
     bool matchRange = true;   // Anchor NR shadows and highlight roll-off to the game
-    bool keepHaze = false;    // Optional depth-gated LocalTone mask, never a final RGB blend
     bool nrSky = true;        // Stabilise NR lighting on the sky. Off restores the original sky.
     float detailStrength = 1.0f;   // DetailStrength: 0 .. 2; 0 leaves the frame exactly as DLSS made it
     float colourStrength = 1.0f;   // ColourStrength: 0 .. 2

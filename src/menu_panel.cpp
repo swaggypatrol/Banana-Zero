@@ -747,7 +747,7 @@ void SkyAutoMask(Settings& d, const NrStatusState& st, bool* commit)
     if (!st.model.MaskBlend())
         return;
     ModelSettings& mm = d.model;
-    const ModelSkyMask sky { st.hazeActive || (d.materialMask && st.materialUsed) ||
+    const ModelSkyMask sky { (d.materialMask && st.materialUsed) ||
         (st.inputs.Mask() && (d.skyTone != 1.0f || d.skyStructure != 1.0f)), d.skyStructure };
     const char* const names[] = { "Auto", "Sky only", "Average", "Keep the lower", "Keep the higher" };
     int v = mm.maskBlendMode.set ? int(mm.maskBlendMode.value <= 3 ? mm.maskBlendMode.value : 0) + 1 : 0;
@@ -826,18 +826,6 @@ bool PurePage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
     commit |= Bool("MatchRange", "Match game range", &d.matchRange, def.matchRange);
     Explain("Follow the game's shadow floor, shoulder and bright tail. Keep NR midtones and colour.\n"
             "Needs Adaptive. A flat or invalid frame passes through without range matching.");
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    const char* hazeReason = !d.adaptive ? "Enable Adaptive first." :
-        !have || !st.inputs.Sky() ? "Requires readable hardware depth with known direction." :
-        st.hazeFailed || st.inputs.maskFailed || st.inputs.lightingFailed ? "No usable mask or history resource." :
-        !st.model.KnownMulti() ? "Requires a tested mask-capable NR model." :
-        !ModelCanKeepHaze(st.model, d.model, d.skyStructure) ?
-            "Requires positive Local tone. With Auto mask use Average or Keep the lower." : nullptr;
-    ImGui::BeginDisabled(hazeReason != nullptr);
-    commit |= Bool("KeepHaze", "Keep haze", &d.keepHaze, def.keepHaze);
-    Explain(hazeReason ? hazeReason : "Reduce Local tone on distant, muted surfaces using depth and the model input.\n"
-            "Preserves Local structure and your sky settings. The mask is an estimate.");
     ImGui::EndDisabled();
     commit |= Float("HighlightProtection", "Protect whites", &d.highlightProtection, 0, 100, 101, false,
                     def.highlightProtection, "%.0f%%");
@@ -1033,7 +1021,7 @@ bool ModelPage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
     }
     ImGui::Separator();
 
-    const ModelSkyMask sky { st.hazeActive || (d.materialMask && st.materialUsed) ||
+    const ModelSkyMask sky { (d.materialMask && st.materialUsed) ||
         (st.inputs.Mask() && (d.skyTone != 1.0f || d.skyStructure != 1.0f)), d.skyStructure };
     const bool excludesAuto = ModelExternalExcludesAuto(st.model, mm, sky);
     const char* const masks[] = { "Off", "On" };
@@ -1082,7 +1070,6 @@ bool ModelPage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
     {
         mm = {};
         d.materialMask = def.materialMask;
-        d.keepHaze = def.keepHaze;
         d.secondPass = def.secondPass;
         d.preFG = def.preFG;
         d.passDetail = def.passDetail;

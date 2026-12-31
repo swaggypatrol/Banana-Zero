@@ -5518,7 +5518,6 @@ int main(int argc, char** argv)
     TestMatchRange(kHalf, true);
     TestMatchRange(kUnorm, false);
     TestMatchRange(kHalf, false);
-    TestHaze();
     if (software)
     {
         TestDawn();

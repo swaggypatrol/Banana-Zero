@@ -209,13 +209,9 @@ and monitor clipping can still affect what you see. Check the result in gameplay
   grading. The curve follows the shadow floor, bright shoulder and upper tail more closely than
   midtones. It scales linear RGB together, limits the change to 0.95 EV and smooths the corrections
   across compatible frames. Flat or invalid frames skip the fit. A single hot pixel cannot set white.
-- **Keep haze** (`KeepHaze=1`) uses depth and subdued, low-contrast colour as clues to distant haze.
-  It reduces the model's Local tone in those areas, leaving Local structure alone. Mist, smoke and
-  grey surfaces can look alike. This requires Adaptive, usable hardware depth and tested 310.9.16
-  mask support. With Auto mask enabled, use Average or Keep the lower (or Auto resolving to one).
-- Set `MatchRange=0` to bypass the fit. **Keep haze** defaults to off. Neither option adds an NR
-  inference. The reference is the game's scene at the NR stage. Display-encoded SDR is decoded to
-  linear light for the comparison and encoded again for output. A game presenting SDR may instead
+- Set `MatchRange=0` to bypass the fit. It adds no NR inference. The reference is the game's scene
+  at the NR stage. Display-encoded SDR is decoded to linear light for the comparison and encoded
+  again for output. A game presenting SDR may instead
   supply a linear HDR scene to DLSS before tone mapping. In that case the fit uses that HDR scene.
   Later game tone mapping and display processing can still change apparent brightness.
 - **Model → HDR input → Fit EV** is a separate one-shot estimate of input headroom from a recent

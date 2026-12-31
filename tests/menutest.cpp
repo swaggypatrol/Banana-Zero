@@ -482,13 +482,13 @@ void TestPassSettings()
 void TestExposureStability()
 {
     unsigned long error = 0;
-    Check(Settings{}.adaptive && Settings{}.nrSky && Settings{}.matchRange && !Settings{}.keepHaze,
-          "stability: Adaptive and range matching on, haze opt-in");
-    Check(WriteAll(g_ini, "MatchRange=0\nKeepHaze=1\nWhiteEV=1.25\n"), "stability: custom range preferences");
+    Check(Settings{}.adaptive && Settings{}.nrSky && Settings{}.matchRange,
+          "stability: Adaptive and range matching on");
+    Check(WriteAll(g_ini, "MatchRange=0\nWhiteEV=1.25\n"), "stability: custom range preferences");
     const auto prefs = SettingsLoad(g_ini);
-    Check(!prefs.matchRange && prefs.keepHaze && SettingsWriteIni(g_ini, prefs, &error) &&
-          !SettingsLoad(g_ini).matchRange && SettingsLoad(g_ini).keepHaze && SettingsLoad(g_ini).whiteEV == 1.25f,
-          "stability: independent range, haze and fixed EV settings round trip");
+    Check(!prefs.matchRange && SettingsWriteIni(g_ini, prefs, &error) &&
+          !SettingsLoad(g_ini).matchRange && SettingsLoad(g_ini).whiteEV == 1.25f,
+          "stability: independent range and fixed EV settings round trip");
     for (const char* mode : { "nr", "scene", "Game", "adaptive", "1", "2", "3" })
     {
         char ini[512];
@@ -2468,7 +2468,7 @@ void TestPanelScales()
                   preview->Pos.y + preview->Size.y <= ImGui::GetIO().DisplaySize.y,
                   "layout: %s %dp, preview and histogram fit beside the menu",
                   theme == MenuTheme::Paper ? "paper" : "dark", height);
-            fits &= layout("pure", {"MatchRange", "KeepHaze", "HighlightProtection", "Hue", "Warmth", "Colour", "Colour/value", "Close"});
+            fits &= layout("pure", {"MatchRange", "HighlightProtection", "Hue", "Warmth", "Colour", "Colour/value", "Close"});
             fits &= Click("TabModel") && Click("DepthSky") && Click("HdrInput");
             fits &= layout("model", {"Preset", "Style", "SkinStructure", "MaskBlendMode", "FitEV", "WhiteEV", "Shoulder",
                                      "ModelDefaults", "Close"});

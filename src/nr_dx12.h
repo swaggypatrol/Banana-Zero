@@ -85,7 +85,6 @@ struct NrStatusState
     bool linear;            // the encode treated the last frame as linear HDR
     bool havePreExposure;
     bool exposureTexture;
-    bool hazeActive{}, hazeFailed{};
     bool adaptive;       // last successful NR dispatch used the stabilizer
     bool adaptiveDepth;  // depth bands active, sky is separate (inputs.Sky())
     bool adaptiveMotion; // reprojection actually available

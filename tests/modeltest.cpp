@@ -114,18 +114,6 @@ int wmain(int argc, wchar_t** argv)
 {
     RuntimeTests();
     const ModelCapabilities old { 310, 8, 0, 0 }, fresh { 310, 9, 16, 0 }, unknown { 310, 10, 0, 0 };
-    {
-        ModelSettings haze{};
-        haze.autoMask = {true, 1};
-        Check(ModelCanKeepHaze(fresh, haze, 1) && !ModelCanKeepHaze(old, haze, 1) &&
-              !ModelCanKeepHaze(unknown, haze, 1), "haze: tested mask support only");
-        haze.maskBlendMode = {true, 3};
-        Check(!ModelCanKeepHaze(fresh, haze, 1), "haze: max blend cannot reduce tone");
-        haze.maskBlendMode = {true, 1};
-        Check(ModelCanKeepHaze(fresh, haze, 1), "haze: average respects both masks");
-        haze.localTone = {true, 0};
-        Check(!ModelCanKeepHaze(fresh, haze, 1), "haze: skip with zero Local tone");
-    }
     Check(old.Known() && !old.MaskBlend() && old.DefaultPreset() == 1, "310.8 legacy capabilities");
     Check(fresh.Known() && fresh.MaskBlend() && fresh.DefaultPreset() == 2, "310.9 capabilities");
     Check(!unknown.Known() && !unknown.MaskBlend() && unknown.DefaultPreset() == 0, "unknown version is conservative");
