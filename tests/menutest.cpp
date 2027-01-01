@@ -349,12 +349,14 @@ void TestWrite()
     full.skyTone = 0.5f;
     full.skyStructure = 1.25f;
     full.showSky = true;
+    full.budgetMs = 3.75f;
     full.modelScale = kModelScaleTwoThirds;
     unsigned long error = 0;
     Check(SettingsWriteIni(g_ini, full, &error), "write: SettingsWriteIni (error %lu)", error);
     loaded = SettingsLoad(g_ini);
     Check(loaded.model == full.model, "write: the model parameters read back the same");
     Check(loaded.lateNR == 2 && Settings{}.lateNR == kStageAuto, "write: explicit scRGB round trips, default Auto");
+    Check(loaded.budgetMs == 3.75f, "write: NR time budget persists independently");
     Check(loaded.ModelInputPercent() == 100.0f && loaded.modelScale == full.modelScale,
           "write: Pure NR+ uses full input without overwriting old ModelScale");
     Check(loaded.inputType == full.inputType && loaded.whiteSource == full.whiteSource &&
@@ -1457,6 +1459,28 @@ void TestModelPageFirstRun()
     float x, y;
     Check(Centre("Preset", &x, &y) && Centre("ModelDefaults", &x, &y),
           "first run: weights and reset button are visible without Advanced");
+    Check(MenuItemDisabled("TimeBudget"), "budget: unavailable without validated timings");
+    g_fakeStatus.budget.block = NrBudget::Block::None;
+    g_fakeStatus.budget.width = 3840;
+    g_fakeStatus.budget.height = 2160;
+    g_fakeStatus.budget.costs[NrBudget::full] = 7.f;
+    g_fakeStatus.budget.fixed = .3f;
+    Frame();
+    Check(Click("TimeBudget") && SettingsCurrent().budgetMs == 7.f, "budget: starts at measured native cost");
+    Frame();
+    if (Centre("NRBudgetMs", &x, &y, .3f))
+    {
+        MoveTo(x,y);
+        Button(0,true);
+        MoveTo(x+25.f,y);
+        Check(SettingsCurrent().budgetMs == 7.f, "budget: preview leaves live timing target alone");
+        Button(0,false);
+        Check(SettingsCurrent().budgetMs < 7.f, "budget: commit the new target on release");
+    }
+    else Check(false, "budget: budget slider visible");
+    Check(TypeValue("NRBudgetMs/value","3.75") && SettingsCurrent().budgetMs == 3.75f, "budget: type exact ms");
+    Check(Click("NRBudgetMs",.5f,1) && !SettingsCurrent().budgetMs, "budget: right click restores native");
+    Frame();
     Check(Choose("Preset", 1) && SettingsCurrent().model.preset.set && SettingsCurrent().model.preset.value == 1,
           "first run: actual weights dropdown selects HT and publishes it");
     Check(Choose("AutoMask", 1) && SettingsCurrent().model.autoMask.value == 1,

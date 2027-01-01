@@ -2889,6 +2889,10 @@ void TestScaled(Scene& s, const Setup& base, UINT mw, UINT mh)
     std::snprintf(what, sizeof what, "ModelScale %ux%u, the model returns its input", mw, mh);
     CheckUntouched(s, RunScaled(s, u, Framed(s, proxy, mw, mh), nullptr), what);
 
+    Setup pure = u;
+    pure.outputMode = OutputMode::PurePlus;
+    CheckUntouched(s, RunScaled(s, pure, Framed(s, proxy, mw, mh), nullptr),
+                   "budget: identical model and proxy preserve the original at full detail");
     const std::vector<Pixel> brighter = MakeModel(proxy, [](ref::F3 p, size_t) { return p * std::exp2(0.5f); });
     Setup off = u;
     off.knobs.detail = 0.0f;

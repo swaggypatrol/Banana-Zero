@@ -2,10 +2,10 @@
 // and the frame dump in M4.
 //
 // Shape of a frame (all on the game's command list, right after its DLSS evaluation):
-//   1. Output UAV -> NPSR; the scene meter        5. model output UAV -> NPSR; with ModelScale below 100%, the fit
-//      (linear HDR only).                            (nr_fit.hlsl): the model's change as local functions of a guide.
+//   1. Output UAV -> NPSR; the scene meter        5. model output UAV -> NPSR; the legacy composite
+//      (linear HDR only).                            alone requires the fit (nr_fit.hlsl).
 //   2. encode: Output -> proxy (RGBA16F), at the  6. Output NPSR -> UAV; composite: the model's change -> Output,
-//      frame's size or (ModelScale) smaller.         in place, plus the badge and split divider.
+//      frame's size or a smaller subrect.            in place, plus the badge and split divider.
 //   3. proxy UAV -> NPSR; typeless guides cloned. 7. every resource back to the state it arrived in.
 //   4. the model: Color = proxy, Depth/MVec = the
 //      game's (or a typed clone of the whole
@@ -508,12 +508,14 @@ struct Nr
     bool fitFailed = false;
 
     // The pass's GPU time, for the menu: timestamps around the pass and around the model, resolved into a readback
-    // ring. Made the first time the menu asks.
+    // ring. Shared with the optional budget controller.
     ID3D12QueryHeap* queries = nullptr;
     Buffer timingReadback;      // kRing slots of kTimestamps ticks
     bool timed[kRing] = {};     // the slot was given a frame's timestamps that have not been looked at
     uint64_t lastTick = 0;      // the end of the last frame measured: a slot holding older ticks was not written yet
     double ticksPerMs = 0.0;
+    NrBudget::Controller budget;
+    bool budgetRejected = false;
     bool timingFailed = false;
     float passSamples[kTimingSamples] = {};
     float modelSamples[kTimingSamples] = {};
@@ -1306,6 +1308,8 @@ void ParkCurrent()
     g_nr.otherPreset = nullptr;
     g_nr.proxy = {};
     g_nr.modelOutput = {};
+    g_nr.budget = {};
+    g_nr.budgetRejected = false;
     g_nr.modelWidth = 0;
     g_nr.modelHeight = 0;
     DropFit();
@@ -1737,26 +1741,7 @@ void CollectDump()
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// ModelScale: the model on a smaller copy of the frame.
-
-// The model's picture for this frame: the frame itself at 100%; below, that share of each side (in the slider's steps,
-// ModelScaleStep), rounded to whole 8x8 tiles and at least 64 pixels. The feature stays at the frame's size and is
-// handed this much of its input and output (subrects), so the slider moves without a rebuild (nrprobe's T9: the same
-// picture as a feature made at that size, nothing outside the subrect touched).
-void ModelSize(const Frame& f, const Settings& s, unsigned* width, unsigned* height)
-{
-    *width = f.width;
-    *height = f.height;
-    const float percent = ModelScaleStep(s.ModelInputPercent());
-    if (!(percent < 100.0f))
-        return;
-    auto side = [percent](unsigned size) {
-        const unsigned scaled = unsigned(float(size) * percent / 800.0f + 0.5f) * 8;
-        return Min(scaled > 64 ? scaled : 64, size);
-    };
-    *width = side(f.width);
-    *height = side(f.height);
-}
+// The budget can use a smaller NGX subrect. Only the legacy composite needs a separate fit.
 
 // The fit's three textures, one texel per model texel: made the first time the model works on a smaller copy, at the
 // model's size, kept for any model size they hold and parked for a bigger one, and until the frame's size changes
@@ -2343,30 +2328,40 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     // The GPU time: this frame's timestamps go where the frame kRing back left its own, which are looked at first.
     const unsigned timingSlot = unsigned(frameIndex % kRing);
     const bool timing = EnsureTiming(list);
+    // Collect only medians from one size, path and preset. Changing the size
+    // invalidates pending timestamp slots as well as the model history.
+    using Block = NrBudget::Block;
+    const Block reason = ui ? Block::UI : s.secondPass ? Block::TwoPass :
+        g_nr.budgetRejected ? Block::Rejected : !timing ? Block::Timing : !g_nr.model.Known() ? Block::Model :
+        f.width < 128 || f.height < 128 ? Block::Size : Block::None;
+    auto& budget = g_nr.budget;
+    const unsigned route = (f.displayFlags << 2) | (feature == 13 ? 2u : 0u) | unsigned(LinearHdr(f,s));
+    if (budget.Configure(f.width, f.height, g_nr.createdPreset, route, reason) || !timing)
+        StopTiming();
+    const auto lastTick = g_nr.lastTick;
     if (timing)
     {
         CollectTiming(timingSlot);
         list->EndQuery(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps);
     }
-    else
-        StopTiming();
-
-    // ModelScale: the model's picture this frame, and a new history when its size changes.
-    unsigned modelWidth = f.width, modelHeight = f.height;
-    ModelSize(f, s, &modelWidth, &modelHeight);
-    if(ui){modelWidth=f.width;modelHeight=f.height;}
-    bool scaled = modelWidth != f.width || modelHeight != f.height;
-    if (scaled && !EnsureFit(modelWidth, modelHeight))
+    const unsigned prior = budget.profile.tier;
+    budget.Update(s.detailStrength > 0 ? s.budgetMs : 0.f, lastTick != g_nr.lastTick, g_nr.passMs);
+    const unsigned tier = budget.profile.tier;
+    if (prior != tier)
     {
-        modelWidth = f.width;
-        modelHeight = f.height;
-        scaled = false;
+        Log("NR budget %.2f ms: %ux%u -> %ux%u (prior median %.3f ms)", double(s.budgetMs),
+            NrBudget::Side(f.width,prior), NrBudget::Side(f.height,prior),
+            NrBudget::Side(f.width,tier), NrBudget::Side(f.height,tier), double(g_nr.passMs));
+        StopTiming();
     }
+    const unsigned modelWidth = NrBudget::Side(f.width,tier);
+    const unsigned modelHeight = NrBudget::Side(f.height,tier);
+    const bool scaled = modelWidth != f.width || modelHeight != f.height;
     NoteModelSize(f, modelWidth, modelHeight, frameIndex);
 
     const bool linear = LinearHdr(f, s);
     const bool stabilize = s.adaptive && s.detailStrength != 0.0f && EnsureLighting();
-    const bool match = stabilize && s.matchRange && !scaled && f.width >= 32 && f.height >= 16;
+    const bool match = stabilize && s.matchRange && f.width >= 32 && f.height >= 16;
     // Feed only early, scene-linear inputs to the adaptive encoder. Display
     // paths have a defined white already, including HDR10 and scRGB.
     const bool autoInput = match && linear && !f.displayFlags && !ui && EnsureMeter();
@@ -2469,7 +2464,8 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     WriteTable(encodeTable, { frameView, none, none, exposureV, none, none, none }, proxyV, statsBuffer);
     if (stats)
         WriteTable(gainTable, { none, modelV, proxyV, exposureV, none, none, none }, none, statsBuffer);
-    if (scaled)
+    const bool needsFit = scaled && !(constants.flags & NR_FLAG_PURE) && EnsureFit(modelWidth, modelHeight);
+    if (needsFit)
     {
         const View slopeV = { g_nr.slope.resource, g_nr.slope.format };
         const View valueV = { g_nr.value.resource, g_nr.value.format };
@@ -2723,10 +2719,15 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     if (timing)
         list->EndQuery(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps + 2);
     const bool delivered = result == NVSDK_NGX_Result_Success;
+    if (!delivered && scaled)
+    {
+        g_nr.budgetRejected = true;
+        Log("NR budget: subrect evaluation failed, reverting to native size until the next feature rebuild");
+    }
     if (!delivered || !stabilize)
         g_nr.stability = false;
     const bool dump = dumpDue && delivered;
-    const bool fit = scaled && delivered;
+    const bool fit = needsFit && delivered;
 
     // 5: the model's output, and with ModelScale the fit over it.
     count = 0;
@@ -3010,7 +3011,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         list->EndQuery(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps + 3);
         list->ResolveQueryData(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps, kTimestamps,
                                g_nr.timingReadback.resource, uint64_t(timingSlot) * kTimestamps * 8);
-        g_nr.timed[timingSlot] = true;
+        g_nr.timed[timingSlot] = delivered;
     }
 }
 
@@ -3584,6 +3585,7 @@ void PublishStatus(const Evaluation& current, unsigned feature, Skip skip)
     g_status.failed = g_nr.failed.load(std::memory_order_relaxed);
     g_status.evaluatesSeen = g_nr.evaluatesSeen;
     g_status.sinceCreate = g_nr.evaluatesSeen - g_nr.createdAt;
+    g_status.budget = g_nr.budget.profile;
     g_status.modelWidth = g_nr.modelWidth;
     g_status.modelHeight = g_nr.modelHeight;
     g_status.adaptive = live && g_nr.stability && !g_status.off && g_status.haveFeature;

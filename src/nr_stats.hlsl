@@ -12,6 +12,14 @@
 // Precompiled: the build turns this file into nr_stats_shader.h (array nr_stats_cso).
 
 #include "nr_common.hlsli"
+
+// Scene meters use frame coordinates for depth and motion. stepX/Y carry
+// motion scale here, so map only the model and its input by the size ratio.
+uint2 MeterModelTexel(uint2 q)
+{
+    return Scaled() ? min((2 * q + 1) * uint2(g.modelWidth,g.modelHeight) /
+                          (2 * uint2(g.width,g.height)), uint2(g.modelWidth,g.modelHeight)-1) : q;
+}
 #include "late_colour.hlsli"
 
 RWTexture2D<float> gScene : register(u0); // meter resolve: the scene white point, stored as an exposure (1 / W)
@@ -225,8 +233,9 @@ void LightField(uint2 cell, uint gi)
                 continue;
         }
         if ((g.flags & NR_FLAG_UI_NATIVE) && gUICoverage.Load(int3(q,0)).a > 0.001) continue;
-        const float3 p = gProxy.Load(int3(q, 0)).rgb;
-        const float3 o = gModel.Load(int3(q, 0)).rgb;
+        const uint2 m = MeterModelTexel(q);
+        const float3 p = gProxy.Load(int3(m, 0)).rgb;
+        const float3 o = gModel.Load(int3(m, 0)).rgb;
         if (!all(isfinite(p)) || !all(isfinite(o)))
             continue;
         const float3 source = ProxyLinear(p);
@@ -393,8 +402,9 @@ void Stabilize(uint gi)
         else if ((g.flags & NR_FLAG_GAME_LIGHT) && g.nrContrast == 0.0)
             continue;
         if ((g.flags & NR_FLAG_UI_NATIVE) && gUICoverage.Load(int3(q,0)).a > 0.001) continue;
-        const float3 p = gProxy.Load(int3(q, 0)).rgb;
-        const float3 o = gModel.Load(int3(q, 0)).rgb;
+        const uint2 m = MeterModelTexel(q);
+        const float3 p = gProxy.Load(int3(m, 0)).rgb;
+        const float3 o = gModel.Load(int3(m, 0)).rgb;
         if (!all(isfinite(p)) || !all(isfinite(o)))
             continue;
         const float3 inLight = ProxyLinear(p), outLight = ProxyLinear(o);
@@ -707,8 +717,9 @@ void Regions(uint2 cell, uint gi)
             depth = SurfaceLogDepth(d, sDepthHint);
         }
         if ((g.flags & NR_FLAG_UI_NATIVE) && gUICoverage.Load(int3(q,0)).a > 0.001) continue;
-        const float3 p = gProxy.Load(int3(q, 0)).rgb;
-        const float3 o = gModel.Load(int3(q, 0)).rgb;
+        const uint2 m = MeterModelTexel(q);
+        const float3 p = gProxy.Load(int3(m, 0)).rgb;
+        const float3 o = gModel.Load(int3(m, 0)).rgb;
         if (!all(isfinite(p)) || !all(isfinite(o)))
             continue;
         const float3 input = ProxyLinear(p), output = ProxyLinear(o);

@@ -402,6 +402,7 @@ bool Apply(Settings* s, const char* key, const char* value, const char** problem
         return true; // temporary sky overlay
 
     // Speed.
+    if (_stricmp(key, "NRBudgetMs") == 0) return ParseRange(value, 0.0f, 50.0f, &s->budgetMs, problem);
     if (_stricmp(key, "ModelScale") == 0)
     {
         if (!ParseRange(value, 33.3f, 100.0f, &s->modelScale, problem))
@@ -488,7 +489,7 @@ void SettingsDescribe(const Settings& s, char* out, size_t size)
            kMenuColourText[unsigned(s.menuColour) % 3], double(s.menuNits), kMenuThemeText[unsigned(s.menuTheme) % 2]);
     Append(out, size, &length, "; depth DilateMotion %d, SkyTone %.2f, SkyStructure %.2f, ShowSky %d",
            s.dilateMotion ? 1 : 0, double(s.skyTone), double(s.skyStructure), s.showSky ? 1 : 0);
-    Append(out, size, &length, "; speed ModelScale %.3g%%", double(s.ModelInputPercent()));
+    Append(out, size, &length, "; NR budget %.3g ms (0 native)", double(s.budgetMs));
 }
 
 void SettingsDescribeModel(const ModelSettings& m, char* out, size_t size)

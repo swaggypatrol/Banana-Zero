@@ -5,6 +5,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -132,7 +133,8 @@ bool g_dragStep = false;   // this frame: a slider moved under the mouse (publis
 bool g_dragEnded = false;  // this frame: a slider that moved was let go (the drag is logged)
 
 SliderState Notches(const char* key, const char* label, float* v, float lo, float hi, int notches, bool centred,
-                    const char* format, const char* text, bool ghost, float typeLo)
+                    const char* format, const char* text, bool ghost, float typeLo,
+                    const NrBudget::Profile* hints = nullptr)
 {
     SliderState state;
     const ImGuiStyle& style = ImGui::GetStyle();
@@ -181,9 +183,14 @@ SliderState Notches(const char* key, const char* label, float* v, float lo, floa
             g_dragEdited = false;
         }
         const int notch = int(t * float(notches - 1) + 0.5f);
-        const float snapped = notch == 0 ? lo : notch == notches - 1 ? hi :
+        float snapped = notch == 0 ? lo : notch == notches - 1 ? hi :
                               (centred && notch * 2 == notches - 1) ? (lo + hi) * 0.5f :
                               lo + step * float(notch);
+        if (hints && !io.KeyShift)
+        {
+            const float radiusMs = (hi - lo) * fs * .27f / std::fmax(1.f,x1 - x0);
+            snapped = NrBudget::Snap(*hints, snapped, radiusMs);
+        }
         if (snapped != *v)
         {
             *v = snapped;
@@ -218,6 +225,17 @@ SliderState Notches(const char* key, const char* label, float* v, float lo, floa
         draw->AddLine(ImVec2(x, cy - half), ImVec2(x, cy + half),
                       ImGui::GetColorU32(ImGuiCol_TextDisabled, middle ? 0.95f : 0.55f), std::fmax(1.0f, fs * 0.07f));
     }
+    if (hints && !disabled)
+        for (unsigned i = 0; i < NrBudget::full; ++i)
+        {
+            auto kind = NrBudget::Hint(*hints,i);
+            if (kind == NrBudget::Mark::None) continue;
+            const float cost = std::ceil(hints->Estimate(i) * 100.f) * .01f;
+            if (cost < lo || cost > hi || hints->Choose(cost) != i) continue;
+            const float x = at(cost);
+            const ImU32 tint = kind == NrBudget::Mark::Fidelity ? IM_COL32(255,189,62,255) : IM_COL32(57,158,255,255);
+            draw->AddLine(ImVec2(x,cy-fs*.34f),ImVec2(x,cy+fs*.34f),tint,fs*.11f);
+        }
     const ImVec2 handle(gx, cy);
     draw->AddCircleFilled(handle, radius + 1.0f, ImGui::GetColorU32(ImGuiCol_WindowBg));
     if (ghost)
@@ -950,6 +968,73 @@ void PurePage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
     ImGui::EndDisabled();
 }
 
+// Use a private drag preview. Publishing every mouse step would reset NR's
+// history at every resolution crossed by a single gesture.
+void BudgetRow(Settings& d, const NrStatusState& st, bool have, bool& commit)
+{
+    using namespace NrBudget;
+    const Profile& live = st.budget;
+    const char* why = d.secondPass || live.block == Block::TwoPass ? "Pass 2 needs native resolution." :
+        live.block == Block::UI ? "Native UI needs 1:1 coverage." :
+        live.block == Block::Rejected ? "Model rejected scaling." :
+        live.block == Block::Model ? "Unverified model subrect support." :
+        live.block == Block::Size ? "Input too small to scale." :
+        !have || !st.haveFeature || st.off || live.block != Block::None || !live.costs[full] ?
+            "Waiting for GPU timing." : nullptr;
+    bool enabled = d.budgetMs > 0;
+    ImGui::BeginDisabled(why && !enabled);
+    if (Bool("TimeBudget", "NR time budget", &enabled, false))
+    {
+        d.budgetMs = enabled ? std::clamp(std::ceil(live.costs[full]*100.f)*.01f,.1f,maxMs) : 0.f;
+        commit = true;
+    }
+    ImGui::EndDisabled();
+    Explain("Target GPU cost for NR per rendered frame. Off keeps full resolution.\n"
+            "FPS depends on CPU load, frame generation and the rest of the game.");
+    if (why)
+    {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s",why);
+        return;
+    }
+    if (!enabled) return;
+
+    static Profile frozen;
+    static float preview{}, top{};
+    static bool dragging = false;
+    if (!dragging || !g_dragId)
+    {
+        frozen = live;
+        preview = d.budgetMs;
+        top = std::clamp(std::ceil(std::fmax(preview, live.costs[full] * 1.15f)), 1.f, maxMs);
+        dragging = false;
+    }
+    const auto state = Notches("NRBudgetMs", "Target cost", &preview, .1f, top, int(top*100.f)-9,
+                               false, "%.2f ms", nullptr, false, .1f, st.model.KnownMulti() ? &frozen : nullptr);
+    if (state.edited) dragging = true;
+    if (state.released || state.typed || state.right)
+    {
+        dragging = false;
+        d.budgetMs = state.right ? 0.f : preview;
+        commit = true;
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+        ImGui::SetTooltip("Gold = closer to native NR in sample captures. Blue = efficient size.\n"
+                          "Estimated times. Shift skips snapping. Release to apply.\n"
+                          "Click the number for exact entry. Right-click turns the budget off.\n"
+                          "Example at 120 FPS before NR, GPU-bound without FG: about %.0f FPS.",
+                          1000.0 / (1000.0 / 120.0 + double(preview)));
+    const unsigned selected = dragging ? frozen.Choose(preview) : live.tier;
+    const float ms = dragging ? frozen.Estimate(selected) : st.gpuMs;
+    const bool floor = selected == 0 && ms > preview * 1.07f;
+    const Mark hint = st.model.KnownMulti() ? Hint(frozen,selected) : Mark::None;
+    const char* suffix = floor ? "   Minimum size" : hint == Mark::Fidelity ? "   Fidelity" :
+                         hint == Mark::Speed ? "   Efficient" : "";
+    ImGui::TextDisabled("%s %ux%u   %.2f ms%s", dragging ? "Estimate" : st.haveTiming ? "Running" : "Settling",
+                        Side(frozen.width,selected),Side(frozen.height,selected),double(ms),
+                        suffix);
+}
+
 bool ModelPage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
 {
     Settings& d = m.draft;
@@ -973,6 +1058,7 @@ bool ModelPage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
         ImGui::TextDisabled("Unverified DLL. Preset order follows 310.9.16.");
     else
         Explain("Switching weights keeps both models in VRAM until the output size changes.");
+    BudgetRow(d, st, have, commit);
     const char* const styles[] = { "Standard", "Natural", "Cinematic" };
     commit |= TunableChoice("Style", "Style", &mm.style, 0, styles, 3);
     commit |= TunableFloat("Intensity", "Intensity", &mm.intensity, 0, 1, 21, 1, "%.2f");
@@ -1084,6 +1170,7 @@ bool ModelPage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
         mm = {};
         d.materialMask = def.materialMask;
         d.secondPass = def.secondPass;
+        d.budgetMs = def.budgetMs;
         d.preFG = def.preFG;
         d.passDetail = def.passDetail;
         d.passLight = def.passLight;

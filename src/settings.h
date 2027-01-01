@@ -141,12 +141,14 @@ struct Settings
     float skyStructure = 1.0f; // SkyStructure: the same for Local structure
     bool showSky = false;      // ShowSky: stripes over what counts as sky (the menu will not store it)
 
+    float budgetMs = 0.0f; // NRBudgetMs: 0 keeps the native resolution.
+
     // Retained for compatibility with older files.
     float modelScale = 100.0f; // ModelScale: the model works on a copy of the frame this many percent of its size
                                // on each side, its change brought back to the full frame: 33.3 .. 100 in the steps
                                // ModelScaleStep gives; 100 = as before
 
-    // Old scale values are retained for rollback. Direct output always needs a 1:1 input.
+    // Old scale values are retained for rollback. The legacy percentage never overrides the timing controller.
     float ModelInputPercent() const { return 100.0f; }
 
     bool operator==(const Settings&) const = default;

@@ -4,6 +4,7 @@
 #include <unordered_map>
 
 #include "model_config.h"
+#include "nr_budget.h"
 #include "nr_runtime.h"
 #include "nvsdk_ngx_params.h"
 
@@ -110,9 +111,62 @@ void RuntimeTests()
 }
 }
 
+void BudgetTests()
+{
+    using namespace NrBudget;
+    Controller c{};
+    auto feed = [&](unsigned n, float ms, float request = 4.f) {
+        for (unsigned j = 0; j < n; ++j) c.Update(request, true, ms);
+    };
+    c.Configure(3840,2160,1,0,Block::None);
+    feed(15,7);
+    Check(c.profile.tier == full, "warm up native before budgeting");
+    feed(1,7);
+    const unsigned start = c.profile.tier;
+    Check(start > 0 && start < full && c.profile.Estimate(start) <= 4.01f, "select affordable subrect");
+    feed(128,4);
+    feed(16,8);
+    feed(128,4);
+    Check(c.profile.tier == start, "one expensive window cannot reset history");
+    feed(48,5);
+    Check(c.profile.tier < start, "sustained overrun reduces input size");
+    const unsigned lowered = c.profile.tier;
+    feed(480,2);
+    Check(c.profile.tier > lowered, "sustained headroom restores resolution");
+    feed(16,4,.1f);
+    Check(c.profile.tier == 0, "unattainable target uses minimum");
+    for (int n=0;n<120;++n) c.Update(.1f,false,0);
+    Check(c.profile.tier == full && !c.profile.costs[full], "missing timestamps reset calibration");
+    feed(16,6);
+    c.Update(0,false,0);
+    Check(c.profile.tier == full, "off immediately restores native resolution");
+    for (Block block : {Block::Timing,Block::TwoPass,Block::UI,Block::Model,Block::Size,Block::Rejected})
+    {
+        c.Configure(3840,2160,1,0,block);
+        feed(200,8);
+        Check(c.profile.tier == full, "unsupported paths stay native");
+    }
+    c.Configure(2560,1440,2,0,Block::None);
+    feed(16,4,0);
+    const auto& p = c.profile;
+    const float mark = p.Estimate(4);
+    Check(p.Choose(Snap(p,mark-.02f,.04f)) == 4 && Hint(p,4)==Mark::Fidelity &&
+          Side(2560,4)==1704 && Side(1440,4)==960, "measured 1440p detent selects tested subrect");
+    Check(Snap(p,mark-.05f,.04f)==mark-.05f, "dragging outside detent is continuous");
+    c.Configure(3440,1440,2,0,Block::None);
+    Check(!p.costs[full] && Hint(p,4)==Mark::None && Side(3440,full)==3440, "no invented ultrawide hints");
+    feed(16,7);
+    c.Configure(3440,1440,1,0,Block::None);
+    Check(!p.costs[full] && p.tier==full, "preset changes invalidate timing");
+    feed(16,7);
+    c.Configure(3440,1440,1,2,Block::None);
+    Check(!p.costs[full] && p.tier==full, "stage changes invalidate timing");
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     RuntimeTests();
+    BudgetTests();
     const ModelCapabilities old { 310, 8, 0, 0 }, fresh { 310, 9, 16, 0 }, unknown { 310, 10, 0, 0 };
     Check(old.Known() && !old.MaskBlend() && old.DefaultPreset() == 1, "310.8 legacy capabilities");
     Check(fresh.Known() && fresh.MaskBlend() && fresh.DefaultPreset() == 2, "310.9 capabilities");

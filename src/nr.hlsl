@@ -522,11 +522,35 @@ float3 EncodeScaled(uint2 q, bool linearHdr)
                 continue;
             const uint2 pixel = uint2(x, y);
             const float3 frame = gFrame.Load(int3(pixel + uint2(g.baseX, g.baseY), 0)).rgb;
-            sum += w * ProxyLight(frame, white, linearHdr);
+            sum += w * ProxyLight(LateDecode(frame), white, linearHdr);
             weight += w;
         }
     }
     return SrgbEncode(weight > 0.0 ? min(sum / weight, 1.0) : float3(0.0, 0.0, 0.0));
+}
+
+// Reconstruct the NR change, preserving the full-size source signal. Bilinear taps
+// follow proxy edges. Clamp to the active subrect, never sample stale border texels.
+float3 BudgetOutput(uint2 pixel, float3 proxy)
+{
+    uint2 last = uint2(g.modelWidth, g.modelHeight) - 1;
+    float2 uv = clamp((float2(pixel) + 0.5) / float2(g.stepX,g.stepY) - 0.5, 0.0, float2(last));
+    float2 t = frac(uv);
+    float3 delta = 0;
+    float total = 0;
+    [unroll] for (uint i = 0; i < 4; ++i)
+    {
+        uint2 offset = uint2(i & 1, i >> 1);
+        uint2 q = min(uint2(uv) + offset, last);
+        float3 input = gProxy.Load(int3(q,0)).rgb;
+        float3 output = gModel.Load(int3(q,0)).rgb;
+        float2 blend = lerp(1.0 - t, t, float2(offset));
+        float3 distance = input - proxy;
+        float weight = blend.x * blend.y / (1.0 + 24.0 * dot(distance, distance));
+        delta += (output - input) * weight;
+        total += weight;
+    }
+    return saturate(proxy + delta / max(total, 1.0e-6));
 }
 
 // The model texel frame pixel q falls in; q itself while the model works at the frame's size.
@@ -925,9 +949,17 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
     float wideSurface=0;
     if (active && (g.flags & NR_FLAG_PURE) != 0)
     {
-        // Pure NR always requests a full-size model input. Keep alpha, overlays, and split-screen behaviour.
-        float3 model = gModel.Load(int3(id.xy, 0)).rgb;
-        const float3 proxy = gProxy.Load(int3(id.xy, 0)).rgb;
+        float3 model, proxy;
+        [branch] if (Scaled())
+        {
+            proxy = linearHdr ? SrgbEncode(ProxyLight(frame.rgb, white, true)) : saturate(Clean(frame.rgb));
+            model = BudgetOutput(id.xy, proxy);
+        }
+        else
+        {
+            model = gModel.Load(int3(id.xy, 0)).rgb;
+            proxy = gProxy.Load(int3(id.xy, 0)).rgb;
+        }
         // Native output already includes the game's UI. Recover just the scene
         // for the nonlinear HDR inverse and manual controls; reapply coverage
         // exactly once in linear light against the real, untouched backbuffer.
