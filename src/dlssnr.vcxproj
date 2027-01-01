@@ -45,6 +45,7 @@
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <AdditionalOptions Condition="'$(CaptureProof)'=='1'">/DBZ_CAPTURE %(AdditionalOptions)</AdditionalOptions>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <PreprocessorDefinitions Condition="'$(Configuration)'=='Release'">IMGUI_DISABLE_DEBUG_TOOLS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;IMGUI_DISABLE_DEMO_WINDOWS;IMGUI_DISABLE_OBSOLETE_FUNCTIONS;IMGUI_IMPL_WIN32_DISABLE_GAMEPAD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <!-- sdk: the NGX headers. IntDir: build_hash.h and the shaders. third_party/imgui: Dear ImGui and its two backends. -->
       <AdditionalIncludeDirectories>$(RepoRoot)sdk;$(IntDir);$(RepoRoot)third_party\imgui;$(RepoRoot)third_party\streamline\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -73,16 +74,25 @@
       <Optimization>MaxSpeed</Optimization>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
+      <AdditionalOptions>/Gw %(AdditionalOptions)</AdditionalOptions>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
+      <!-- Keep the static C++ and VC runtimes. Windows 10+ already supplies the Universal CRT.
+           https://learn.microsoft.com/windows-hardware/drivers/develop/using-the-microsoft-c-runtime-with-user-mode-drivers-and-apps -->
+      <IgnoreSpecificDefaultLibraries>libucrt.lib;%(IgnoreSpecificDefaultLibraries)</IgnoreSpecificDefaultLibraries>
+      <AdditionalDependencies>ucrt.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="*.cpp" />
+    <!-- Leave the DX12, NGX and frame-processing code at /O2. -->
+    <ClCompile Update="menu*.cpp;settings*.cpp" Condition="'$(Configuration)'=='Release'">
+      <Optimization>MinSpace</Optimization>
+    </ClCompile>
     <ClInclude Include="*.h" />
     <MASM Include="*.asm" />
   </ItemGroup>
@@ -91,6 +101,7 @@
   <ItemGroup>
     <ClCompile Include="$(RepoRoot)third_party\imgui\imgui.cpp;$(RepoRoot)third_party\imgui\imgui_draw.cpp;$(RepoRoot)third_party\imgui\imgui_widgets.cpp;$(RepoRoot)third_party\imgui\imgui_tables.cpp;$(RepoRoot)third_party\imgui\backends\imgui_impl_win32.cpp;$(RepoRoot)third_party\imgui\backends\imgui_impl_dx12.cpp">
       <WarningLevel>Level1</WarningLevel>
+      <Optimization Condition="'$(Configuration)'=='Release'">MinSpace</Optimization>
     </ClCompile>
   </ItemGroup>
   <!-- Each shader is compiled to DXIL by the Windows SDK's own DXC (the SDK above is needed anyway) and embedded as

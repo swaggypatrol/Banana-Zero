@@ -63,6 +63,14 @@
       <Optimization>MaxSpeed</Optimization>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
     </ClCompile>
+    <Link>
+      <OptimizeReferences>true</OptimizeReferences>
+      <!-- Only explicit kernel32 calls, constant initialization and zero-filled globals.
+           No CRT startup, TLS, dynamic initializers or destructors. Keep compiler checks enabled.
+           Remove both settings before adding code that requires runtime initialization. -->
+      <IgnoreAllDefaultLibraries>true</IgnoreAllDefaultLibraries>
+      <NoEntryPoint>true</NoEntryPoint>
+    </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="bridge.cpp" />

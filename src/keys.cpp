@@ -1,5 +1,6 @@
 // Key names: see keys.h.
 
+#include "ini_locale.h"
 #include "keys.h"
 
 #include <windows.h>
@@ -84,7 +85,7 @@ bool KeyFromName(const char* text, unsigned* vk)
 {
     for (const Named& n : kNamed)
     {
-        if (_stricmp(text, n.name) == 0)
+        if (IniEqual(text, n.name))
         {
             *vk = n.vk;
             return true;
@@ -93,7 +94,7 @@ bool KeyFromName(const char* text, unsigned* vk)
     const size_t length = strlen(text);
     if (length == 1)
     {
-        const char c = char(toupper(static_cast<unsigned char>(text[0])));
+        const char c = char(_toupper_l(static_cast<unsigned char>(text[0]), IniLocale()));
         if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z'))
         {
             *vk = unsigned(c);
@@ -112,7 +113,7 @@ bool KeyFromName(const char* text, unsigned* vk)
         }
         return false;
     }
-    if (_strnicmp(text, "Numpad", 6) == 0 && length == 7 && text[6] >= '0' && text[6] <= '9')
+    if (IniEqual(text, "Numpad", 6) && length == 7 && text[6] >= '0' && text[6] <= '9')
     {
         *vk = VK_NUMPAD0 + unsigned(text[6] - '0');
         return true;

@@ -15,6 +15,7 @@
 #include <new>
 #include <type_traits>
 
+#include "ini_locale.h"
 #include "keys.h"
 #include "log.h"
 
@@ -109,11 +110,11 @@ char* Trim(char* text)
 
 bool ParseBool(const char* value, bool* out)
 {
-    if (_stricmp(value, "1") == 0 || _stricmp(value, "true") == 0 || _stricmp(value, "on") == 0 ||
-        _stricmp(value, "yes") == 0)
+    if (IniEqual(value, "1") || IniEqual(value, "true") || IniEqual(value, "on") ||
+        IniEqual(value, "yes"))
         *out = true;
-    else if (_stricmp(value, "0") == 0 || _stricmp(value, "false") == 0 || _stricmp(value, "off") == 0 ||
-             _stricmp(value, "no") == 0)
+    else if (IniEqual(value, "0") || IniEqual(value, "false") || IniEqual(value, "off") ||
+             IniEqual(value, "no"))
         *out = false;
     else
         return false;
@@ -123,7 +124,7 @@ bool ParseBool(const char* value, bool* out)
 bool ParseFloat(const char* value, float* out)
 {
     char* end = nullptr;
-    const float parsed = strtof(value, &end);
+    const float parsed = _strtof_l(value, &end, IniLocale());
     if (end == value || *end != '\0' || !std::isfinite(parsed))
         return false;
     *out = parsed;
@@ -163,7 +164,7 @@ bool ParseChoice(const char* value, const char* const (&names)[N], const unsigne
 {
     for (size_t i = 0; i < N; ++i)
     {
-        if (_stricmp(value, names[i]) == 0)
+        if (IniEqual(value, names[i]))
         {
             *out = Enum(values[i]);
             return true;
@@ -220,52 +221,52 @@ bool ParseKey(const char* value, unsigned* out) { return KeyFromName(value, out)
 bool Apply(Settings* s, const char* key, const char* value, const char** problem)
 {
     *problem = nullptr;
-    if (_stricmp(key, "MaterialMask") == 0) return ParseBool(value, &s->materialMask);
-    if (_stricmp(key, "SecondPass") == 0) return ParseBool(value, &s->secondPass);
-    if (_stricmp(key, "PreFG") == 0) return ParseBool(value, &s->preFG);
-    if (_stricmp(key, "PassDetail") == 0) return ParseRange(value, 0.0f, 1.6f, &s->passDetail, problem);
-    if (_stricmp(key, "PassLight") == 0) return ParseRange(value, 0.0f, 1.0f, &s->passLight, problem);
-    if (_stricmp(key, "PassTone") == 0) return ParseRange(value, 0.0f, 1.5f, &s->passTone, problem);
-    if (_stricmp(key, "PassStructure") == 0) return ParseRange(value, 0.0f, 1.5f, &s->passStructure, problem);
-    if (_stricmp(key, "PassIntensity") == 0) return ParseRange(value, 0.0f, 1.0f, &s->passIntensity, problem);
-    if (_stricmp(key, "LateNR") == 0)
+    if (IniEqual(key, "MaterialMask")) return ParseBool(value, &s->materialMask);
+    if (IniEqual(key, "SecondPass")) return ParseBool(value, &s->secondPass);
+    if (IniEqual(key, "PreFG")) return ParseBool(value, &s->preFG);
+    if (IniEqual(key, "PassDetail")) return ParseRange(value, 0.0f, 1.6f, &s->passDetail, problem);
+    if (IniEqual(key, "PassLight")) return ParseRange(value, 0.0f, 1.0f, &s->passLight, problem);
+    if (IniEqual(key, "PassTone")) return ParseRange(value, 0.0f, 1.5f, &s->passTone, problem);
+    if (IniEqual(key, "PassStructure")) return ParseRange(value, 0.0f, 1.5f, &s->passStructure, problem);
+    if (IniEqual(key, "PassIntensity")) return ParseRange(value, 0.0f, 1.0f, &s->passIntensity, problem);
+    if (IniEqual(key, "LateNR"))
     {
         static const char* const names[] = { "probe", "hdr10", "scrgb", "sdr", "auto", "off" };
         static const unsigned values[] = { 0, 1, 2, 3, kStageAuto, 0 };
         return ParseChoice(value, names, values, &s->lateNR);
     }
 
-    if (_stricmp(key, "Enabled") == 0)
+    if (IniEqual(key, "Enabled"))
         return ParseBool(value, &s->enabled);
-    if (_stricmp(key, "Badge") == 0)
+    if (IniEqual(key, "Badge"))
         return ParseRange(value, 0.0f, 10.0f, &s->badgeSeconds, problem);
 
     ModelSettings& m = s->model;
-    if (_stricmp(key, "Preset") == 0)
+    if (IniEqual(key, "Preset"))
         return ParseTunable(value, &m.preset);
-    if (_stricmp(key, "Intensity") == 0)
+    if (IniEqual(key, "Intensity"))
         return ParseTunable(value, &m.intensity);
-    if (_stricmp(key, "MaskBlendMode") == 0 && _stricmp(value, "auto") == 0)
+    if (IniEqual(key, "MaskBlendMode") && IniEqual(value, "auto"))
     {
         m.maskBlendMode = {}; // Auto: picked from the sky and skin sliders (model_config.h), also when absent
         return true;
     }
-    if (_stricmp(key, "Style") == 0 || _stricmp(key, "MaskBlendMode") == 0)
+    if (IniEqual(key, "Style") || IniEqual(key, "MaskBlendMode"))
     {
         unsigned parsed = 0;
-        const bool blend = _stricmp(key, "MaskBlendMode") == 0;
+        const bool blend = IniEqual(key, "MaskBlendMode");
         if (!ParseUnsigned(value, &parsed) || parsed > (blend ? 3u : 2u))
             return false; // reject without leaving an invalid value in the published snapshot
         (blend ? m.maskBlendMode : m.style) = { true, parsed };
         return true;
     }
-    if (_stricmp(key, "LocalStructure") == 0)
+    if (IniEqual(key, "LocalStructure"))
         return ParseTunable(value, &m.localStructure);
-    if (_stricmp(key, "LocalTone") == 0)
+    if (IniEqual(key, "LocalTone"))
         return ParseTunable(value, &m.localTone);
-    if (_stricmp(key, "SkinStructure") == 0)
+    if (IniEqual(key, "SkinStructure"))
         return ParseTunable(value, &m.skinStructure);
-    if (_stricmp(key, "AutoMask") == 0)
+    if (IniEqual(key, "AutoMask"))
     {
         bool on = false;
         if (!ParseBool(value, &on))
@@ -275,44 +276,44 @@ bool Apply(Settings* s, const char* key, const char* value, const char** problem
         return true;
     }
 
-    if (_stricmp(key, "InputType") == 0)
+    if (IniEqual(key, "InputType"))
         return ParseChoice(value, kInputNames, kInputValues, &s->inputType);
-    if (_stricmp(key, "WhiteSource") == 0)
+    if (IniEqual(key, "WhiteSource"))
         return ParseChoice(value, kWhiteNames, kWhiteValues, &s->whiteSource);
-    if (_stricmp(key, "WhiteEV") == 0)
+    if (IniEqual(key, "WhiteEV"))
         return ParseRange(value, -4.0f, 4.0f, &s->whiteEV, problem);
-    if (_stricmp(key, "Shoulder") == 0)
+    if (IniEqual(key, "Shoulder"))
         return ParseRange(value, 0.5f, 0.95f, &s->shoulder, problem);
-    if (_stricmp(key, "OutputMode") == 0 || _stricmp(key, "NRContrast") == 0)
+    if (IniEqual(key, "OutputMode") || IniEqual(key, "NRContrast"))
         return true; // old selectors never change the Pure NR+ output
-    if (_stricmp(key, "HighlightProtection") == 0)
+    if (IniEqual(key, "HighlightProtection"))
         return true; // obsolete manual highlight roll-off, accepted in existing INIs
-    if (_stricmp(key, "MatchRange") == 0) return ParseBool(value, &s->matchRange);
-    if (_stricmp(key, "NRSky") == 0)
+    if (IniEqual(key, "MatchRange")) return ParseBool(value, &s->matchRange);
+    if (IniEqual(key, "NRSky"))
         return ParseBool(value, &s->nrSky);
-    if (_stricmp(key, "ExposureStability") == 0)
+    if (IniEqual(key, "ExposureStability"))
     {
         // Preserve explicit Off, upgrade all previous enabled modes, including Game light.
         unsigned legacy = 0;
-        if (!ParseChoice(_stricmp(value, "adaptive") == 0 ? "scene" : value,
+        if (!ParseChoice(IniEqual(value, "adaptive") ? "scene" : value,
                          kExposureStabilityNames, kExposureStabilityValues, &legacy))
             return false;
         s->adaptive = legacy != 0;
         return true;
     }
-    if (_stricmp(key, "HighlightTest") == 0)
+    if (IniEqual(key, "HighlightTest"))
         return true; // retired sun chart, never start calibration from an old INI
-    if (_stricmp(key, "DetailStrength") == 0)
+    if (IniEqual(key, "DetailStrength"))
         return ParseRange(value, 0.0f, 2.0f, &s->detailStrength, problem);
-    if (_stricmp(key, "ColourStrength") == 0 || _stricmp(key, "ColorStrength") == 0)
+    if (IniEqual(key, "ColourStrength") || IniEqual(key, "ColorStrength"))
         return ParseRange(value, 0.0f, 2.0f, &s->colourStrength, problem);
-    if (_stricmp(key, "GradeEnabled") == 0)
+    if (IniEqual(key, "GradeEnabled"))
         return ParseBool(value, &s->grade.enabled);
-    if (_stricmp(key, "Hue") == 0)
+    if (IniEqual(key, "Hue"))
         return ParseRange(value, -180.0f, 180.0f, &s->grade.hue, problem);
-    if (_stricmp(key, "Warmth") == 0)
+    if (IniEqual(key, "Warmth"))
         return ParseRange(value, -0.25f, 0.25f, &s->grade.warmth, problem);
-    if (_stricmp(key, "Colour") == 0 || _stricmp(key, "Color") == 0)
+    if (IniEqual(key, "Colour") || IniEqual(key, "Color"))
     {
         float amount;
         if (!ParseRange(value, -1.0f, 1.0f, &amount, problem))
@@ -320,37 +321,37 @@ bool Apply(Settings* s, const char* key, const char* value, const char** problem
         s->grade.colour = amount; // resolve after reading the whole file, in either key order
         return true;
     }
-    if (_stricmp(key, "Tint") == 0)
+    if (IniEqual(key, "Tint"))
         return ParseRange(value, -0.25f, 0.25f, &s->grade.tint, problem);
-    if (_stricmp(key, "Vibrance") == 0)
+    if (IniEqual(key, "Vibrance"))
         return ParseRange(value, -1.0f, 1.0f, &s->grade.vibrance, problem);
-    if (_stricmp(key, "Foliage") == 0)
+    if (IniEqual(key, "Foliage"))
         return ParseRange(value, -1.0f, 1.0f, &s->grade.foliage, problem);
-    if (_stricmp(key, "Firelight") == 0)
+    if (IniEqual(key, "Firelight"))
         return ParseRange(value, -1.0f, 1.0f, &s->grade.firelight, problem);
-    if (_stricmp(key, "WaterSky") == 0)
+    if (IniEqual(key, "WaterSky"))
         return ParseRange(value, -1.0f, 1.0f, &s->grade.waterSky, problem);
-    if (_stricmp(key, "Stone") == 0)
+    if (IniEqual(key, "Stone"))
         return ParseRange(value, 0.0f, 1.0f, &s->grade.stone, problem);
-    if (_stricmp(key, "MaxGainEV") == 0)
+    if (IniEqual(key, "MaxGainEV"))
         return ParseRange(value, 0.0f, 2.0f, &s->maxGainEV, problem);
-    if (_stricmp(key, "GlobalColour") == 0 || _stricmp(key, "GlobalColor") == 0)
+    if (IniEqual(key, "GlobalColour") || IniEqual(key, "GlobalColor"))
         return ParseRange(value, 0.0f, 1.0f, &s->globalColour, problem);
-    if (_stricmp(key, "HighlightColour") == 0 || _stricmp(key, "HighlightColor") == 0)
+    if (IniEqual(key, "HighlightColour") || IniEqual(key, "HighlightColor"))
         return ParseRange(value, 0.0f, 6.0f, &s->highlightColour, problem);
-    if (_stricmp(key, "FaceLock") == 0 || _stricmp(key, "AutoColour") == 0 || _stricmp(key, "AutoColor") == 0)
+    if (IniEqual(key, "FaceLock") || IniEqual(key, "AutoColour") || IniEqual(key, "AutoColor"))
         return true; // retired experimental controls
     // Retired in v0.3.0 and still in older files: read and dropped without a word.
-    if (_stricmp(key, "HighlightRestore") == 0 || _stricmp(key, "GlobalBrightness") == 0)
+    if (IniEqual(key, "HighlightRestore") || IniEqual(key, "GlobalBrightness"))
         return true;
 
-    if (_stricmp(key, "Preview") == 0)
+    if (IniEqual(key, "Preview"))
         return ParseChoice(value, kPreviewNames, kPreviewValues, &s->preview);
-    if (_stricmp(key, "Zebra") == 0)
+    if (IniEqual(key, "Zebra"))
         return ParseBool(value, &s->zebra);
-    if (_stricmp(key, "CardCorner") == 0 || _stricmp(key, "Card") == 0)
+    if (IniEqual(key, "CardCorner") || IniEqual(key, "Card"))
         return true; // removed input chart
-    if (_stricmp(key, "StatsLog") == 0)
+    if (IniEqual(key, "StatsLog"))
     {
         if (!ParseRange(value, 0.0f, 3600.0f, &s->statsSeconds, problem))
             return false;
@@ -361,7 +362,7 @@ bool Apply(Settings* s, const char* key, const char* value, const char** problem
         }
         return true;
     }
-    if (_stricmp(key, "DumpEvery") == 0)
+    if (IniEqual(key, "DumpEvery"))
     {
         if (!ParseRange(value, 0.0f, 3600.0f, &s->dumpSeconds, problem))
             return false;
@@ -374,37 +375,37 @@ bool Apply(Settings* s, const char* key, const char* value, const char** problem
     }
 
     // The menu's own keys (M3).
-    if (_stricmp(key, "Compare") == 0)
+    if (IniEqual(key, "Compare"))
         return ParseBool(value, &s->compare);
-    if (_stricmp(key, "CompareSplit") == 0)
+    if (IniEqual(key, "CompareSplit"))
         return ParseRange(value, 10.0f, 90.0f, &s->compareSplit, problem);
-    if (_stricmp(key, "MenuKey") == 0)
+    if (IniEqual(key, "MenuKey"))
         return ParseKey(value, &s->menuKey);
-    if (_stricmp(key, "ToggleKey") == 0)
+    if (IniEqual(key, "ToggleKey"))
         return ParseKey(value, &s->toggleKey);
-    if (_stricmp(key, "FreezeKey") == 0)
+    if (IniEqual(key, "FreezeKey"))
         return ParseKey(value, &s->freezeKey);
-    if (_stricmp(key, "MenuColour") == 0 || _stricmp(key, "MenuColor") == 0)
+    if (IniEqual(key, "MenuColour") || IniEqual(key, "MenuColor"))
         return ParseChoice(value, kMenuColourNames, kMenuColourValues, &s->menuColour);
-    if (_stricmp(key, "MenuNits") == 0)
+    if (IniEqual(key, "MenuNits"))
         return ParseRange(value, 80.0f, 400.0f, &s->menuNits, problem);
-    if (_stricmp(key, "MenuTheme") == 0)
+    if (IniEqual(key, "MenuTheme"))
         return ParseChoice(value, kMenuThemeNames, kMenuThemeValues, &s->menuTheme);
 
     // What the game's depth adds.
-    if (_stricmp(key, "DilateMotion") == 0)
+    if (IniEqual(key, "DilateMotion"))
         return ParseBool(value, &s->dilateMotion);
-    if (_stricmp(key, "SkyTone") == 0)
+    if (IniEqual(key, "SkyTone"))
         return ParseRange(value, 0.0f, 2.0f, &s->skyTone, problem);
-    if (_stricmp(key, "SkyStructure") == 0)
+    if (IniEqual(key, "SkyStructure"))
         return ParseRange(value, 0.0f, 2.0f, &s->skyStructure, problem);
-    if (_stricmp(key, "ShowSky") == 0)
+    if (IniEqual(key, "ShowSky"))
         return true; // temporary sky overlay
 
     // Speed.
-    if (_stricmp(key, "NRBudgetMs") == 0) return ParseRange(value, 0.0f, 50.0f, &s->budgetMs, problem);
-    if (_stricmp(key, "NRBudgetAuto") == 0) return ParseBool(value, &s->budgetAuto);
-    if (_stricmp(key, "ModelScale") == 0)
+    if (IniEqual(key, "NRBudgetMs")) return ParseRange(value, 0.0f, 50.0f, &s->budgetMs, problem);
+    if (IniEqual(key, "NRBudgetAuto")) return ParseBool(value, &s->budgetAuto);
+    if (IniEqual(key, "ModelScale"))
     {
         if (!ParseRange(value, 33.3f, 100.0f, &s->modelScale, problem))
             return false;

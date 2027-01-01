@@ -492,7 +492,8 @@ struct Nr
         uint8_t kind; // 0 nothing known, else a ViewKind
         uint64_t generation;
     };
-    Written written[kRing * kDescriptorsPerFrame] = {};
+    // Keep the zero-filled descriptor cache out of the initialized data of the singleton.
+    inline static Written written[kRing * kDescriptorsPerFrame] = {};
     uint64_t generation = 1;
 
     // ModelScale: the model's picture as last evaluated (the frame's size, or smaller; 0 before the feature's first
