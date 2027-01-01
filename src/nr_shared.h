@@ -68,6 +68,8 @@
 #define NR_MODE_LAYER_SAMPLE 16 // sparse calibration of the unweighted second pass
 #define NR_MODE_FOCUS 17 // frozen-scene NR quality comparison
 #define NR_MODE_STILL 18 // stationary motion field for independent replay
+#define NR_MODE_RESIZE_PASS 19 // independent, UI-free P2 input
+#define NR_SPLIT_GRID 8u // layer extraction only, t5 is the resized P2 input
 #define NR_FOCUS_COLS 64
 #define NR_FOCUS_ROWS 36
 #define NR_FOCUS_POINTS (NR_FOCUS_COLS * NR_FOCUS_ROWS)

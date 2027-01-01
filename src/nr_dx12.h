@@ -59,6 +59,7 @@ struct NrStatusState
     bool lensAligned{}, paired{}, nativeNR{};
     unsigned materialAvailable{}, materialUsed{}, adaptiveFlags{}, adaptiveFX{};
     bool secondActive{}, secondFailed{}, preFGSeen{}, preFGUsed{};
+    unsigned secondPreset{}, secondWidth{}, secondHeight{}; // resolved model and actual input of the delivered second pass
     unsigned layerSamples{};
     bool layerLocked{}, layerFallback{};
     unsigned uiRole{}; // verified SL coverage channel, zero when not using native UICorrection

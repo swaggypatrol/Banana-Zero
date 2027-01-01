@@ -4163,6 +4163,93 @@ void TestGameContrast(const Format& f)
 // The native UI path uses t3 for the second pass and u2 for the pre-FG copy.
 // A probe must use the production mix, skip even translucent UI and leave both
 // full-size render targets byte-for-byte untouched.
+// Both models work in the top left of larger textures. Opposite padding on
+// the two P2 buffers makes a single unclamped reconstruction tap observable.
+void TestSplitLayers(UINT mw, UINT mh)
+{
+    constexpr UINT w = 75, h = 43, stride = 104, rows = 64, edge = 37;
+    constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    const auto fmt = kHalf.dxgi;
+    auto* first = MakeTexture(fmt, stride, rows, read);
+    auto* resized = MakeTexture(fmt, stride, rows, write);
+    auto* second = MakeTexture(fmt, stride, rows, read);
+    auto* guide = MakeTexture(fmt, stride, rows, read);
+    auto* bands = MakeTexture(fmt, stride, rows, write);
+    std::vector<Pixel> scene(stride*rows, Pixel{1,1,1,1}), masks(stride*rows);
+    for (UINT y = 0; y < h; ++y)
+        for (UINT x = 0; x < w; ++x)
+        {
+            const float v = x < edge ? .25f : .625f;
+            scene[y*stride+x] = {v,v,v,1};
+            // Share one fixture for depth (red) and opaque HUD (alpha).
+            masks[y*stride+x] = {y >= 7 && y < 12 ? 1.f : .5f,0,0,x >= 22 && x < 30 ? 1.f : 0.f};
+        }
+    Upload(first, Encode(scene), 8, read);
+    Upload(guide, Encode(masks), 8, read);
+    Upload(resized, Encode(std::vector<Pixel>(stride*rows, Pixel{0,0,0,0})), 8, write);
+    NrConstants c{};
+    c.mode = NR_MODE_RESIZE_PASS;
+    c.width = c.guideWidth = w;
+    c.height = c.guideHeight = h;
+    c.modelWidth = mw;
+    c.modelHeight = mh;
+    c.stepX = float(w)/mw;
+    c.stepY = float(h)/mh;
+    Dispatch(g.nr, Table({first,fmt},{},{},{},{resized,fmt}), c, Groups(mw,8), Groups(mh,8));
+    auto pixels = DecodeAll(kHalf, Read(resized,8,write));
+    bool footprint = true;
+    for (UINT y = 0; y < rows; ++y)
+        for (UINT x = 0; x < stride; ++x)
+        {
+            auto& p = pixels[y*stride+x];
+            if (x >= mw || y >= mh)
+            {
+                footprint &= p.r == 0 && p.g == 0 && p.b == 0 && p.a == 0;
+                p = {1,1,1,1};
+                continue;
+            }
+            // Fraction to the right of the step for area / bilinear sampling.
+            const float t = std::clamp(mw < w ? float(x)+1.f-edge/c.stepX : (float(x)+.5f)*c.stepX+.5f-edge, 0.f, 1.f);
+            const float expected = ref::SrgbEncode1((1-t)*ref::SrgbDecode1(.25f) + t*ref::SrgbDecode1(.625f));
+            footprint &= std::fabs(p.r-expected) < .001f && p.r == p.g && p.g == p.b && p.a == 1;
+        }
+    Check(footprint, "split P2 %ux%u: linear-light step and untouched padding", mw, mh);
+    Barrier(resized, write, read);
+    c.mode = NR_MODE_LAYERS;
+    c.reserved = NR_SPLIT_GRID;
+    c.flags = NR_FLAG_UI_NATIVE | NR_FLAG_STABLE_DEPTH;
+    for (bool change : {false,true})
+    {
+        if (change)
+            for (UINT y = 0; y < mh; ++y)
+                for (UINT x = 0; x < mw; ++x)
+                {
+                    auto& p = pixels[y*stride+x];
+                    p.r += .125f; p.g += .125f; p.b += .125f;
+                }
+        Upload(second, Encode(pixels), 8, read);
+        const auto table = Table({guide,fmt},{first,fmt},{first,fmt},{second,fmt},{bands,fmt},
+                                 nullptr,0,{},{resized,fmt},{guide,fmt});
+        Dispatch(g.nr, table, c, Groups(w,8), Groups(h,8));
+        const auto result = DecodeAll(kHalf, Read(bands,8,write));
+        unsigned errors = 0;
+        for (UINT y = 0; y < h; ++y)
+            for (UINT x = 0; x < w; ++x)
+            {
+                const UINT i = y*stride+x;
+                const bool blocked = masks[i].r == 1 || masks[i].a == 1;
+                const Pixel p = result[i];
+                const bool valid = (blocked || !change) ? p.r == 0 && p.g == 0 :
+                                   std::isfinite(p.r) && std::fabs(p.g-.16f) < .001f;
+                if (!valid || p.a != (blocked ? 0.f : 1.f)) ++errors;
+            }
+        Check(!errors, "split P2 %ux%u: %s, %u mismatches", mw, mh,
+              change ? "light reaches surfaces only, excluding UI and sky" : "neutral is exact up to edges", errors);
+    }
+    for (auto* t : {first,resized,second,guide,bands}) t->Release();
+}
+
 #include "lens_test.inl"
 
 #include "range_test.inl"
@@ -5868,6 +5955,8 @@ int main(int argc, char** argv)
     Init(software);
     TestAdaptive();
     TestMaterial();
+    TestSplitLayers(47,29);
+    TestSplitLayers(99,57);
     TestInputFit();
     TestMatchRange(kHalf, true);
     TestMatchRange(kUnorm, false);

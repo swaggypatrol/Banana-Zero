@@ -41,8 +41,9 @@ With the time budget enabled, **Auto calibrate** defaults on for the tested
 target and let the comparison finish. The live image stays on the old grid
 throughout the search. **Recalibrate** samples the current view at the same
 target. A new target cancels a pending decision. Set `NRBudgetAuto=0` for
-immediate selection from the fixed curve. Native and minimum requests bypass
-the search. Blue and gold marks remain offline evidence for specific pairs.
+immediate selection from the fixed curve. A full-size request bypasses the search.
+At the estimated minimum, a single pass skips the search. Two passes can still
+benefit from trying a faster second model. Blue and gold marks remain offline evidence for specific pairs.
 
 1. Capture one full-size HUD-free proxy with the current HDR encoding, depth
    and optional control mask. Replay with zero motion on separate model
@@ -50,7 +51,7 @@ the search. Blue and gold marks remain offline evidence for specific pairs.
    reproduce the selected detail and light mix. No probe enters the game's
    exposure, range, UI, frame-generation or presentation paths.
 2. Warm up the full-size reference and refine the search around the budget
-   with its measured cost. Test up to seven smaller grids including local
+   with its measured cost. A single pass tests up to seven smaller grids including local
    neighbours, the continuous cost estimate and lower-cost options. Round to
    eight-pixel tiles, screen known bad pairs and remove duplicates.
 3. Measure three repetitions after three warm-ups. For costs within 3% of
@@ -65,7 +66,9 @@ the search. Blue and gold marks remain offline evidence for specific pairs.
    and vertical luminance-gradient error and 0.5 times excess RGB drift from
    the fifth to the sixth replay relative to the reference. Weight textured
    patches slightly more. Resolution and sharpness alone earn no points.
-5. Pick the lowest error within budget. Prefer lower cost within 0.1/255 of
+5. Pick the lowest error within budget. With two passes, a retimed candidate
+   up to 3% above the target can replace an in-budget winner only if the score
+   improves by more than both 15% and 0.5/255. Prefer lower cost within 0.1/255 of
    the best score. If none fits, report the overrun and use the fastest tested
    candidate. Insufficient detail, unavailable private features, low VRAM and
    invalid measurements fall back to the screened static estimate.
@@ -86,9 +89,22 @@ outputs. The log records per-candidate cost and error plus the locked size.
 ## Native UI and Pass 2
 
 The target covers both evaluations together, including UI packing, scene recovery,
-detail and light separation, and full-size composition. Both passes use the same
-model size. A UI route transition discards pending timestamps and keeps the locked grid.
-The controller keeps the selected preset, pass count, UI route and exposure controls.
+detail and light separation, and full-size composition. A UI route transition discards
+pending timestamps and keeps the locked sizes. The controller keeps the selected first
+model, pass count, UI route and exposure controls.
+
+On the measured 310.9.16 build, a two-pass search compares at most 14 pairs including
+a reference with the selected model at full size twice. It times the first pass separately,
+then measures the combined cost on shared grids. It tests moving pixels toward either pass.
+With enough local GPU memory, it times the other model on pass 2 and uses the difference
+to propose additional pairs. Choosing HT first allows HT → FP8. Choosing CC Small FP8
+first allows FP8 → HT. The reference follows the first model in both cases. A match to
+that reference measures fidelity to the chosen look, not a general preference for HT.
+
+Only the last step commits the winning model and both input sizes. The menu reports their
+actual order. Recalibrate after changing the texture or lighting mix if you want the score
+to reflect the new balance. With automatic calibration off, both passes share one model
+and a single estimated grid.
 
 With verified Native UI, the model receives area-averaged coverage and display color
 on the same grid as the clean scene. A shader recovers the scene in place in the
@@ -97,14 +113,50 @@ read the original full-resolution UI mask. Opaque HUD pixels retain the original
 backbuffer values. The optional pre-FG scene copy also stays at display size.
 
 The second evaluation uses the recovered scene without another UI correction.
-Detail and light gains apply to the model taps before reconstruction, so zero
-light gain still selects detail alone. A size change resets both histories.
+For unequal grids, a separate texture holds the resized first result. The extractor
+samples that input and the second output at identical coordinates, so an identity
+second pass contributes zero even when resampling loses detail. Depth, motion, coverage
+and the original scene keep their own coordinate systems. Detail and light gains
+apply to the model taps before reconstruction, so zero light gain still selects
+detail alone. Changing only pass 2 resets only its history.
 The marks use a survey covering both single and double passes. They stay
 in place while the budget is locked.
 
 Unverified models, unavailable timing hardware, small outputs or a rejected subrect fall back to
 full size. Scaled Native UI also needs FP16 typed UAV loads. A rejected subrect
 disables scaling for that UI and pass combination until the feature is rebuilt.
+
+### Two-pass measurements
+
+On an RTX 5090 with 310.9.16, two fixed 3840×2160 River views of the same valley
+used daylight and dusk. The table gives median NR GPU time in ms and mean absolute
+RGB deviation from full-size HT → HT in 8-bit display-code units. Values within
+each cell are daylight / dusk. The second pass contributed texture only.
+
+| First model and width | Second model and width | NR time (ms) | RGB deviation |
+|---|---|---:|---:|
+| HT 3840 | HT 3840 | 22.19 / 20.74 | 0 / 0 |
+| HT 3840 | FP8 3840 | 17.91 / 17.74 | 0.83 / 0.91 |
+| FP8 3840 | HT 3840 | 17.50 / 17.66 | 3.27 / 4.13 |
+| FP8 3840 | FP8 3840 | 14.61 / 12.50 | 3.50 / 4.35 |
+| HT 3840 | FP8 2560 | 13.90 / 12.99 | 1.28 / 1.24 |
+| FP8 3840 | HT 2560 | 14.43 / 12.12 | 3.49 / 4.30 |
+
+Comparing each order to **its own full-size result**, shrinking only the second
+input to 2560×1440 produced less RGB and gradient error than shrinking only the
+first in all eight comparisons. Median reductions were 65% and 47%. The faster
+choice varied. With both sliders at 1, a separate dusk check on the two mixed
+orders also favored shrinking the second input for fidelity. This small test
+does not establish motion quality or the best model for a game.
+
+To reproduce, build an isolated Release proxy with the compiler definition
+`BZ_PAIR_BENCH` and use the matching bridge, nrhost and NVIDIA DLLs in a private
+runtime directory. Run `python tools/river/pair_bench.py SCENE.riv OUT --runtime RUNTIME`.
+The test host forces a specified pair, fixed layer factors and full visibility for
+48 frames. It verifies identical DLAA source hashes, collects 23 settled timing
+samples per case and compares final frames. Use `--light 1` to add broad shading.
+The normal proxy has no test override. The in-game search uses its own frozen
+input and patch score, so it can select sizes between these test points.
 
 ## What the colored marks measure
 

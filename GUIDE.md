@@ -332,7 +332,11 @@ the verified pre-UI image. Banana-Zero maps depth, motion and any active materia
 It leaves the colour image at its original sampling positions. This is automatic within the selected
 late stage. The [compatibility notes](docs/DLSSNR_COMPATIBILITY.md#lens-alignment) describe the limits.
 
-**Model → Pass 2** adds a second inference with its own history at the selected working resolution.
+**Model → Pass 2** adds a second inference with its own history.
+With **NR time budget → Auto calibrate** enabled on 310.9.16, **Weights** selects the first model.
+The second pass can use HT or CC Small FP8 at its own resolution. Both sizes and the second
+model lock together after a [single comparison](docs/NR_BUDGET.md#native-ui-and-pass-2).
+Turn Auto calibrate off to keep both passes on the selected model at the same resolution.
 **Texture** controls extra fine contrast. **Lighting** controls broader shading and defaults to zero.
 Set both to zero to skip the second inference. Both sliders work after inference.
 Range matching, its peak guard and manual grading run once after the mix. Pass 1 remains

@@ -16,14 +16,34 @@ float3 Uncover(uint2 p, float3 a)
     return RecoverScene(original,a,b.rgb,1-b.a);
 }
 
-// t0 depth, t1 clean P1, t2 original, t3 P2, t4 motion, t6 packed back+coverage.
+// Transfer only the change from P2. Both sides of the difference have the
+// same footprint, so a neutral P2 cannot soften or sharpen the P1 image.
+float2 LayerPair(uint2 p, float3 first)
+{
+    if (!(g.reserved & NR_SPLIT_GRID))
+        return float2(dot(saturate(first),kLuma),dot(saturate(gExposure.Load(int3(p,0)).rgb),kLuma));
+    uint2 size=uint2(g.modelWidth,g.modelHeight);
+    float2 uv=clamp((float2(p)+.5)*size/float2(g.width,g.height)-.5,0,float2(size-1));
+    float2 t=frac(uv), light=0;
+    [unroll] for(uint j=0;j<4;j++)
+    {
+        uint2 offset=uint2(j&1,j>>1);
+        int3 q=int3(min(uint2(uv)+offset,size-1),0);
+        float2 w=lerp(1-t,t,float2(offset));
+        light+=w.x*w.y*float2(dot(saturate(gValue.Load(q).rgb),kLuma),
+                                dot(saturate(gExposure.Load(q).rgb),kLuma));
+    }
+    return light;
+}
+
+// t0 depth, t1 clean P1, t2 original, t3 P2, t4 motion, t5 P2 input, t6 packed back+coverage.
 // One coalesced halo per group. x log reference, y additional EV in proxy
 // space, z guide log depth, w visible coverage. Suppress non-finite sources.
 groupshared float4 nrTile[20*20];
 float4 LayerTap(uint2 p)
 {
     float3 a = gModel.Load(int3(p,0)).rgb;
-    float3 b = gExposure.Load(int3(p,0)).rgb;
+    float2 light = LayerPair(p,a);
     float d = 0, v = 1;
     if (g.flags & NR_FLAG_UI_NATIVE) v = saturate(1-gRaw.Load(int3(p,0)).a);
     if (g.flags & NR_FLAG_STABLE_DEPTH)
@@ -32,9 +52,9 @@ float4 LayerTap(uint2 p)
         if (!isfinite(z) || IsSky(z)) v=0;
         else d = SurfaceLogDepth(z,0);
     }
-    if (!all(isfinite(a)) || !all(isfinite(b)) || v < .05) return 0;
+    if (!all(isfinite(a)) || !all(isfinite(light)) || v < .05) return 0;
     float x = log2(.018 + dot(saturate(a),kLuma));
-    float e = log2(.018 + dot(saturate(b),kLuma)) - x;
+    float e = log2(.018 + light.y) - log2(.018 + light.x);
     return float4(x, clamp(e,-.7,.7),d,v);
 }
 float4 RingMean(int center, float4 c, int r)

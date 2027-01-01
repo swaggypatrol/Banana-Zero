@@ -83,9 +83,9 @@ constexpr unsigned kUav1 = kSrvs + 1;
 constexpr unsigned kUav2 = kSrvs + 2;
 constexpr unsigned kTable = kSrvs + 3;
 #ifdef BZ_CAPTURE
-constexpr unsigned kTablesPerFrame = 24;
+constexpr unsigned kTablesPerFrame = 26;
 #else
-constexpr unsigned kTablesPerFrame = 21;
+constexpr unsigned kTablesPerFrame = 23;
 #endif      // last table reserved for late guide alignment
 constexpr unsigned kDescriptorsPerFrame = kTable * kTablesPerFrame + AD_DESCRIPTORS;
 constexpr uint64_t kEvaluatesBetweenCreates = 30; // the driver's feature slots
@@ -1840,7 +1840,7 @@ bool EnsureTiming(ID3D12GraphicsCommandList* list)
     }
     D3D12_QUERY_HEAP_DESC heap = {};
     heap.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-    heap.Count = kRing * (kTimestamps+2) + 3; // one independent replay in flight
+    heap.Count = kRing * (kTimestamps+2) + 4; // encode, P1, P2 and reconstruction, one replay in flight
     const HRESULT hr = g_nr.device->CreateQueryHeap(&heap, IID_PPV_ARGS(&g_nr.queries));
     if (FAILED(hr))
     {
@@ -2364,17 +2364,22 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         list->EndQuery(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps);
     }
     const auto prior = budget.locked;
+    const auto priorSecond = budget.second;
+    const auto priorModel = budget.secondPreset;
     const float previous = budget.applied;
     const bool measured = budget.Update(s.budgetMs, lastTick != g_nr.lastTick, g_nr.passMs, true);
-    if (budget.profile.tier==NrBudget::full && budget.good==0 && g_nr.samples==kTimingSamples)
+    if (budget.NativeReference() && budget.good==0 && g_nr.samples==kTimingSamples)
         budget.nativeExtras=Median(g_nr.extraSamples,g_nr.samples);
     FocusControl(s,previous);
+#ifdef BZ_PAIR_BENCH
+    ProbePair(f,s,lastTick!=g_nr.lastTick);
+#endif
     if (measured && s.budgetMs > 0)
         Log("NR budget measured: %ux%u UI=%u passes=%u total=%.3f ms first=%.3f ms",
             prior.w, prior.h, unsigned(ui != nullptr),
             second.active ? 2u : 1u, double(g_nr.passMs), double(g_nr.modelMs));
     const auto [modelWidth,modelHeight] = budget.locked;
-    if (prior != budget.locked)
+    if (prior != budget.locked || priorSecond!=budget.second || priorModel!=budget.secondPreset)
     {
         const auto raw = budget.profile.Raw(budget.profile.tier);
         if (raw != budget.locked && budget.locked == budget.profile.Grid(budget.profile.tier))
@@ -2789,7 +2794,20 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         SecondRun(list,f,s,ui,constants,base,reset!=0,skyMask,frameIndex);
     if (timing)
         list->EndQuery(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps + 3);
-    if (scaled && delivered && runTwo && !layered)
+    if(delivered && !layered && WantsSecond(s) && budget.second.w &&
+       (budget.second!=budget.locked || budget.secondPreset!=budget.preset))
+    {
+        // A failed alternate must not move a healthy P1 or retry the bad pair
+        // every frame. Try the original P2 handle/grid on the next recording.
+        budget.Commit(budget.locked);
+        second.failed=false;
+        second.have=false;
+        StopTiming();
+        if(focus.status.phase==FocusPhase::Locked || focus.status.phase==FocusPhase::NoFit)
+            focus.status.phase=FocusPhase::Failed;
+        Log("NR budget: alternate P2 unavailable, keeping P1 and returning P2 to the shared grid");
+    }
+    else if (scaled && delivered && runTwo && !layered)
     {
         g_nr.budgetRejected |= 1u << mode;
         Log("NR budget: second pass rejected the subrect, retrying at full size");
@@ -3067,7 +3085,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         list->EndQuery(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps + 4);
         list->ResolveQueryData(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps, kTimestamps,
                                g_nr.timingReadback.resource, uint64_t(timingSlot) * kTimestamps * 8);
-        g_nr.timed[timingSlot] = delivered && (!runTwo || layered) && !focus.capturedNow;
+        g_nr.timed[timingSlot] = delivered && (!WantsSecond(s) || layered) && !focus.capturedNow;
     }
     if (delivered && focus.status.phase==NrBudget::Phase::Testing)
         FocusReplay(list,base);
@@ -3591,6 +3609,9 @@ void PublishStatus(const Evaluation& current, unsigned feature, Skip skip)
     g_status.adaptiveFX=f.adaptiveFX;
     g_status.materialUsed=live && MaterialCurrent(f)?f.materialUsed:0;
     g_status.secondActive=live && second.active;
+    g_status.secondPreset=g_status.secondActive ? second.preset : 0;
+    g_status.secondWidth=g_status.secondActive ? second.lastWidth : 0;
+    g_status.secondHeight=g_status.secondActive ? second.lastHeight : 0;
     g_status.secondFailed=second.failed;
     const auto& cal=layerMeter.Current();
     g_status.layerSamples=cal.count;

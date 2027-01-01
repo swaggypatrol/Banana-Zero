@@ -200,9 +200,17 @@ struct Controller
 {
     Profile profile{};
     Size locked{}; // cached once per commitment, including any size substitution
+    Size second{}; // empty follows the first grid
+    unsigned secondPreset{}; // zero follows P1
     unsigned preset{}, route{}, good{};
     float applied{},nativeExtras{}; // live pre/post processing outside the model(s)
     bool reported{};
+
+    bool NativeReference() const
+    {
+        return locked==Size{profile.width,profile.height} && (!second.w || second==locked) &&
+               (!secondPreset || secondPreset==preset);
+    }
 
     bool Configure(unsigned w, unsigned h, unsigned model, unsigned path, Block reason, bool measuredBuild = false)
     {
@@ -229,13 +237,15 @@ struct Controller
         return true;
     }
 
-    void Commit(Size result)
+    void Commit(Size result, Size next={}, unsigned model=0)
     {
-        if (locked == result) return;
+        if (locked == result && second == next && secondPreset == model) return;
         locked = result;
+        second = next;
+        secondPreset = model;
         // A measured winner may fall between two coarse tiers. The actual
         // dimensions live in locked, tier only describes the starting price.
-        profile.tier = result == Size{profile.width,profile.height} ? full : profile.Choose(applied);
+        profile.tier = NativeReference() ? full : profile.Choose(applied);
         reported = false;
         good = 0;
     }
@@ -250,6 +260,8 @@ struct Controller
         {
             p.tier = full;
             locked = {p.width,p.height};
+            second = {};
+            secondPreset = 0;
             p.nativeMs = applied = 0;
             reported = false;
             good = 0;

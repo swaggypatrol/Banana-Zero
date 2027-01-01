@@ -1,8 +1,8 @@
 // Included beside Run. The second network owns its history; an inactive frame
 // breaks its chain without touching the first model or the exposure meter.
 struct SecondState {
-    void* handle{};
-    Texture scene{},output{},layers{};
+    void *handle{}, *other{};
+    Texture scene{},output{},layers{},resized{};
     unsigned w{},h{},preset{},errors{};
     uint64_t calls{},last{};
     bool failed{},active{},have{},lastUI{};
@@ -13,8 +13,9 @@ struct SecondState {
 void RetireSecond()
 {
     auto& a=second;
-    ID3D12Resource* textures[]={a.scene.resource,a.output.resource,a.layers.resource};
-    Park(a.handle,textures,3);
+    ID3D12Resource* textures[]={a.scene.resource,a.output.resource,a.layers.resource,a.resized.resource};
+    Park(a.handle,textures,4);
+    Park(a.other,nullptr,0);
     a={};
 }
 void LayerBarrier(ID3D12GraphicsCommandList* l, ID3D12Resource* r,
@@ -32,7 +33,13 @@ struct LayerMeter {
     uint64_t recording{};
     unsigned tag{}, owner{};
     bool pending{};
-    NrLayers::Calibration& Current() { return profiles[second.preset<=2?second.preset:0]; }
+    // Freeze one set of tunables for the whole search, including the winning
+    // configuration. Switching P2 must not restart the pilot or its fade.
+    unsigned Key() const {
+        const unsigned k=ModelPresetKey(g_nr.model,g_nr.createdPreset);
+        return k<=2?k:0;
+    }
+    NrLayers::Calibration& Current() { return profiles[Key()]; }
 } layerMeter;
 
 void CalibrateLayers(ID3D12GraphicsCommandList* l,NrConstants c,unsigned base,bool reset,
@@ -45,7 +52,7 @@ void CalibrateLayers(ID3D12GraphicsCommandList* l,NrConstants c,unsigned base,bo
         if (!Landed(m.recording)) return;
         m.pending=false;
         const auto* data=reinterpret_cast<const uint32_t*>(m.read.mapped);
-        if(!reset && cal.warm && m.owner==second.preset && data[NrLayers::points]==m.tag) {
+        if(!reset && cal.warm && m.owner==m.Key() && data[NrLayers::points]==m.tag) {
             cal.Accept(data);
             if(cal.locked) {
                 Log("Pass2 calibration: %s preset=%u samples=%u attempts=%u texture95=%u broadRisk=%u clippedPermille=%u",
@@ -71,35 +78,73 @@ void CalibrateLayers(ID3D12GraphicsCommandList* l,NrConstants c,unsigned base,bo
     c.part=cal.attempts;
     Dispatch(l,g_nr.pipeline,t,c,Groups(NR_LAYER_COLS,8),Groups(NR_LAYER_ROWS,8));
     CopyOut(l,m.samples,m.read,0);
-    m.pending=true; m.recording=g_nr.recordings; m.tag=c.frame; m.owner=second.preset;
+    m.pending=true; m.recording=g_nr.recordings; m.tag=c.frame; m.owner=m.Key();
 }
 bool WantsSecond(const Settings& s)
 {
     return s.secondPass && s.enabled && s.passIntensity && (s.passDetail || s.passLight);
 }
+
+// Keep guide/mask subrects and motion scales in their original coordinate
+// system, including the aligned guides from the optional lens pass.
+void PairExtent(NVSDK_NGX_Parameter* p, NrBudget::Size size)
+{
+    p->Set("DLSSNR.Width",size.w);
+    p->Set("DLSSNR.Height",size.h);
+    p->Set("DLSSNR.ColorSubrectWidth",size.w);
+    p->Set("DLSSNR.ColorSubrectHeight",size.h);
+    p->Set("DLSSNR.OutputSubrectWidth",size.w);
+    p->Set("DLSSNR.OutputSubrectHeight",size.h);
+}
+void ResizePass(ID3D12GraphicsCommandList* l,unsigned t,View clean,View resized,
+                NrBudget::Size first,NrBudget::Size next)
+{
+    NrConstants c{};
+    c.mode=NR_MODE_RESIZE_PASS;
+    c.width=first.w; c.height=first.h;
+    c.modelWidth=next.w; c.modelHeight=next.h;
+    c.stepX=float(first.w)/next.w; c.stepY=float(first.h)/next.h;
+    WriteTable(t,{clean,{},{},{},{},{},{}},resized,nullptr);
+    Dispatch(l,g_nr.pipeline,t,c,Groups(next.w,8),Groups(next.h,8));
+    LayerBarrier(l,resized.resource,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+}
+#ifdef BZ_PAIR_BENCH
+#include "../tests/pair_probe.inl"
+#endif
 bool EnsureSecond(ID3D12GraphicsCommandList* l, const Frame& f, const Settings& s, bool needScene)
 {
     auto& a=second;
     a.active=false;
     if (!WantsSecond(s)) return false;
-    const auto key=ModelPresetKey(g_nr.model,g_nr.createdPreset);
-    if (a.w && (a.w!=f.width || a.h!=f.height || a.preset!=key)) RetireSecond();
+    const auto& b=g_nr.budget;
+    const auto key=b.secondPreset?b.secondPreset:ModelPresetKey(g_nr.model,g_nr.createdPreset);
+    if (a.w && (a.w!=f.width || a.h!=f.height)) RetireSecond();
+    if(a.w && a.preset!=key) {
+        if(g_nr.model.KnownMulti()) {
+            std::swap(a.handle,a.other);
+            a.have=a.failed=false;
+            a.errors=0;
+        } else RetireSecond();
+    }
     if (a.failed) return false;
     a.w=f.width; a.h=f.height; a.preset=key;
     constexpr auto fp=DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if(b.second.w && b.second!=b.locked &&
+       !EnsureGuide(&a.resized,fp,a.w,a.h,&a.failed,"pass 2 input")) return false;
     if ((needScene && !EnsureGuide(&a.scene,fp,a.w,a.h,&a.failed,"pass 2 clean input")) ||
         !EnsureGuide(&a.output,fp,a.w,a.h,&a.failed,"pass 2 output") ||
         !EnsureGuide(&a.layers,fp,a.w,a.h,&a.failed,"pass 2 luminance bands")) return false;
     if (a.handle) return true;
     if (g_nr.creates>=kMaxCreates-2) { a.failed=true;return false; }
     ModelSettings cfg=s.model;
-    cfg.preset={true,g_nr.createdPreset};
+    cfg.preset={true,b.secondPreset?b.secondPreset:g_nr.createdPreset};
     ModelFillCreate(g_nr.createParams,a.w,a.h,cfg);
     void* h{};
     ++g_nr.creates;
     const int rc=g_nr.bridge.create(l,kFeatureNR,g_nr.createParams,&h);
     g_bound={};
-    if(rc!=NVSDK_NGX_Result_Success || !h || h==g_nr.handle || h==g_nr.otherPreset)
+    if(rc!=NVSDK_NGX_Result_Success || !h || h==g_nr.handle || h==g_nr.otherPreset || h==a.other)
     {
         a.failed=true;
         Log("Pass2: independent history unavailable 0x%08X, using pass 1",unsigned(rc));
@@ -124,6 +169,10 @@ bool SecondRun(ID3D12GraphicsCommandList* l, const Frame& f,const Settings& s, c
     // Full-size UI retains its separate recovery texture for the original path.
     const bool uncover = ui && !(c.flags & NR_FLAG_SCALED);
     const View clean=uncover ? View{a.scene.resource,a.scene.format}:first;
+    const NrBudget::Size grid{c.modelWidth,c.modelHeight};
+    const auto next=g_nr.budget.second.w?g_nr.budget.second:grid;
+    const bool split=grid!=next;
+    const View resized=split?View{a.resized.resource,a.resized.format}:none;
     const View out{a.output.resource,a.output.format};
     const unsigned x=Groups(c.modelWidth,8),y=Groups(c.modelHeight,8);
     if(uncover)
@@ -155,9 +204,13 @@ bool SecondRun(ID3D12GraphicsCommandList* l, const Frame& f,const Settings& s, c
             a.preset,double(cfg.intensity.value),double(cfg.localStructure.value),double(cfg.localTone.value),
             unsigned(cal.fallback));
     auto* p=g_nr.evalParams;
-    const bool changed = a.lastWidth!=c.modelWidth || a.lastHeight!=c.modelHeight || a.lastUI!=bool(ui);
+    const bool changed = a.lastWidth!=next.w || a.lastHeight!=next.h || a.lastUI!=bool(ui);
     reset=reset || !a.have || index!=a.last+1 || a.previous!=cfg || changed;
-    p->Set("DLSSNR.Color",clean.resource);
+    if(split) {
+        ResizePass(l,base+(kTablesPerFrame-6)*kTable,clean,resized,grid,next);
+        PairExtent(p,next);
+    }
+    p->Set("DLSSNR.Color",split?resized.resource:clean.resource);
     p->Set("DLSSNR.Output",out.resource);
     p->Set("DLSSNR.Reset",unsigned(reset));
     ModelFillTunables(p,g_nr.model,cfg,mask);
@@ -165,11 +218,12 @@ bool SecondRun(ID3D12GraphicsCommandList* l, const Frame& f,const Settings& s, c
     g_bound={};
     p->Set("DLSSNR.Color",proxy.resource);
     p->Set("DLSSNR.Output",first.resource);
+    if(split) PairExtent(p,grid);
     const bool ok=rc==NVSDK_NGX_Result_Success;
     if (ok)
     {
         a.have=a.active=true;a.last=index;a.previous=cfg;a.errors=0;
-        a.lastWidth=c.modelWidth;a.lastHeight=c.modelHeight;a.lastUI=bool(ui);
+        a.lastWidth=next.w;a.lastHeight=next.h;a.lastUI=bool(ui);
         LayerBarrier(l,out.resource,uav,read);
         View d{},mv{};
         if(f.inputs.depth!=NrDepth::None) {
@@ -187,8 +241,12 @@ bool SecondRun(ID3D12GraphicsCommandList* l, const Frame& f,const Settings& s, c
         // Guide extents and motion scale still describe the real game data.
         c.width=c.modelWidth;
         c.height=c.modelHeight;
+        if(split) {
+            c.reserved|=NR_SPLIT_GRID;
+            c.modelWidth=next.w; c.modelHeight=next.h;
+        }
         c.mode=NR_MODE_LAYERS;
-        WriteTable(t,{d,clean,proxy,out,mv,none,packed},{a.layers.resource,a.layers.format},nullptr);
+        WriteTable(t,{d,clean,proxy,out,mv,resized,packed},{a.layers.resource,a.layers.format},nullptr);
         Dispatch(l,g_nr.pipeline,t,c,x,y);
         LayerBarrier(l,out.resource,read,uav);
         LayerBarrier(l,a.layers.resource,uav,read);
@@ -204,6 +262,7 @@ bool SecondRun(ID3D12GraphicsCommandList* l, const Frame& f,const Settings& s, c
         if (++a.errors>=3) a.failed=true;
         Log("Pass2: evaluation failed 0x%08X, using pass 1 (%u)",unsigned(rc),a.errors);
     }
+    if (split) LayerBarrier(l,a.resized.resource,read,uav);
     if (uncover) LayerBarrier(l,a.scene.resource,read,uav);
     return ok;
 }

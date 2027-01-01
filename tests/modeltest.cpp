@@ -181,10 +181,126 @@ void FocusTests()
     Check(Median3(11,2,3)==3 && Median3(2,3,11)==3 && Median3(3,11,2)==3,
           "focus: one timing outlier cannot dominate the median");
 }
+void PairFocusTests()
+{
+    using namespace NrBudget;
+    using namespace NrFocus;
+    Profile p{3840,2160,full,1,Block::None,10.f,.30f};
+    const Size native{p.width,p.height};
+    Search s{};
+    s.Plan(p,3.f,true);
+    Check(s.count>=3 && s.mixedStart && s.trials[s.mixedStart].preset==2 &&
+          s.trials[s.mixedStart].second==Size{1920,1080},
+          "dual focus: test the alternate model even below the estimated floor");
+    s.Plan(p,7.2f,true);
+    Check(s.count<=14 && s.count>2 && s.trials[0].grid==native && s.trials[0].second==native &&
+          s.trials[0].preset==1,"dual focus: full same-model reference on the selected P1 preset");
+    s.trials[0].ms=9.f;
+    s.extras=1.f;
+    s.Reprice(p,10.f,4.5f);
+    Search limited=s;
+    limited.DropMixed();
+    bool sameOnly=limited.count<s.count, split=false;
+    for(unsigned i=1;i<limited.count;++i)
+    {
+        auto& t=limited.trials[i];
+        t.ms=6.f;
+        limited.RefinePairs(p,i);
+        sameOnly&=t.preset==1;
+        split|=t.grid!=t.second;
+    }
+    Check(sameOnly && split,"dual focus: losing mixed-model headroom keeps independent size search");
+
+    // A known synthetic price curve. Both passes cost 3.5 ms at full
+    // resolution, the alternate P2 costs half that. No fixed ratio in Plan.
+    bool preserved=true, firstBigger=false, secondBigger=false;
+    float sameArea=0,mixedArea=0;
+    for(unsigned i=1;i<s.count;++i)
+    {
+        auto& t=s.trials[i];
+        const float a=Search::Area(p,t.grid), b=Search::Area(p,t.second);
+        t.ms=2+3.5f*a+(t.preset==1 ? 3.5f : 1.75f)*b;
+        const Trial measured=t;
+        s.RefinePairs(p,i);
+        preserved&=i<s.count && t.grid==measured.grid && t.second==measured.second &&
+                   t.preset==measured.preset && t.ms==measured.ms;
+        firstBigger|=a>b;
+        secondBigger|=b>a;
+        if(t.grid==t.second && t.ms+s.extras<=s.target+.05f)
+        {
+            auto& best=t.preset==1?sameArea:mixedArea;
+            best=std::fmax(best,a);
+        }
+    }
+    Check(preserved && s.trials[0].ms==9.f && firstBigger && secondBigger && mixedArea>sameArea+.10f,
+          "dual focus: measured P2 savings buy pixels, both directions tested, finished trials untouched");
+    for(unsigned i=1;i<s.count;++i) s.trials[i].ms=0;
+    auto& mixed=s.trials[s.mixedStart];
+    mixed.ms=6.f;
+    mixed.rgb=.002f;
+    s.trials[1].ms=5.8f;
+    s.trials[1].rgb=.009f;
+    s.trials[2].ms=1.f;
+    s.trials[2].drift=NAN;
+    Check(s.Select()==s.mixedStart && s.Cheapest()==1,"dual focus: invalid statistics and skipped candidates cannot win");
+    mixed.ms=6.34f;
+    Check(s.Select()==s.mixedStart,"dual focus: a large fidelity win may use the 3 percent retimed margin");
+    mixed.ms=6.46f;
+    Check(s.Select()==1,"dual focus: outside the retimed margin keep the in-budget pair");
+    mixed.ms=6.f;
+    s.target=3.f;
+    Check(!s.Select() && s.Cheapest()==1,"dual focus: no fit reports fastest valid candidate");
+    mixed.ms=s.trials[1].ms=0;
+    Check(!s.Cheapest(),"dual focus: no measured fallback if every candidate failed");
+
+    bool safe=true;
+    for(Size out : {native,Size{3440,1440},Size{1920,1080},Size{1366,768},Size{320,180}})
+        for(unsigned preset : {1u,2u})
+            for(float target : {4.8f,7.3f,9.9f})
+            {
+                p.width=out.w;p.height=out.h;p.testedPreset=preset;
+                s.Plan(p,target,true);
+                s.trials[0].ms=11;
+                s.Reprice(p,11.f,3.f);
+                safe&=s.count>=2 && s.count<=14;
+                auto legal=[&](Size grid,unsigned model) {
+                    return grid==out || (grid.w*2>=out.w && grid.h*2>=out.h &&
+                        grid.w<out.w && grid.h<out.h && grid.w%8==0 && grid.h%8==0 &&
+                        Screen(grid,model)==grid);
+                };
+                for(unsigned i=0;i<s.count;++i)
+                {
+                    const auto& t=s.trials[i];
+                    safe&=(t.preset==1 || t.preset==2) && legal(t.grid,preset) && legal(t.second,t.preset);
+                    for(unsigned j=0;j<i;++j)
+                        safe&=t.grid!=s.trials[j].grid || t.second!=s.trials[j].second || t.preset!=s.trials[j].preset;
+                }
+            }
+    Check(safe,"dual focus: bounded, distinct and aligned pairs with per-model exclusions on each axis");
+    s.Plan(p,7.3f,false);
+    Check(s.count<=8 && !s.trials[1].preset && s.trials[1].second==Size{},"dual focus: single pass keeps its old cap");
+}
 void BudgetTests()
 {
     using namespace NrBudget;
     Controller c{};
+    {
+        Controller pair{};
+        const unsigned ui=Route(0,false,true,Mode(true,true));
+        const unsigned early=Route(0,false,true,Mode(false,true));
+        pair.Configure(3840,2160,1,ui,Block::None,true);
+        pair.profile.nativeMs=20; pair.applied=12;
+        pair.Commit({3840,2160},{2560,1440},2);
+        Check(!pair.NativeReference() && pair.profile.tier!=full,
+              "dual focus: a smaller P2 must not reprice the full reference");
+        pair.Configure(3840,2160,1,early,Block::None,true);
+        for(unsigned i=0;i<80;++i) pair.Update(12,true,i%2?3.f:30.f,true);
+        Check(pair.locked==Size{3840,2160} && pair.second==Size{2560,1440} && pair.secondPreset==2,
+              "dual focus: P2 and native P1 survive route fallback and cost swings");
+        pair.Update(0,true,10);
+        Check(pair.locked==Size{3840,2160} && !pair.second.w && !pair.secondPreset,
+              "dual focus: budget off restores the shared full-size pair");
+    }
     auto feed = [&](unsigned n, float ms, float request = 4.f) {
         for (unsigned j = 0; j < n; ++j) c.Update(request, true, ms);
     };
@@ -329,6 +445,7 @@ int wmain(int argc, wchar_t** argv)
     RuntimeTests();
     BudgetTests();
     FocusTests();
+    PairFocusTests();
     {
         using namespace NrLayers;
         Calibration cal{};

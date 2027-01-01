@@ -797,6 +797,28 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         if(id.x<g.width && id.y<g.height) gTarget[id.xy]=0;
         return;
     }
+    if (g.mode == NR_MODE_RESIZE_PASS)
+    {
+        if (id.x>=g.modelWidth || id.y>=g.modelHeight) return;
+        // P1 is already display encoded. Downsample its light, not its codes.
+        if (g.stepX>=1 && g.stepY>=1) gTarget[id.xy]=EncodeScaled(id.xy,false,false);
+        else
+        {
+            uint2 last=uint2(g.width,g.height)-1;
+            float2 uv=clamp((float2(id.xy)+.5)*float2(g.stepX,g.stepY)-.5,0,float2(last));
+            float2 t=frac(uv);
+            float3 light=0;
+            [unroll] for(uint j=0;j<4;j++)
+            {
+                uint2 offset=uint2(j&1,j>>1);
+                uint2 q=min(uint2(uv)+offset,last);
+                float2 w=lerp(1-t,t,float2(offset));
+                light+=w.x*w.y*SrgbDecode(saturate(gFrame.Load(int3(q,0)).rgb));
+            }
+            gTarget[id.xy]=float4(SrgbEncode(light),1);
+        }
+        return;
+    }
     if (g.mode == NR_MODE_LAYER_SAMPLE) { SampleLayers(id.xy); return; }
     if (g.mode == NR_MODE_LAYERS) { ExtractLayers(id.xy,local.xy,lane); return; }
     if (g.mode == NR_MODE_UNCOVER)

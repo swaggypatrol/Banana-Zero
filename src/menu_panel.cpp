@@ -988,8 +988,9 @@ void BudgetRow(Settings& d, const NrStatusState& st, bool have, bool& commit)
         commit = true;
     }
     ImGui::EndDisabled();
-    Explain("Set a target cost for both passes and UI correction. Locks after calibration.\n"
-            "Live cost can vary. Turn off to restore native size and refresh calibration.");
+    Explain("Set a soft GPU time target for both passes and UI correction.\n"
+            "Input sizes stay locked as the scene changes. Live cost can vary.\n"
+            "Turn off to restore native size and refresh calibration.");
     if (why)
     {
         ImGui::SameLine();
@@ -1029,13 +1030,17 @@ void BudgetRow(Settings& d, const NrStatusState& st, bool have, bool& commit)
     ImGui::BeginDisabled(!supported);
     commit |= Bool("NRBudgetAuto","Auto calibrate",&d.budgetAuto,true);
     ImGui::EndDisabled();
-    Explain("Compare one frozen scene against full-size NR on release. Locks once.\n"
-            "Briefly uses extra GPU time and VRAM. Full size and minimum skip the search.\n"
-            "Turn off for instant selection from the estimated cost curve.");
+    Explain("On release, compare one frozen scene against full-size NR.\n"
+            "With two passes, keep your pass 1 model and test input sizes for each pass.\n"
+            "Pass 2 can use either model when available. The chosen pair stays locked.\n"
+            "A large quality gain can use up to 3% extra estimated time.\n"
+            "Tests briefly use extra GPU time and VRAM. Full size skips them.\n"
+            "Turn off to choose a shared size from the cost estimate.");
     if(d.budgetAuto && supported)
     {
         ImGui::SameLine();
-        ImGui::BeginDisabled(dragging || live.Choose(d.budgetMs)==full || d.budgetMs<=live.Estimate(0)+.005f);
+        ImGui::BeginDisabled(dragging || live.Choose(d.budgetMs)==full ||
+                             (!d.secondPass && d.budgetMs<=live.Estimate(0)+.005f));
         if(ImGui::Button("Recalibrate")) focusRequest.fetch_add(1,std::memory_order_relaxed);
         Record("NRRecalibrate");
         ImGui::EndDisabled();
@@ -1043,6 +1048,26 @@ void BudgetRow(Settings& d, const NrStatusState& st, bool have, bool& commit)
     }
     const auto phase=st.focus.phase;
     const bool busy=phase==Phase::Testing || phase==Phase::Waiting;
+    // The slider previews a shared grid. Once calibrated, show the actual
+    // ordered pair instead of attributing a shared-size mark to both passes.
+    if (!dragging && d.budgetAuto && d.secondPass && st.secondActive &&
+        (phase==Phase::Locked || phase==Phase::NoFit) &&
+        st.modelWidth && st.modelHeight && st.secondWidth && st.secondHeight)
+    {
+        const auto model = [](unsigned p) { return p==2 ? "FP8" : ModelPresetName(p); };
+        ImGui::PushTextWrapPos();
+        ImGui::TextDisabled("P1 %s %ux%u  ->  P2 %s %ux%u", model(st.activePreset), st.modelWidth, st.modelHeight,
+                            model(st.secondPreset), st.secondWidth, st.secondHeight);
+        Explain("Actual input sizes in processing order. FP8 means CC Small FP8.");
+        if (phase==Phase::NoFit)
+            ImGui::TextDisabled("Fastest pair locked. Over budget at %.2f ms estimated.", double(st.focus.projected));
+        else if (st.haveTiming)
+            ImGui::TextDisabled("Locked   %.2f ms live   %.2f ms estimated", double(st.gpuMs), double(st.focus.projected));
+        else
+            ImGui::TextDisabled("Pair locked   %.2f ms estimated", double(st.focus.projected));
+        ImGui::PopTextWrapPos();
+        return;
+    }
     const unsigned selected = dragging ? frozen.Choose(preview) : live.tier;
     const float ms = dragging ? frozen.Estimate(selected) : st.gpuMs;
     const Size grid = dragging || !st.modelWidth ? frozen.Grid(selected) : Size{st.modelWidth,st.modelHeight};
@@ -1089,7 +1114,8 @@ bool ModelPage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
     else if (!st.model.Known())
         ImGui::TextDisabled("Unverified DLL. Preset order follows 310.9.16.");
     else
-        Explain("Switching weights keeps both models in VRAM until the output size changes.");
+        Explain("Choose the model for pass 1. Auto calibrate can select another model for pass 2.\n"
+                "Switching weights keeps both models in VRAM until the output size changes.");
     BudgetRow(d, st, have, commit);
     const char* const styles[] = { "Standard", "Natural", "Cinematic" };
     commit |= TunableChoice("Style", "Style", &mm.style, 0, styles, 3);
