@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1">
+<title>River · NR inspection</title>
+<style>
+*{box-sizing:border-box} body{background:#101619;color:#f2f1e9;margin:0 auto;padding:2vw 4vw;max-width:1900px;font:15px system-ui}
+header,nav,footer{display:flex;align-items:center;flex-wrap:wrap;gap:12px}header{justify-content:space-between;padding:0 0 1.2em}
+b{font-size:21px;letter-spacing:-.7px}b span{color:#9bdbb8}output,footer{font:13px ui-monospace,Consolas,monospace;color:#a7baba}
+button{font:inherit;background:transparent;color:#bbccc9;cursor:pointer;padding:7px 14px;border-radius:6px;border:1px solid #3a4649}
+button[aria-pressed=true]{background:#bcf1d4;border-color:#bcf1d4;color:#0c2122}button:hover{border-color:#bcf1d4}
+main{position:relative;margin:16px auto;background:#080d10;overflow:hidden;max-height:71vh}
+img{width:100%;height:100%;display:block}#right,#line,input{position:absolute;inset:0}#right{clip-path:inset(0 0 0 50%)}
+#line{left:50%;width:2px;background:white;box-shadow:0 0 5px #0008}
+#line:after{content:'‹  ›';white-space:pre;position:absolute;top:48%;left:-21px;text-align:center;font:bold 20px/42px system-ui;width:44px;height:44px;border-radius:50%;color:#132422;background:#fff}
+input{opacity:0;cursor:ew-resize;width:100%;height:100%;margin:0}
+label{position:absolute;top:14px;background:#0a1015db;color:white;padding:6px 12px;border-radius:4px;left:14px}
+#r{left:auto;right:14px}#frame{margin-left:auto}footer{justify-content:space-between}a{color:#9bdbb8} [hidden]{display:none}
+</style>
+<header><b><span>River</span> / DLSS NR</b><output id=summary></output></header>
+<nav><button data-m="split">Compare</button><button data-m="scene">Input</button><button data-m="dlss">DLSS</button><button data-m="nr">NR</button><button data-m="delta">Difference ×5</button><button data-m="depth">Depth</button><button data-m="flow">Motion</button><output id=frame></output><button id=prev aria-label="Previous frame">←</button><button id=next aria-label="Next frame">→</button></nav>
+<main><img id=left alt="Selected buffer"><img id=right alt="NR result"><label id=l></label><label id=r></label><div id=line></div><input type=range aria-label="DLSS to Neural Rendering comparison" min=0 max=1000 value=500></main>
+<footer><span id=desc></span><div><a href="capture.json">Capture data</a> &nbsp; <a href="nr.log">NR log</a></div></footer>
+<script>
+const data=__RECORD__,{scene:s,options:o,frames}=data, q=t=>document.querySelector(t)
+let mode='split',i=frames.length-1
+const slider=q('input'),two=o.two?'2 passes':'1 pass'
+q('#summary').textContent=[s.shot.toUpperCase(),s.w+' × '+s.h,o.model.toUpperCase(),two,o.ui?'Native UI':'DLAA',o.ms?o.ms+' ms target':'Full size'].join('   /   ')
+q('main').style.aspectRatio=s.w+'/'+s.h
+q('main').style.maxWidth=71*s.w/s.h+'vh'
+function split(){
+ const v=slider.value/10+'%'
+ q('#line').style.left=v
+ q('#right').style.clipPath='inset(0 0 0 '+v+')'
+}
+function show(){
+ const f=frames[i],name=String(f.scene).padStart(4,'0')+'-',compare=mode==='split'
+ q('#left').src=name+(compare?'dlss':mode)+'.png'
+ q('#right').src=name+'nr.png'
+ q('#r').textContent='DLSS + NR'
+ q('#l').textContent=o.ui?'DLSS + HUD':'DLSS'
+ for(const el of document.querySelectorAll('#line,#right,label,input'))el.hidden=!compare
+ for(const el of document.querySelectorAll('[data-m]'))el.setAttribute('aria-pressed',el.dataset.m===mode)
+ q('#frame').textContent='Frame '+f.scene
+ q('#prev').disabled=!i
+ q('#next').disabled=i===frames.length-1
+ q('#desc').textContent=mode==='flow'?'R = horizontal · G = vertical · B = speed · '+f.motion_max_px.toFixed(2)+' px peak component':mode==='depth'?'Log camera depth · Near black / far white':mode==='delta'?'Absolute preview difference ×5 · Mean '+(f.preview_rgb_mae*255).toFixed(2)+' / 255':s.shot==='portraits'?'Static portrait references · Baked lighting':'Same frame · Fixed SDR preview · '+(s.sss?'Skin diffusion on':'Skin diffusion off')
+}
+slider.oninput=split
+q('#prev').onclick=()=>{if(i)i--;show()}
+q('#next').onclick=()=>{if(i<frames.length-1)i++;show()}
+for(const b of document.querySelectorAll('[data-m]'))b.onclick=()=>{mode=b.dataset.m;show()}
+show()
+</script></html>

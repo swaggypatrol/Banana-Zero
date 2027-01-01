@@ -1,0 +1,20 @@
+<!doctype html><html lang="zh-CN"><meta charset=utf-8>
+<meta name=viewport content="width=device-width, initial-scale=1">
+<title>River · 同帧画质对比</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101619;color:#eff5f0;font:14px system-ui}header{display:flex;align-items:center;flex-wrap:wrap;gap:12px;padding:14px 4%;background:#172326;border-bottom:1px solid #304244}
+strong{font-size:16px;margin-right:14px}button{color:#b5c5c2;font:inherit;background:none;border:1px solid transparent;padding:7px 14px;border-radius:6px;cursor:pointer}button:hover{border-color:#84ab9b}button[aria-pressed=true]{color:#132926;background:#bcf1d4}footer{margin-left:auto;color:#adbfbd;font-size:12px}iframe{border:none;display:block;width:100%;height:calc(100dvh - 68px)}
+</style>
+<header><strong>同帧检查</strong><nav></nav><footer>拖动中间分隔线对比 · 左侧 DLSS / 右侧 NR</footer></header>
+<iframe title="离屏渲染对比"></iframe>
+<script>
+const shots=__SHOTS__
+const box=document.querySelector('iframe'),nav=document.querySelector('nav')
+for(const [title,path] of shots){
+ const b=document.createElement('button')
+ b.textContent=title
+ b.onclick=()=>{for(const a of nav.children)a.setAttribute('aria-pressed',a===b);box.src=path+'/index.html'}
+ nav.append(b)
+}
+nav.firstChild.click()
+</script></html>

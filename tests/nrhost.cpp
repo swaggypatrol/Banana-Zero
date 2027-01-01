@@ -498,6 +498,7 @@ void NVSDK_CONV OnNgxLog(const char* message, NVSDK_NGX_Logging_Level, NVSDK_NGX
     Say("    ngx[f%d] %.*s", int(feature), int(length), message);
 }
 
+#include "river_frame.inl"
 #include "live_sl.inl"
 #include "late_test.inl"
 
@@ -515,6 +516,7 @@ struct Options
     std::vector<std::string> sets;
     unsigned frames = 90;
     bool sdr = false;
+    bool river = false;
     bool cuts = false;
     bool gpuTime = false;
     bool haveExposure = false;
@@ -541,6 +543,8 @@ bool ParseOptions(int argc, wchar_t** argv, Options* o)
             o->frames = unsigned(wcstoul(argv[++i], nullptr, 10));
         else if (arg == L"--sdr")
             o->sdr = true;
+        else if (arg == L"--river")
+            o->river = true;
         else if (arg == L"--cuts")
             o->cuts = true;
         else if (arg == L"--gpu-time")
@@ -647,7 +651,7 @@ int wmain(int argc, wchar_t** argv)
 {
     Options o;
     if (!ParseOptions(argc, argv, &o))
-        return Fail("usage: nrhost --out <folder> [--snippets <folder>] [--sdr] [--sky] [--exposure X] [--exposure-gap] [--pre-exposure X]\n"
+        return Fail("usage: nrhost [--river] --out <folder> [--snippets <folder>] [--sdr] [--sky] [--exposure X] [--exposure-gap] [--pre-exposure X]\n"
                     "              [--fps F] [--cuts] [--gpu-time] [--frames N] [--capture last|all|I,J,...] [--set Key=Value]...\n"
                     "              <picture.pfm>[*frames]...");
     g_sdr = o.sdr;
@@ -665,13 +669,23 @@ int wmain(int argc, wchar_t** argv)
         return Fail("could not write dlssnr.ini beside the exe");
     CreateDirectoryW(o.out.c_str(), nullptr);
 
+    // --river supplies its own camera depth and motion. Only the first
+    // (stationary) view may be held for history warmup.
+    if (o.river && (o.sky || o.sdr)) return Fail("--river requires linear HDR and its own sky");
+    if (o.river) Say("River: scene depth + previous-minus-current pixel motion");
     // The pictures and the frame plan.
     std::vector<Picture> pictures(o.pictures.size());
     std::vector<unsigned> firstOf, lastOf;
     unsigned total = 0;
     for (size_t i = 0; i < o.pictures.size(); ++i)
     {
-        if (!ReadPfm(o.pictures[i].path, &pictures[i]))
+        if (o.river)
+        {
+            if (!RiverFrame(o.pictures[i].path,pictures[i]) ||
+                (i && (o.pictures[i].frames ? o.pictures[i].frames : o.frames)!=1))
+                return Fail("invalid river frame or repeat at index %zu",i);
+        }
+        else if (!ReadPfm(o.pictures[i].path, &pictures[i]))
             return Fail("could not read %s as a PFM", Utf8(o.pictures[i].path).c_str());
         if (pictures[i].width != pictures[0].width || pictures[i].height != pictures[0].height)
             return Fail("%s is not the size of the first picture", Utf8(o.pictures[i].path).c_str());
@@ -684,6 +698,7 @@ int wmain(int argc, wchar_t** argv)
     Say("frames: %u in all, %ux%u %s, %zu pictures, %zu captured%s", total, w, h, o.sdr ? "SDR RGBA8" : "HDR RGBA16F",
         pictures.size(), captures.size(), o.fps > 0.0 ? "" : ", unpaced");
 
+    sdk.river=o.river;
     if (!sdk.load(exeFolder)) return Fail("Streamline loader init failed");
     if (!CreateGpu())
         return Fail("no D3D12 device on an NVIDIA adapter");
@@ -839,7 +854,18 @@ int wmain(int argc, wchar_t** argv)
         const bool newPicture = shown != pic;
         if (newPicture)
         {
-            FillRows(pictures[pic], upload);
+            if (o.river)
+            {
+                if (!RiverFrame(o.pictures[pic].path,pictures[pic],&sdk.riverCamera,&upload,&depthUpload,&motionUpload))
+                    return Fail("invalid river buffers at frame %u",frame);
+                for (auto* guide : {depth,motion})
+                {
+                    Barrier(guide,srv,D3D12_RESOURCE_STATE_COPY_DEST);
+                    CopyBetween(guide,guide==depth ? depthUpload : motionUpload,true);
+                    Barrier(guide,D3D12_RESOURCE_STATE_COPY_DEST,srv);
+                }
+            }
+            else FillRows(pictures[pic], upload);
             if (frame != 0)
                 Barrier(colour, srv, D3D12_RESOURCE_STATE_COPY_DEST);
             CopyBetween(colour, upload, true);

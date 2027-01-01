@@ -2,7 +2,8 @@
 // BZ_REAL_SL=1. Run separately from the transport fixture. Never load another application's game DLLs.
 struct LiveSdk
 {
-    bool enabled{}, failed{};
+    bool enabled{}, failed{}, river{};
+    RiverCamera riverCamera{};
     // Test fixture only. A separately allocated, readable plane can stand for
     // either fractional roughness or a transient tag on the primary SR view.
     char hints[16]{};
@@ -134,6 +135,17 @@ struct LiveSdk
         c.clipToLensClip=c.clipToPrevClip=c.prevClipToClip=unit;
         c.jitterOffset={0,0};c.mvecScale={1.f/w,1.f/h};c.cameraPinholeOffset={0,0};
         c.cameraPos={0,0,0};c.cameraUp={0,1,0};c.cameraRight={1,0,0};c.cameraFwd={0,0,1};
+        if (river)
+        {
+            auto& cam=riverCamera;
+            // Three.js stores column-vector matrices column-first. SL uses
+            // row vectors and row-first storage, so the byte order matches.
+            std::memcpy(&c.clipToPrevClip,cam.clip,sizeof cam.clip);
+            std::memcpy(&c.prevClipToClip,cam.inverse,sizeof cam.inverse);
+            auto vec=[](const float* a){return sl::float3{a[0],a[1],a[2]};};
+            c.cameraPos=vec(cam.pos); c.cameraFwd=vec(cam.fwd);
+            c.cameraUp=vec(cam.up); c.cameraRight=vec(cam.right);
+        }
         c.motionVectorsInvalidValue=-65504.f;
         c.depthInverted=c.motionVectors3D=sl::eFalse;c.cameraMotionIncluded=sl::eTrue;
         c.reset=reset?sl::eTrue:sl::eFalse;
