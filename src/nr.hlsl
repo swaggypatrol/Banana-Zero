@@ -501,7 +501,7 @@ float3 ProxyLight(float3 frame, float white, bool linearHdr)
 
 // The model's input at texel q: the mean of that light over the frame pixels the texel spans, each weighted by how
 // much of it the texel covers, sRGB-encoded as the full-size encode stores it.
-float3 EncodeScaled(uint2 q, bool linearHdr)
+float4 EncodeScaled(uint2 q, bool linearHdr, bool packUI)
 {
     const float2 step = float2(g.stepX, g.stepY);
     const float2 frameSize = float2(g.width, g.height);
@@ -511,7 +511,7 @@ float3 EncodeScaled(uint2 q, bool linearHdr)
     const uint2 end = min(uint2(ceil(hi)), uint2(g.width, g.height));
     const float white = linearHdr ? WhitePoint() : 1.0;
     float3 sum = float3(0.0, 0.0, 0.0);
-    float weight = 0.0;
+    float weight = 0.0, coverage = 0.0;
     [loop] for (uint y = first.y; y < end.y; ++y)
     {
         const float wy = min(hi.y, float(y) + 1.0) - max(lo.y, float(y));
@@ -523,11 +523,21 @@ float3 EncodeScaled(uint2 q, bool linearHdr)
             const uint2 pixel = uint2(x, y);
             const float3 frame = gFrame.Load(int3(pixel + uint2(g.baseX, g.baseY), 0)).rgb;
             sum += w * ProxyLight(LateDecode(frame), white, linearHdr);
+            // Pack the actual displayed RGB and area coverage on exactly
+            // the same footprint as the HUD-less scene. Never decimate alpha.
+            if (packUI)
+            {
+                float4 mask = gModel.Load(int3(pixel + uint2(g.baseX, g.baseY), 0));
+                coverage += w * SafeCoverage((g.flags & NR_FLAG_UI_RED) ? mask.r : mask.a);
+            }
             weight += w;
         }
     }
-    return SrgbEncode(weight > 0.0 ? min(sum / weight, 1.0) : float3(0.0, 0.0, 0.0));
+    float3 rgb = SrgbEncode(weight > 0.0 ? min(sum / weight, 1.0) : float3(0.0, 0.0, 0.0));
+    return float4(rgb, packUI && weight > 0.0 ? saturate(coverage / weight) : 1.0);
 }
+
+float3 ApplyLayers(uint2 p, float3 first, bool nativeUI);
 
 // Reconstruct the NR change, preserving the full-size source signal. Bilinear taps
 // follow proxy edges. Clamp to the active subrect, never sample stale border texels.
@@ -544,6 +554,10 @@ float3 BudgetOutput(uint2 pixel, float3 proxy)
         uint2 q = min(uint2(uv) + offset, last);
         float3 input = gProxy.Load(int3(q,0)).rgb;
         float3 output = gModel.Load(int3(q,0)).rgb;
+        // Bands live on the model grid. Apply the same detail/light controls
+        // to each tap before reconstruction, including the range probe.
+        if (g.reserved & NR_COMBINE_LAYERS)
+            output = ApplyLayers(q,output,(g.flags & NR_FLAG_UI_NATIVE) != 0);
         float2 blend = lerp(1.0 - t, t, float2(offset));
         float3 distance = input - proxy;
         float weight = blend.x * blend.y / (1.0 + 24.0 * dot(distance, distance));
@@ -704,8 +718,15 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
     if (g.mode == NR_MODE_LAYERS) { ExtractLayers(id.xy,local.xy,lane); return; }
     if (g.mode == NR_MODE_UNCOVER)
     {
-        if (id.x<g.width && id.y<g.height)
-            gTarget[id.xy]=float4(Uncover(id.xy,gModel.Load(int3(id.xy,0)).rgb),1);
+        // Scaled UI: P1 is no longer needed in corrected form. Recover in
+        // place, one thread per texel, after the model's UAV barrier.
+        if (id.x < g.modelWidth && id.y < g.modelHeight)
+        {
+            float3 corrected;
+            [branch] if (Scaled()) corrected = gTarget[id.xy].rgb;
+            else corrected = gModel.Load(int3(id.xy,0)).rgb;
+            gTarget[id.xy] = float4(Uncover(id.xy,corrected),1);
+        }
         return;
     }
     if (g.mode == NR_MODE_UI_CHECK)
@@ -840,12 +861,12 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         return;
     }
 
-    if (g.mode == NR_MODE_ENCODE && Scaled())
+    if ((g.mode == NR_MODE_ENCODE || g.mode == NR_MODE_UI_PACK) && Scaled())
     {
         // The dispatch covers the model's picture.
         if (id.x >= g.modelWidth || id.y >= g.modelHeight)
             return;
-        gTarget[id.xy] = float4(EncodeScaled(id.xy, linearHdr), 1.0);
+        gTarget[id.xy] = EncodeScaled(id.xy, linearHdr, g.mode == NR_MODE_UI_PACK);
         return;
     }
 
@@ -886,7 +907,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         float a = (g.flags & NR_FLAG_UI_RED) ? mask.r : mask.a;
         float3 encoded = linearHdr ? SrgbEncode(min(EncodeLinear(LateDecode(back), WhitePoint(), InputShoulder()), 1.0))
                                    : saturate(Clean(back));
-        gTarget[pos] = float4(encoded, isfinite(a) && a >= 0.0 && a <= 1.0 ? a : 1.0);
+        gTarget[pos] = float4(encoded, SafeCoverage(a));
         return;
     }
 
@@ -913,7 +934,8 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
     const bool share = !measuring && withUI && (g.reserved & NR_SHARE_SCENE);
     if (share) gCompanion[id.xy] = rawFrame;
     const float4 back = withUI ? gValue.Load(int3(pos,0)) : rawFrame;
-    const float4 ui = withUI ? gRaw.Load(int3(pos,0)) : 0.0;
+    float4 ui = withUI ? gRaw.Load(int3(pos,0)) : 0.0;
+    if (withUI) ui.a = DisplayCoverage(ui);
     const float visible = 1.0 - ui.a;
     const float white = linearHdr ? WhitePoint() : 1.0;
     bool write = false;
@@ -963,8 +985,11 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         // Native output already includes the game's UI. Recover just the scene
         // for the nonlinear HDR inverse and manual controls; reapply coverage
         // exactly once in linear light against the real, untouched backbuffer.
-        if (withUI) model = RecoverScene(proxy,model,ui.rgb,visible);
-        if ((g.reserved & NR_COMBINE_LAYERS) != 0) model=ApplyLayers(id.xy,model,withUI);
+        if (!Scaled())
+        {
+            if (withUI) model = RecoverScene(proxy,model,ui.rgb,visible);
+            if (g.reserved & NR_COMBINE_LAYERS) model=ApplyLayers(id.xy,model,withUI);
+        }
         const bool changed = any(model != proxy);
         const bool protect = (g.flags & NR_FLAG_PROTECT) != 0;
         const bool grade = (g.flags & (NR_FLAG_GRADE | NR_FLAG_BANDS)) != 0;

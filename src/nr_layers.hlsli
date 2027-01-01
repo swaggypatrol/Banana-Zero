@@ -94,7 +94,7 @@ void ExtractLayers(uint2 id, uint2 local, uint lane)
 float3 ApplyLayers(uint2 p, float3 first, bool nativeUI)
 {
     // Late UI works at a fixed reference white, leaving t3 available.
-    // The ordinary full-resolution route has a spare t6.
+    // Without UI, t6 is free at any Pure NR+ model size.
     float2 ev = nativeUI ? gExposure.Load(int3(p,0)).xy : gRaw.Load(int3(p,0)).xy;
     float gain=clamp(dot(ev,float2(g.outWidth,g.outHeight)*.001),-.23,.20);
     if (!isfinite(gain) || abs(gain)<1e-6) return first;

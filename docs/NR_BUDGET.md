@@ -27,10 +27,28 @@ size gets six windows to settle. Three windows over 107% of target can lower it.
 windows below 89% can raise it if a larger tier fits with headroom. Manual changes
 and turning the control off bypass this automatic cooldown. Budget is a soft target.
 
-Native UI correction and Pass 2 keep full resolution. Unverified models, missing timing,
-small outputs, or a rejected subrect also fall back to full size. Changing resolution,
-preset or display route invalidates calibration. The controller never changes preset,
-UI route, exposure, or pass count to meet the target.
+## Native UI and Pass 2
+
+The target covers both evaluations together, including UI packing, scene recovery,
+detail and light separation, and full-size composition. Both passes use the same
+model size. Changing the UI route or pass count starts a new full-size calibration.
+The controller keeps the selected preset, pass count, UI route and exposure controls.
+
+With verified Native UI, the model receives area-averaged coverage and display color
+on the same grid as the clean scene. A shader recovers the scene in place in the
+first model output before running Pass 2. The final composite and metering still
+read the original full-resolution UI mask. Opaque HUD pixels retain the original
+backbuffer values. The optional pre-FG scene copy also stays at display size.
+
+The second evaluation uses the recovered scene without another UI correction.
+Detail and light gains apply to the model taps before reconstruction, so zero
+light gain still selects detail alone. A size change resets both histories.
+The magnetic marks come from the single-pass reference below. Their time positions
+adapt to the current route and cost. Their quality ranking may differ in two passes.
+
+Unverified models, missing timing, small outputs or a rejected subrect fall back to
+full size. Scaled Native UI also needs FP16 typed UAV loads. A rejected subrect
+disables scaling for that UI and pass combination until the feature is rebuilt.
 
 ## How the marks were chosen
 

@@ -232,7 +232,7 @@ void LightField(uint2 cell, uint gi)
             if (SkyAtPixel(q))
                 continue;
         }
-        if ((g.flags & NR_FLAG_UI_NATIVE) && gUICoverage.Load(int3(q,0)).a > 0.001) continue;
+        if ((g.flags & NR_FLAG_UI_NATIVE) && DisplayCoverage(gUICoverage.Load(int3(q,0))) > 0.001) continue;
         const uint2 m = MeterModelTexel(q);
         const float3 p = gProxy.Load(int3(m, 0)).rgb;
         const float3 o = gModel.Load(int3(m, 0)).rgb;
@@ -401,7 +401,7 @@ void Stabilize(uint gi)
             ++skyPixels;
         else if ((g.flags & NR_FLAG_GAME_LIGHT) && g.nrContrast == 0.0)
             continue;
-        if ((g.flags & NR_FLAG_UI_NATIVE) && gUICoverage.Load(int3(q,0)).a > 0.001) continue;
+        if ((g.flags & NR_FLAG_UI_NATIVE) && DisplayCoverage(gUICoverage.Load(int3(q,0))) > 0.001) continue;
         const uint2 m = MeterModelTexel(q);
         const float3 p = gProxy.Load(int3(m, 0)).rgb;
         const float3 o = gModel.Load(int3(m, 0)).rgb;
@@ -716,7 +716,7 @@ void Regions(uint2 cell, uint gi)
                 continue;
             depth = SurfaceLogDepth(d, sDepthHint);
         }
-        if ((g.flags & NR_FLAG_UI_NATIVE) && gUICoverage.Load(int3(q,0)).a > 0.001) continue;
+        if ((g.flags & NR_FLAG_UI_NATIVE) && DisplayCoverage(gUICoverage.Load(int3(q,0))) > 0.001) continue;
         const uint2 m = MeterModelTexel(q);
         const float3 p = gProxy.Load(int3(m, 0)).rgb;
         const float3 o = gModel.Load(int3(m, 0)).rgb;

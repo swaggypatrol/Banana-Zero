@@ -515,7 +515,8 @@ struct Nr
     uint64_t lastTick = 0;      // the end of the last frame measured: a slot holding older ticks was not written yet
     double ticksPerMs = 0.0;
     NrBudget::Controller budget;
-    bool budgetRejected = false;
+    unsigned budgetRejected = 0; // one bit per UI / pass-count combination
+    int budgetFp16 = -1;
     bool timingFailed = false;
     float passSamples[kTimingSamples] = {};
     float modelSamples[kTimingSamples] = {};
@@ -1309,7 +1310,7 @@ void ParkCurrent()
     g_nr.proxy = {};
     g_nr.modelOutput = {};
     g_nr.budget = {};
-    g_nr.budgetRejected = false;
+    g_nr.budgetRejected = 0;
     g_nr.modelWidth = 0;
     g_nr.modelHeight = 0;
     DropFit();
@@ -2331,11 +2332,21 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     // Collect only medians from one size, path and preset. Changing the size
     // invalidates pending timestamp slots as well as the model history.
     using Block = NrBudget::Block;
-    const Block reason = ui ? Block::UI : s.secondPass ? Block::TwoPass :
-        g_nr.budgetRejected ? Block::Rejected : !timing ? Block::Timing : !g_nr.model.Known() ? Block::Model :
+    const unsigned mode = NrBudget::Mode(ui != nullptr,WantsSecond(s));
+    if (ui && g_nr.budgetFp16 < 0)
+    {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{};
+        support.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        g_nr.budgetFp16 = SUCCEEDED(g_nr.device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,
+                                                                    &support,sizeof support)) &&
+                          (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD);
+    }
+    const Block reason = ui && !g_nr.budgetFp16 ? Block::TypedLoad :
+        (g_nr.budgetRejected & (1u << mode)) ? Block::Rejected :
+        !timing ? Block::Timing : !g_nr.model.Known() ? Block::Model :
         f.width < 128 || f.height < 128 ? Block::Size : Block::None;
     auto& budget = g_nr.budget;
-    const unsigned route = (f.displayFlags << 2) | (feature == 13 ? 2u : 0u) | unsigned(LinearHdr(f,s));
+    const unsigned route = NrBudget::Route(f.displayFlags, feature == 13, LinearHdr(f,s), mode);
     if (budget.Configure(f.width, f.height, g_nr.createdPreset, route, reason) || !timing)
         StopTiming();
     const auto lastTick = g_nr.lastTick;
@@ -2345,7 +2356,12 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         list->EndQuery(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps);
     }
     const unsigned prior = budget.profile.tier;
+    const bool firstSample = s.budgetMs > 0 && !budget.profile.costs[prior];
     budget.Update(s.detailStrength > 0 ? s.budgetMs : 0.f, lastTick != g_nr.lastTick, g_nr.passMs);
+    if (firstSample && budget.profile.costs[prior] > 0)
+        Log("NR budget measured: %ux%u UI=%u passes=%u total=%.3f ms first=%.3f ms",
+            NrBudget::Side(f.width,prior), NrBudget::Side(f.height,prior), unsigned(ui != nullptr),
+            second.active ? 2u : 1u, double(budget.profile.costs[prior]), double(g_nr.modelMs));
     const unsigned tier = budget.profile.tier;
     if (prior != tier)
     {
@@ -2357,6 +2373,9 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     const unsigned modelWidth = NrBudget::Side(f.width,tier);
     const unsigned modelHeight = NrBudget::Side(f.height,tier);
     const bool scaled = modelWidth != f.width || modelHeight != f.height;
+    if (ui && scaled && (modelWidth!=g_nr.modelWidth || modelHeight!=g_nr.modelHeight))
+        Log("Budget UI: UICorrection=1 packed=%ux%u HUD=%ux%u source=%s",
+            modelWidth,modelHeight,f.width,f.height,ui->red?"UIAlpha":"UI.a");
     NoteModelSize(f, modelWidth, modelHeight, frameIndex);
 
     const bool linear = LinearHdr(f, s);
@@ -2458,6 +2477,10 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     const View exposureV = { exposure, exposureView, !meter }; // the game's, or the scene meter's own
     const View proxyV = { g_nr.proxy.resource, g_nr.proxy.format };
     const View modelV = { g_nr.modelOutput.resource, g_nr.modelOutput.format };
+    // The packed texture belongs to the model grid. The HUD, metering and
+    // final composition always use the original full-resolution coverage.
+    const View uiPack = ui ? View{ui->packed.resource,ui->packed.format} : none;
+    const View displayMask = ui && scaled ? View{ui->coverage.resource,ui->coverage.format} : uiPack;
     const View depthV = { f.depth, depthView, true };
     const Buffer* const statsBuffer = stats ? &g_nr.stats : nullptr;
     const Buffer* const lightingBuffer = stabilize ? &g_nr.lighting : nullptr;
@@ -2486,18 +2509,17 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     {
         const View motionV = stableMotion ? View { f.motion, motionView, true } : none;
         const View shown = ui ? View{ui->original.resource,ui->original.format} : none;
-        const View packed = ui ? View{ui->packed.resource,ui->packed.format} : none;
         if(ui)
         {
             const View check{ui->check.resource,ui->check.format};
             const View coverage{ui->coverage.resource,ui->coverage.format};
-            WriteTable(uiTable,{shown,coverage,none,exposureV,none,none,none},packed,nullptr);
+            WriteTable(uiTable,{shown,coverage,none,exposureV,none,none,none},uiPack,nullptr);
             WriteTable(checkTable,{shown,coverage,frameView,none,none,none,none},check,nullptr);
-            WriteTable(uiOutputTable,{(showSky||stableDepth)?depthV:none,modelV,proxyV,exposureV,check,shown,packed},
+            WriteTable(uiOutputTable,{(showSky||stableDepth)?depthV:none,modelV,proxyV,exposureV,check,shown,displayMask},
                        frameView,lightingBuffer);
         }
         WriteTable(compositeTable, { (showSky || stableDepth) ? depthV : none, modelV, proxyV, exposureV,
-                                     motionV, shown, packed }, frameView, lightingBuffer);
+                                     motionV, shown, displayMask }, frameView,lightingBuffer);
     }
     if (dumpDue)
         WriteTable(dumpTable, { frameView, modelV, proxyV, exposureV, none, none, none }, none, &g_nr.dump);
@@ -2583,7 +2605,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         c.mode=NR_MODE_UI_CHECK;
         Dispatch(list,g_nr.pipeline,checkTable,c,1,1);
         c.mode=NR_MODE_UI_PACK;
-        Dispatch(list,g_nr.pipeline,uiTable,c,groupsX,groupsY);
+        Dispatch(list,g_nr.pipeline,uiTable,c,modelX,modelY);
         Transition(&barriers[0],ui->packed.resource,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Transition(&barriers[1],ui->check.resource,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -2648,7 +2670,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
 
     // 4: do not disturb pass 1 on a pass 2 allocation or capability failure.
     second.active=false;
-    const bool runTwo=!scaled && EnsureSecond(list,f,s,ui!=nullptr);
+    const bool runTwo=EnsureSecond(list,f,s,ui && !scaled);
 #ifdef BZ_CAPTURE
     proof.paired=false;
     const bool matchHT=ui && stabilize && material && adaptiveState.compareReady && !scaled && !runTwo && WantPair(list,f,frameIndex,s);
@@ -2668,8 +2690,8 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     if(ui)
     {
         const auto fmt=ui->coverage.format;
-        const bool channel=ui->red && (fmt==DXGI_FORMAT_R8_UNORM || fmt==DXGI_FORMAT_R16_FLOAT);
-        const bool rgba=!ui->red && (fmt==DXGI_FORMAT_R8G8B8A8_UNORM || fmt==DXGI_FORMAT_R16G16B16A16_FLOAT);
+        const bool channel=!scaled && ui->red && (fmt==DXGI_FORMAT_R8_UNORM || fmt==DXGI_FORMAT_R16_FLOAT);
+        const bool rgba=!scaled && !ui->red && (fmt==DXGI_FORMAT_R8G8B8A8_UNORM || fmt==DXGI_FORMAT_R16G16B16A16_FLOAT);
         ModelSetUI(g_nr.evalParams,{ui->packed.resource,channel?ui->coverage.resource:nullptr,
                    channel?nullptr:rgba?ui->coverage.resource:ui->packed.resource,modelWidth,modelHeight,true});
     }
@@ -2721,7 +2743,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     const bool delivered = result == NVSDK_NGX_Result_Success;
     if (!delivered && scaled)
     {
-        g_nr.budgetRejected = true;
+        g_nr.budgetRejected |= 1u << mode;
         Log("NR budget: subrect evaluation failed, reverting to native size until the next feature rebuild");
     }
     if (!delivered || !stabilize)
@@ -2729,7 +2751,21 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     const bool dump = dumpDue && delivered;
     const bool fit = needsFit && delivered;
 
-    // 5: the model's output, and with ModelScale the fit over it.
+    // Recover the clean model image before it is sampled by P2, the
+    // stability meters and the four reconstruction taps. Reuse the P1 UAV
+    // and the uncover table (P2 uses that table only at native size).
+    if (delivered && ui && scaled)
+    {
+        const unsigned t = base + 12 * kTable;
+        WriteTable(t,{none,none,proxyV,none,none,none,uiPack},modelV,nullptr);
+        UavBarrier(&barriers[0],g_nr.modelOutput.resource);
+        list->ResourceBarrier(1,barriers);
+        NrConstants c = constants;
+        c.mode = NR_MODE_UNCOVER;
+        Dispatch(list,g_nr.pipeline,t,c,modelX,modelY);
+    }
+
+    // 5: transition P1 for scene reads.
     count = 0;
     Transition(&barriers[count++], g_nr.modelOutput.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -2739,6 +2775,11 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     list->ResourceBarrier(count, barriers);
     const bool layered=delivered && runTwo &&
         SecondRun(list,f,s,ui,constants,base,reset!=0,skyMask,frameIndex);
+    if (scaled && delivered && runTwo && !layered)
+    {
+        g_nr.budgetRejected |= 1u << mode;
+        Log("NR budget: second pass rejected the subrect, retrying at full size");
+    }
     if (fit)
     {
         Dispatch(list, g_nr.fitPipeline, fitTable, constants, modelX, modelY);
@@ -2847,9 +2888,8 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
             const View bands={second.layers.resource,second.layers.format};
             const View check=ui ? View{ui->check.resource,ui->check.format}:none;
             const View shown=ui ? View{ui->original.resource,ui->original.format}:none;
-            const View packed=ui ? View{ui->packed.resource,ui->packed.format}:none;
             WriteTable(finalTable,{(showSky||stableDepth)?depthV:none,modelV,proxyV,ui?bands:exposureV,
-                check,shown,ui?packed:bands},frameView,lightingBuffer);
+                check,shown,ui?displayMask:bands},frameView,lightingBuffer);
             SetLayerMix(constants,s.passDetail,s.passLight);
         }
         if (ui && ui->companion)
@@ -3011,7 +3051,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         list->EndQuery(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps + 3);
         list->ResolveQueryData(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps, kTimestamps,
                                g_nr.timingReadback.resource, uint64_t(timingSlot) * kTimestamps * 8);
-        g_nr.timed[timingSlot] = delivered;
+        g_nr.timed[timingSlot] = delivered && (!runTwo || layered);
     }
 }
 
@@ -4161,7 +4201,7 @@ size_t NrDescribeInterval(char* out, size_t size)
     NrStatusState status;
     NrStatus(&status);
     if (status.haveTiming && frames != lastFrames)
-        add(", the pass %.2f ms on the GPU, the median of its last 16 (the model %.2f ms)", double(status.gpuMs),
+        add(", the pass %.2f ms on the GPU, the median of its last 16 (first model pass %.2f ms)", double(status.gpuMs),
             double(status.modelMs));
     ListStateCounts lists = {};
     ListStateCount(&lists);

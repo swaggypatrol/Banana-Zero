@@ -424,6 +424,7 @@ void UIEndCandidate(ID3D12GraphicsCommandList* l,ID3D12Resource* image,D3D12_RES
             Log("UI native: applied=%u serial=%u frame=%u viewport=%u %ux%u %s role=%u mask=%u known=%u UICorrection=1 split=%u at %.1f binding=%s",
                 u.applied,u.serial,u.key.frame,u.key.viewport,u.w,u.h,u.mode==1?"HDR10 PQ":u.mode==2?"scRGB":"SDR",
                 u.role,unsigned(u.alpha),unsigned(known),unsigned(settings.compare),double(settings.compareSplit),
+                g_nr.modelWidth!=u.w || g_nr.modelHeight!=u.h ? "DLSSNR.UI (scaled)" :
                 u.work.red && (u.work.coverage.format==DXGI_FORMAT_R8_UNORM || u.work.coverage.format==DXGI_FORMAT_R16_FLOAT) ?
                 "DLSSNR.UIAlpha" : "DLSSNR.UI");
     }

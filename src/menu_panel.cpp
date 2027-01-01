@@ -853,7 +853,7 @@ void Diagnostics(const NrStatusState& st, bool have)
     if (st.modelWidth && !st.Blocked())
         ImGui::TextDisabled("Input %ux%u   Adaptive %s", st.modelWidth, st.modelHeight, Guidance(st));
     if (st.haveTiming)
-        ImGui::TextDisabled("GPU   Model %.2f ms   Other NR passes %.2f ms", double(st.modelMs),
+        ImGui::TextDisabled("GPU   Pass 1 %.2f ms   Rest of NR %.2f ms", double(st.modelMs),
                             double(st.gpuMs - st.modelMs));
     ImGui::TextDisabled("Overlay   %s", OverlayState());
     ImGui::PopTextWrapPos();
@@ -974,8 +974,7 @@ void BudgetRow(Settings& d, const NrStatusState& st, bool have, bool& commit)
 {
     using namespace NrBudget;
     const Profile& live = st.budget;
-    const char* why = d.secondPass || live.block == Block::TwoPass ? "Pass 2 needs native resolution." :
-        live.block == Block::UI ? "Native UI needs 1:1 coverage." :
+    const char* why = live.block == Block::TypedLoad ? "No FP16 UAV loads." :
         live.block == Block::Rejected ? "Model rejected scaling." :
         live.block == Block::Model ? "Unverified model subrect support." :
         live.block == Block::Size ? "Input too small to scale." :
@@ -989,8 +988,8 @@ void BudgetRow(Settings& d, const NrStatusState& st, bool have, bool& commit)
         commit = true;
     }
     ImGui::EndDisabled();
-    Explain("Target GPU cost for NR per rendered frame. Off keeps full resolution.\n"
-            "FPS depends on CPU load, frame generation and the rest of the game.");
+    Explain("Total NR cost per real frame, including both passes and UI correction.\n"
+            "Both passes use the same size. HUD stays full size. Off restores native.");
     if (why)
     {
         ImGui::SameLine();
@@ -1019,7 +1018,7 @@ void BudgetRow(Settings& d, const NrStatusState& st, bool have, bool& commit)
         commit = true;
     }
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
-        ImGui::SetTooltip("Gold = closer to native NR in sample captures. Blue = efficient size.\n"
+        ImGui::SetTooltip("Single-pass samples: gold = closer to native, blue = efficient size.\n"
                           "Estimated times. Shift skips snapping. Release to apply.\n"
                           "Click the number for exact entry. Right-click turns the budget off.\n"
                           "Example at 120 FPS before NR, GPU-bound without FG: about %.0f FPS.",

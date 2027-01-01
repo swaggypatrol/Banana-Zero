@@ -247,4 +247,16 @@ float2 GreyChroma(float3 p) { return float2(log2(p.r / p.g), log2(p.b / p.g)); }
 // change back to the frame's size along a guide: the log2 luminance of the model's input in linear light, with the
 // gain's floor, so that an edge is a step in it as large as the eye sees it, in the darks as in the lights.
 bool Scaled() { return (g.flags & NR_FLAG_SCALED) != 0; }
+
+float SafeCoverage(float a)
+{
+    return isfinite(a) && a >= 0.0 && a <= 1.0 ? a : 1.0;
+}
+
+// At native resolution t6 contains our FP16 pack with coverage in A. When
+// scaled, final composition and metering use the *full* game coverage instead.
+float DisplayCoverage(float4 texel)
+{
+    return SafeCoverage(Scaled() && (g.flags & NR_FLAG_UI_RED) ? texel.r : texel.a);
+}
 float Guide(float3 p) { return log2(dot(p, kLuma) + kGainFloor); }

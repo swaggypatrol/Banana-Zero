@@ -9,7 +9,15 @@ namespace NrBudget
 constexpr float ratios[] = { .50f,.55f,.60f,.625f,2.f/3.f,.70f,.75f,.80f,5.f/6.f,.875f,.90f,.95f,1.f };
 constexpr unsigned full = sizeof(ratios) / sizeof(float) - 1;
 constexpr float maxMs = 50.f;
-enum class Block { None, UI, TwoPass, Timing, Size, Model, Rejected };
+enum class Block { None, TypedLoad, Timing, Size, Model, Rejected };
+
+// The fixed work (including coverage and layer extraction) changes between paths.
+// Force a native calibration before changing tiers on the new path.
+constexpr unsigned Mode(bool ui, bool two) { return unsigned(ui) | (unsigned(two) << 1); }
+constexpr unsigned Route(unsigned flags, bool rr, bool linear, unsigned mode)
+{
+    return flags | (rr ? 2u : 0u) | unsigned(linear) | (mode << 2); // display flags occupy bits 27-28
+}
 
 inline unsigned Side(unsigned pixels, unsigned tier)
 {

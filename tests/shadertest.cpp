@@ -4223,7 +4223,58 @@ void TestRangeUI()
     const auto mixed=Read(s.output,8,uav);
     Check(std::memcmp(mixed.data()+32,s.bytes.data()+32,16)==0,
           "native UI: near-opaque and fully covered pixels stay exact on the main pass");
-    for (auto* resource : { layer, ok, back, mask, ui, companion, buf }) resource->Release();
+    // Alternating one-pixel strokes have half coverage on the model grid.
+    // The original R mask must still protect every covered display pixel.
+    for (unsigned i=0; i<n; ++i) coverage[i]={float(i&1),0,0,0};
+    Upload(mask,Encode(coverage),8,srv);
+    Barrier(ui,srv,uav);
+    c.flags |= NR_FLAG_UI_RED | NR_FLAG_SCALED;
+    c.modelWidth=w/2; c.modelHeight=h/2;
+    c.stepX=c.stepY=2.f;
+    c.mode=NR_MODE_UI_PACK;
+    Dispatch(g.nr,pack,c,Groups(w/2,8),Groups(h/2,8));
+    Barrier(ui,uav,srv);
+    auto packed=Read(ui,8,srv);
+    auto ref=Decode(kHalf,packed.data());
+    Check(ref.a==.5f && Decode(kHalf,packed.data()+8*((h/2-1)*w+w/2-1)).a==.5f,
+          "scaled UI: subpixel coverage survives at both corners");
+    auto* clean=MakeTexture(kHalf.dxgi,w,h,uav);
+    float rgb=ref.r+.03125f;
+    Upload(clean,Encode(std::vector<Pixel>(n,Pixel{rgb,rgb,rgb,1})),8,uav);
+    auto recover=Table({},{},{s.proxy,kHalf.dxgi},{},{clean,kHalf.dxgi},nullptr,0,
+                       {},{},{ui,kHalf.dxgi});
+    c.mode=NR_MODE_UNCOVER;
+    Dispatch(g.nr,recover,c,Groups(w,8),Groups(h,8));
+    Barrier(clean,uav,srv);
+    auto scene=Read(clean,8,srv);
+    Check(std::abs(Decode(kHalf,scene.data()).r-Decode(kHalf,proxyData.data()).r-.0625f)<.001f &&
+          std::abs(Decode(kHalf,scene.data()+8*(w/2)).r-rgb)<.001f,
+          "scaled UI: in-place recovery confined to the active subrect");
+    auto draw=Table({},{clean,kHalf.dxgi},{s.proxy,kHalf.dxgi},{layer,kHalf.dxgi},
+                    OutputView(s),buf,bytes,{ok,kHalf.dxgi},{back,kHalf.dxgi},{mask,kHalf.dxgi});
+    WriteTextureUav(draw+kSrvs+2,{companion,kHalf.dxgi});
+    c.mode=NR_MODE_COMPOSITE;
+    c.reserved=NR_SHARE_SCENE;
+    c.outWidth=1000; c.outHeight=0;
+    Upload(s.output,s.bytes,8,uav); // composite reads the original scene in place
+    Dispatch(g.nr,draw,c,Groups(w,8),Groups(h,8));
+    const auto single=Read(s.output,8,uav);
+    c.reserved|=NR_COMBINE_LAYERS;
+    Upload(s.output,s.bytes,8,uav); // composite reads the original scene in place
+    Dispatch(g.nr,draw,c,Groups(w,8),Groups(h,8));
+    const auto two=Read(s.output,8,uav);
+    const auto shared=Read(companion,8,uav);
+    unsigned errors=0;
+    for (unsigned i=0;i<n;++i)
+    {
+        const auto offset=8*i;
+        const auto* expected=(i&1) ? s.bytes.data() : two.data();
+        if (std::memcmp(shared.data()+offset,expected+offset,8) ||
+            ((i&1) ? std::memcmp(two.data()+offset,s.bytes.data()+offset,8)!=0 :
+                Decode(kHalf,two.data()+offset).r<=Decode(kHalf,single.data()+offset).r)) ++errors;
+    }
+    Check(!errors,"scaled UI: P2 affects visible pixels, HUD and pre-FG scene stay separate (%u errors)",errors);
+    for (auto* resource : { layer, ok, back, mask, ui, companion, buf, clean }) resource->Release();
     Drop(s);
 }
 

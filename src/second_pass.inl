@@ -5,7 +5,8 @@ struct SecondState {
     Texture scene{},output{},layers{};
     unsigned w{},h{},preset{},errors{};
     uint64_t calls{},last{};
-    bool failed{},active{},have{};
+    bool failed{},active{},have{},lastUI{};
+    unsigned lastWidth{},lastHeight{};
     ModelSettings previous{};
 } second;
 
@@ -23,17 +24,21 @@ void LayerBarrier(ID3D12GraphicsCommandList* l, ID3D12Resource* r,
     Transition(&b,r,before,after);
     l->ResourceBarrier(1,&b);
 }
-bool EnsureSecond(ID3D12GraphicsCommandList* l, const Frame& f, const Settings& s, bool ui)
+bool WantsSecond(const Settings& s)
+{
+    return s.secondPass && s.enabled && s.passIntensity && (s.passDetail || s.passLight);
+}
+bool EnsureSecond(ID3D12GraphicsCommandList* l, const Frame& f, const Settings& s, bool needScene)
 {
     auto& a=second;
     a.active=false;
-    if (!s.secondPass || !s.enabled || !s.passIntensity || (!s.passDetail && !s.passLight)) return false;
+    if (!WantsSecond(s)) return false;
     const auto key=ModelPresetKey(g_nr.model,g_nr.createdPreset);
     if (a.w && (a.w!=f.width || a.h!=f.height || a.preset!=key)) RetireSecond();
     if (a.failed) return false;
     a.w=f.width; a.h=f.height; a.preset=key;
     constexpr auto fp=DXGI_FORMAT_R16G16B16A16_FLOAT;
-    if ((ui && !EnsureGuide(&a.scene,fp,a.w,a.h,&a.failed,"pass 2 clean input")) ||
+    if ((needScene && !EnsureGuide(&a.scene,fp,a.w,a.h,&a.failed,"pass 2 clean input")) ||
         !EnsureGuide(&a.output,fp,a.w,a.h,&a.failed,"pass 2 output") ||
         !EnsureGuide(&a.layers,fp,a.w,a.h,&a.failed,"pass 2 luminance bands")) return false;
     if (a.handle) return true;
@@ -66,10 +71,13 @@ bool SecondRun(ID3D12GraphicsCommandList* l, const Frame& f,const Settings& s, c
     const View first{g_nr.modelOutput.resource,g_nr.modelOutput.format};
     const View proxy{g_nr.proxy.resource,g_nr.proxy.format};
     const View packed=ui ? View{ui->packed.resource,ui->packed.format}:none;
-    const View clean=ui ? View{a.scene.resource,a.scene.format}:first;
+    // Scaled Native UI was already uncovered once in the P1 output.
+    // Full-size UI retains its separate recovery texture for the original path.
+    const bool uncover = ui && !(c.flags & NR_FLAG_SCALED);
+    const View clean=uncover ? View{a.scene.resource,a.scene.format}:first;
     const View out{a.output.resource,a.output.format};
-    const unsigned x=Groups(f.width,8),y=Groups(f.height,8);
-    if(ui)
+    const unsigned x=Groups(c.modelWidth,8),y=Groups(c.modelHeight,8);
+    if(uncover)
     {
         const unsigned t=base+12*kTable;
         WriteTable(t,{none,first,proxy,none,none,none,packed},clean,nullptr);
@@ -84,7 +92,8 @@ bool SecondRun(ID3D12GraphicsCommandList* l, const Frame& f,const Settings& s, c
     cfg.localTone={true,s.passTone};
     cfg.localStructure={true,s.passStructure};
     auto* p=g_nr.evalParams;
-    reset=reset || !a.have || index!=a.last+1 || a.previous!=cfg;
+    const bool changed = a.lastWidth!=c.modelWidth || a.lastHeight!=c.modelHeight || a.lastUI!=bool(ui);
+    reset=reset || !a.have || index!=a.last+1 || a.previous!=cfg || changed;
     p->Set("DLSSNR.Color",clean.resource);
     p->Set("DLSSNR.Output",out.resource);
     p->Set("DLSSNR.Reset",unsigned(reset));
@@ -97,6 +106,7 @@ bool SecondRun(ID3D12GraphicsCommandList* l, const Frame& f,const Settings& s, c
     if (ok)
     {
         a.have=a.active=true;a.last=index;a.previous=cfg;a.errors=0;
+        a.lastWidth=c.modelWidth;a.lastHeight=c.modelHeight;a.lastUI=bool(ui);
         LayerBarrier(l,out.resource,uav,read);
         View d{},mv{};
         if(f.inputs.depth!=NrDepth::None) {
@@ -110,15 +120,19 @@ bool SecondRun(ID3D12GraphicsCommandList* l, const Frame& f,const Settings& s, c
             c.stepX=f.inputs.StepX(f.mvScaleX);c.stepY=f.inputs.StepY(f.mvScaleY);
         }
         const unsigned t=base+13*kTable;
+        // Tile halo, guide mapping and band output use model coordinates.
+        // Guide extents and motion scale still describe the real game data.
+        c.width=c.modelWidth;
+        c.height=c.modelHeight;
         c.mode=NR_MODE_LAYERS;
         WriteTable(t,{d,clean,proxy,out,mv,none,packed},{a.layers.resource,a.layers.format},nullptr);
         Dispatch(l,g_nr.pipeline,t,c,x,y);
         LayerBarrier(l,out.resource,read,uav);
         LayerBarrier(l,a.layers.resource,uav,read);
-        if(++a.calls==1 || a.calls%600==0)
-            Log("Pass2: delivered=%llu frame=%llu detail=%.2f broad=%.2f tone=%.2f structure=%.2f depth=%u motion=%u native=%u",
+        if(++a.calls==1 || changed || a.calls%600==0)
+            Log("Pass2: delivered=%llu frame=%llu detail=%.2f broad=%.2f tone=%.2f structure=%.2f depth=%u motion=%u native=%u model=%ux%u reset=%u",
                 a.calls,index,double(s.passDetail),double(s.passLight),double(s.passTone),double(s.passStructure),
-                unsigned(d.resource!=nullptr),unsigned(mv.resource!=nullptr),unsigned(ui!=nullptr));
+                unsigned(d.resource!=nullptr),unsigned(mv.resource!=nullptr),unsigned(ui!=nullptr),c.modelWidth,c.modelHeight,unsigned(reset));
     }
     else
     {
@@ -126,7 +140,7 @@ bool SecondRun(ID3D12GraphicsCommandList* l, const Frame& f,const Settings& s, c
         if (++a.errors>=3) a.failed=true;
         Log("Pass2: evaluation failed 0x%08X, using pass 1 (%u)",unsigned(rc),a.errors);
     }
-    if (ui) LayerBarrier(l,a.scene.resource,read,uav);
+    if (uncover) LayerBarrier(l,a.scene.resource,read,uav);
     return ok;
 }
 void SetLayerMix(NrConstants& c, float detail, float light)

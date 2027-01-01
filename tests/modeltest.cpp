@@ -140,7 +140,7 @@ void BudgetTests()
     feed(16,6);
     c.Update(0,false,0);
     Check(c.profile.tier == full, "off immediately restores native resolution");
-    for (Block block : {Block::Timing,Block::TwoPass,Block::UI,Block::Model,Block::Size,Block::Rejected})
+    for (Block block : {Block::Timing,Block::TypedLoad,Block::Model,Block::Size,Block::Rejected})
     {
         c.Configure(3840,2160,1,0,block);
         feed(200,8);
@@ -161,6 +161,16 @@ void BudgetTests()
     feed(16,7);
     c.Configure(3440,1440,1,2,Block::None);
     Check(!p.costs[full] && p.tier==full, "stage changes invalidate timing");
+    for (bool two : {false, true})
+        for (bool ui : {false, true})
+        {
+            const unsigned route = Route(0x08000000u, true, true, Mode(ui,two));
+            Check(c.Configure(3440,1440,1,route,Block::None) && !p.costs[full] && p.tier==full,
+                  "UI and pass changes invalidate the old route's cost");
+            feed(16,7);
+            Check(p.tier < full && !c.Configure(3440,1440,1,route,Block::None),
+                  "each UI and pass combination scales and keeps its own timings");
+        }
 }
 
 int wmain(int argc, wchar_t** argv)
