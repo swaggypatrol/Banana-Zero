@@ -36,7 +36,8 @@ DLLS = ["dxgi.dll", "banana.nvngx.dll"]
 
 # Name in the zip -> file in the repository. The DLLs come from the build directory.
 CONTENTS = {
-    "README.md": "README.md",
+    # Keep the offline installation guide in the ZIP. The repository homepage is the engineering report.
+    "README.md": "GUIDE.md",
     "LICENSE.txt": "LICENSE",
     "dlssnr.hdr10.example.ini": "profiles/HDR10/dlssnr.ini",
     "docs/Manual-Colour-zh.md": "docs/Manual-Colour-zh.md",

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 265" width="960" height="265" role="img" aria-labelledby="t d">
+<title id="t">Injected and residual pulses</title>
+<desc id="d">Surface pulse fell from 0.800 to 0.130 EV, sky A from 0.500 to 0.073 and sky B from 0.325 to 0.037.</desc>
+<rect width="960" height="265" fill="#f4f8f8" rx="10"/>
+<g font-family="Segoe UI, Arial, sans-serif" fill="#102839" font-size="17">
+<text x="28" y="37" font-size="21" fill="#102839" text-anchor="start" font-weight="700">Controlled pulses in the FP16 shader test</text>
+<rect x="28" y="58" width="22" height="10" fill="#839ba8"/>
+<text x="59" y="70" font-size="17" fill="#102839" text-anchor="start" font-weight="700">Injected pulse</text>
+<rect x="310" y="58" width="22" height="10" fill="#006d72"/>
+<text x="341" y="70" font-size="17" fill="#102839" text-anchor="start" font-weight="700">Residual after stabilization</text>
+<text x="28" y="119" font-size="18" fill="#102839" text-anchor="start" font-weight="700">Surface region</text>
+<rect x="192" y="100" width="496.0" height="11" fill="#839ba8"/>
+<rect x="192" y="114" width="80.60000000000001" height="11" fill="#006d72"/>
+<text x="922" y="119" font-size="18" fill="#102839" text-anchor="end" font-weight="700">0.800 → 0.130 EV</text>
+<text x="28" y="174" font-size="18" fill="#102839" text-anchor="start" font-weight="700">Sky signal A</text>
+<rect x="192" y="155" width="310.0" height="11" fill="#839ba8"/>
+<rect x="192" y="169" width="45.19800000000001" height="11" fill="#006d72"/>
+<text x="922" y="174" font-size="18" fill="#102839" text-anchor="end" font-weight="700">0.500 → 0.073 EV</text>
+<text x="28" y="229" font-size="18" fill="#102839" text-anchor="start" font-weight="700">Sky signal B</text>
+<rect x="192" y="210" width="201.5" height="11" fill="#839ba8"/>
+<rect x="192" y="224" width="22.878" height="11" fill="#006d72"/>
+<text x="922" y="229" font-size="18" fill="#102839" text-anchor="end" font-weight="700">0.325 → 0.037 EV</text>
+
+</g>
+</svg>
