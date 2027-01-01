@@ -5,7 +5,7 @@ move air. It moves pixels, gently, in the direction NVIDIA's DLSS Neural Renderi
 
 In plain words: Banana-Zero runs NVIDIA's DLSS Neural Rendering (NR) model inside DirectX 12 games that already use
 DLSS. Every time the game finishes its own DLSS Super Resolution (SR) or Ray Reconstruction (RR) pass, the NR model
-gets one more go at that same frame, at display resolution, and the result goes back into the game's picture. Press
+gets another look at that frame, at full resolution by default, and the result goes back into the game's picture. Press
 `End` in game for a menu with sliders; the picture follows a slider while you drag it.
 
 **RTX 50 series only.** NVIDIA's model does not run on anything older. We checked. It sulks.
@@ -332,6 +332,12 @@ the verified pre-UI image. Banana-Zero maps depth, motion and any active materia
 It leaves the colour image at its original sampling positions. This is automatic within the selected
 late stage. The [compatibility notes](docs/DLSSNR_COMPATIBILITY.md#lens-alignment) describe the limits.
 
+**Model → NR time budget** is optional. Choose a view with fine detail and set **Target cost**
+in milliseconds. Leave **Auto calibrate** on to compare candidate sizes against the same
+full-size frame on supported presets. The comparison briefly adds GPU work. Once the size
+locks, changes in scene load can move the cost above or below the target. Use **Recalibrate**
+to try another view or turn the budget off to restore full resolution.
+
 **Model → Pass 2** adds a second inference with its own history.
 With **NR time budget → Auto calibrate** enabled on 310.9.16, **Weights** selects the first model.
 The second pass can use HT or CC Small FP8 at its own resolution. Both sizes and the second
@@ -411,6 +417,8 @@ writes it for you; this is for people who like to open the back panel.
 | `MaterialMask` | 1 / 0 | 1 | Adaptive mask |
 | `LateNR` | `auto`, `probe` (pin SR/RR), `hdr10`, `scrgb`, `sdr` | `auto` | Pipeline selector on every page |
 | `PreFG` | 1 / 0 | 1 | Pre-FG, when eligible |
+| `NRBudgetMs` | 0 to 50 ms | 0 | NR time budget. Zero keeps full resolution |
+| `NRBudgetAuto` | 1 / 0 | 1 | Auto calibrate when budgeting on supported presets |
 | `SecondPass` | 1 / 0 | 0 | Pass 2 |
 | `PassDetail` | 0 to 1.6 | 1 | Texture |
 | `PassLight` | 0 to 1 | 0 | Lighting |
@@ -486,6 +494,7 @@ file next to the game (that one is not picked up then, and the menu's next save 
 
 | Version | What changed |
 |---|---|
+| v1.0.0 | Optional GPU time budget and one-time scene calibration. Pass 2 gains independent sizes, automatic model selection and separate Texture and Lighting controls. Bright sky recovery is independent of the ground exposure fit. |
 | v0.4.3 | **Auto** selects the highest verified NR stage and shows the active route. Adds wide-gamut HDR detail, material mask compensation and a calibrated CC Small FP8 matte response. |
 | v0.4.2 | **Match game range** fits scene-linear HDR input, matches output brightness to the game and limits new extreme highlights. Depth-identified sky keeps its own lighting history. Adds pre-UI lens-field alignment and runtime diagnostics. Retires the separate HDR input panel, **Auto calibrate** and **Protect whites**. |
 | v0.4.1 | **Auto calibrate** replaces the sun chart. It measures one live scene and saves a single **Protect whites** value. The slider remains editable. Highlight protection now targets light added by NR. Unrelated Streamline callbacks skip the NR render lock to reduce intermittent flashes back to the original image. |

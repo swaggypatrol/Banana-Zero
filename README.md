@@ -1,10 +1,16 @@
 # Banana-Zero
 
-Banana-Zero runs **NVIDIA DLSS Neural Rendering (NR)** at display resolution in DirectX 12 games that already use DLSS Super Resolution or Ray Reconstruction. It chooses where to process each frame, protects the HUD and stabilizes lighting. Press **End** during gameplay to see which route is active.
+Banana-Zero runs **NVIDIA DLSS Neural Rendering (NR)** in DirectX 12 games that already use DLSS Super Resolution or Ray Reconstruction. It chooses where to process each frame, protects the HUD and stabilizes lighting. Press **End** during gameplay to see which route is active.
 
 **[Download the latest release](https://github.com/swaggypatrol/Banana-Zero/releases/latest)** · [Installation](GUIDE.md#installation) · [Tested games](GUIDE.md#tested-games) · [Settings](GUIDE.md#the-in-game-menu) · [Troubleshooting](GUIDE.md#troubleshooting) · [中文调整指南](docs/Manual-Colour-zh.md)
 
 > **Before installing** — Use an RTX 50 series GPU and your own `nvngx_dlssnr.dll`. Install `dxgi.dll` and `banana.nvngx.dll` from the same release. Keep your existing `dlssnr.ini` when upgrading. Avoid online modes and [games with anti-cheat](GUIDE.md#anti-cheat).
+
+## New in v1.0.0
+
+NR runs at full resolution by default. To spend less GPU time, open **Model → NR time budget**, choose a textured view and set **Target cost** in milliseconds. On supported 310.9.16 presets, **Auto calibrate** compares several sizes against a full-resolution rendering of that same view. It locks the result so a busier scene won't move the texture grid. The target is approximate.
+
+With **Pass 2** enabled, choose the first model and adjust **Texture** and **Lighting** independently. Calibration can select HT or CC Small FP8 for the second pass and a different size for each pass. [How calibration works](docs/NR_BUDGET.md) · [Upgrade guide](GUIDE.md#installation)
 
 ## Inside Banana-Zero
 
