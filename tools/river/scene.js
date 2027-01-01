@@ -3,6 +3,8 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
 // Lee Perry-Smith, Infinite 3D head scan, CC BY 3.0, via three.js r180.
 const { w, h, shot, start, light, pan, pulse } = window.config;
+const alpine = window.config.terrain && window.config.terrain!=='classic' ? await import('./alpine.js') : null;
+const surfaces = alpine ? await alpine.loadSurfaces() : null;
 let seed = 74189;
 const rnd = () => (seed = Math.imul(1664525, seed) + 1013904223 >>> 0) / 4294967296;
 const {cos, sin, abs, max, min, exp, pow, floor, PI} = Math;
@@ -63,6 +65,7 @@ const sky = mesh(new T.SphereGeometry(350,48,24),new T.ShaderMaterial({
         gl_FragColor=vec4(c+vec3(1,.74,.4)*(.45*pow(k,14.)+2.*pow(k,320.)+24.*smoothstep(.99977,.99988,k)),1.);
     }`}));
 sky.castShadow=false; sky.renderOrder=-100;
+if(window.config.terrain==='alpine')await alpine.illuminate(scene,sky,key,sun,light==='dusk');
 function hash(x,y){
     let n=Math.imul(x,1597334677)^Math.imul(y,3812015801);
     n=Math.imul(n^n>>>15,2246822519);
@@ -93,21 +96,26 @@ function grid(nx,nz,fn){
     g.setIndex(ix);g.computeVertexNormals();
     return mesh(g,material(0xffffff,{vertexColors:true,roughness:.89}));
 }
-grid(240,280,(u,v,c)=>{
+const bed=grid(240,280,(u,v,c)=>{
     const x=(u-.5)*(46+v*105),z=11-99*pow(v,1.65),y=height(x,z);
     c.set(y<.25?0x65564c:0x766d50).lerp(rgb(0x475721),min(1,max(0,y*1.5))*n(x,z)).multiplyScalar(.6+.7*n(4*x,4*z));
     return [x,y,z];
 });
-grid(450,170,(u,v,c)=>{
+const peaks=grid(450,170,(u,v,c)=>{
     const x=(u-.5)*390,z=-46-165*v;
     let ridge=0;
     for(let a=1;a<=64;a*=2)ridge+=(1-abs(2*n(.022*x*a,z*.018*a)-1))/a;
     const y=-8+min(1,v*3.3)*(11+16*ridge+30*exp(-((x-14)**2/1500+(z+136)**2/1100))+13*sin(x*.066));
     c.set(0x495462).lerp(rgb(0xf0f6ff),max(0,min(1,(y-34-12*n(x*.12,z*.1))*.26))).multiplyScalar(.58+.78*ridge);
     return [x,y,z];
-}).castShadow=false;
+});
+peaks.castShadow=false;
+if(alpine) {
+    alpine.ground(bed,surfaces.floor,2.9,1.53);
+    alpine.ground(peaks,surfaces.cliff,24,3.2);
+}
 function batch(g,m,items,shadow=true){
-    if(items===stones || items===branches) m.onBeforeCompile=shader=>{
+    if(!alpine && (items===stones || items===branches)) m.onBeforeCompile=shader=>{
         shader.vertexShader='varying vec3 stonePos;\n'+shader.vertexShader.replace('#include <project_vertex>',
             '#include <project_vertex>\nstonePos=(instanceMatrix*vec4(transformed,1.)).xyz;');
         shader.fragmentShader='varying vec3 stonePos;\n'+noise+'\n'+shader.fragmentShader.replace('#include <color_fragment>',
@@ -140,21 +148,37 @@ for(let i=0;i<p.count;i++){
     const k=.54+.59*rnd(); p.setXYZ(i,p.getX(i)*k,p.getY(i)+rnd()*.13,p.getZ(i)*k);
 }
 pine.computeVertexNormals();
+if(alpine){
+    for(const t of trunks)t[7].setRGB(1,1,1);
+    batch(new T.CylinderGeometry(.31,1,1,9),surfaces.bark,trunks);
+    alpine.pines(scene,branches);
+} else {
 batch(new T.CylinderGeometry(.55,1,1,6),material(0xffffff),trunks);
 batch(pine,material(0xffffff,{flatShading:true,side:T.DoubleSide}),branches);
+}
 for(let i=0;i<1340;i++){
     const z=8-48*rnd(),x=axis(z)+(i%2?1:-1)*(width(z)+rnd()*4-1.8),y=height(x,z);
     const r=.045+.96*pow(rnd(),3);
     if(z>2 && x>1 && x<2.9 && z<4.2)continue;
     stones.push([x,y-.08,z,1.25*r,r*(.4+rnd()),r,rnd()*PI,rgb(y<.17?0x534a43:0x827566).multiplyScalar(.45+.78*rnd()),rnd()]);
 }
-batch(new T.DodecahedronGeometry(1,1),material(0xffffff,{flatShading:true,roughness:.58}),stones);
+if(alpine){
+    for(const t of stones) {
+        const brightness=t[7].r;
+        t[7].setRGB(.31+brightness*3.9,.34+brightness*3.71,.38+brightness*3.43);
+    }
+    batch(alpine.boulder(),surfaces.stone,stones);
+} else batch(new T.DodecahedronGeometry(1,1),material(0xffffff,{flatShading:true,roughness:.58}),stones);
 for(let i=0;i<21000;i++){
     const z=8-30*rnd(),x=axis(z)+(i%2?1:-1)*(width(z)+rnd()*5),y=height(x,z);
     if(y<.14)continue;
     grass.push([x,y+.1,z,.024,.18+.4*rnd(),.015,rnd()*6,rgb(i%6?0x819538:0xefab36).multiplyScalar(.35+rnd()),rnd()-.5]);
 }
-batch(new T.ConeGeometry(1,1,3),material(0xffffff),grass,false);
+if(alpine)for(const blade of grass) {
+    blade[1]-=.067; blade[7].multiplyScalar(.86);
+}
+if(alpine)batch(alpine.tuft(),material(0xffffff,{side:T.DoubleSide,vertexColors:true}),grass,false);
+else batch(new T.ConeGeometry(1,1,3),material(0xffffff),grass,false);
 const mirror = new T.PerspectiveCamera();
 const reflection = new T.WebGLRenderTarget(min(w,1280),min(h,720),{type:T.HalfFloatType});
 const reflected = new T.Matrix4();

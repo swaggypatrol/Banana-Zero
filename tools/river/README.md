@@ -31,6 +31,29 @@ Every run prints its own capture directory. Open index.html in that directory.
 Run python tools/river/gallery.py PATH1 PATH2 ... to replace the local gallery
 with the chosen capture folders. No files are published.
 
+## Terrain and sky
+
+Run the optional asset installer once after setup. It downloads about 67 MB into
+the ignored River cache and verifies each asset against the SHA-256 manifest.
+The renderer only reads local files. Auto uses the alpine valley when installed
+and the classic scene otherwise. Specify a mode explicitly for benchmarks.
+
+    ./tools/river/alpine.ps1
+    python tools/river/river.py valley --terrain classic
+    python tools/river/river.py valley --terrain surfaces
+    python tools/river/river.py valley --terrain alpine --width 2560
+    python tools/river/river.py valley --terrain alpine --dusk --two --model fp8
+
+Classic reproduces the original cones, procedural stone and synthetic clouds.
+Surfaces retains classic lighting and changes the forest, rocks, grass and soil.
+Alpine adds captured HDR sky radiance, a separate sun, updated shadows and haze.
+The needle sprays are seeded cutouts with real depth and shadows. Wet rock
+darkening follows height above the river. The light rig bounds the HDR solar
+peak and adds a directional key and analytic disc for visible highlights.
+These are controlled test scenes. A material swap also changes silhouettes.
+For double-pass shots the tool holds the first view for at least 250 frames
+to cover the acquisition timeout and fade. The capture checks the lock log.
+
 ## Replays
 
 - Set --start N for a specific instant, --count N for a continuous sequence,
@@ -70,3 +93,11 @@ Infinite, 3D Head Scan by Lee Perry-Smith, based on www.triplegangers.com,
 its textures and license from the [Three.js r180 sample](https://github.com/mrdoob/three.js/tree/r180/examples/models/gltf/LeePerrySmith).
 The scene adds clothing, its own lighting, shading, scale and placement.
 The independent still test uses a locally supplied image.
+
+The optional [Poly Haven CC0 assets](https://polyhaven.com/license) are
+[Pine Bark](https://polyhaven.com/a/pine_bark),
+[Forest Floor](https://polyhaven.com/a/forest_floor),
+[Rock Boulder Dry](https://polyhaven.com/a/rock_boulder_dry),
+[Rock Face 03](https://polyhaven.com/a/rock_face_03),
+[Kloofendal 48d Partly Cloudy](https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky)
+and [Qwantani Dusk 2](https://polyhaven.com/a/qwantani_dusk_2_puresky).

@@ -82,6 +82,41 @@ Only these exact output dimensions and model build get marks. Their positions us
 cost estimates. A mark is hidden if a larger tier already fits at that cost. Other
 supported sizes still use the controller without speculative marks.
 
+## River cross-check on the same GPU
+
+The River sweep used classic materials, new surfaces under classic light,
+daylight HDR sky and dusk HDR sky with the same camera. Each was mapped to
+SDR for a single inference. A fifth condition used the daylight scene in
+linear HDR with adaptive exposure, range matching and both pass 2 layers.
+Its calibration locked at native size before each sweep. The earlier image
+sweep wrote top-down PNG rows to a bottom-up PFM reader. The River test
+writes upright input using bottom-up PFM storage.
+
+An isolated build of adfda3a recorded exact dimensions and GPU timestamps.
+The 26-stage schedule above gave 520 samples across two presets and two
+resolutions. Positive percentages mean lower RGB error than the average of
+the two neighbors. The two rightmost columns require beating both neighbors
+individually. The ten cases per output share a single scene layout.
+
+| Output | Input | Median RGB error reduction | Lower error than both | Faster than both |
+|---|---|---:|---:|---:|
+| 1440p | 1704 x 960 | 39.8% | 8/10 | 0/10 |
+| 1440p | 1920 x 1080 | -1.6% | 0/10 | 6/10 |
+| 1440p | 2048 x 1152 | -1.8% | 0/10 | 10/10 |
+| 1440p | 2240 x 1264 | 68.7% | 10/10 | 9/10 |
+| 2160p | 2560 x 1440 | -3.0% | 1/10 | 10/10 |
+| 2160p | 2880 x 1624 | -0.6% | 1/10 | 1/10 |
+| 2160p | 3072 x 1728 | 48.2% | 1/10 | 8/10 |
+| 2160p | 3200 x 1800 | 4.2% | 4/10 | 1/10 |
+
+A further 104 daylight samples varied one axis at a time and repeated the
+centers. At 1440p and width 1704, heights 952, 960 and 968 produced RGB MAE
+of 8.49, 3.29 and 8.52 for FP8, and 7.83, 3.38 and 7.88 for HT (0–255 scale).
+At fixed height 960, widths 1696 and 1712 also scored well. At 4K, moving
+from 3072 x 1728 to 3080 x 1728 lowered error for both presets. A large
+advantage over the neighbor mean can come from a single poor neighbor.
+These observations leave the runtime marks unchanged.
+
 ## Display verification
 
 Acquisition still needs three qualifying samples with at least 99% agreement

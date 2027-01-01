@@ -33,6 +33,14 @@ def prepare(cfg):
     digest = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode())
     for file in (HERE / "render.mjs", HERE / "scene.js", HERE / "cards.js"):
         digest.update(file.read_bytes())
+    if cfg.get("terrain","classic") != "classic":
+        digest.update((HERE/"alpine.js").read_bytes())
+        manifest=(HERE/"alpine.json").read_bytes()
+        digest.update(manifest)
+        for name, sha in json.loads(manifest).items():
+            path=WORK/"assets"/"alpine"/name
+            if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest()!=sha:
+                raise ValueError(f"Missing or changed {name}. Run tools/river/alpine.ps1")
     if cfg["shot"] == "portraits":
         digest.update((WORK / "assets/portraits.png").read_bytes())
     folder = WORK / "cache" / digest.hexdigest()[:20]
@@ -95,7 +103,7 @@ def capture(o, files, folder, w, h):
         env["BZ_REAL_SL"] = "1"
     if o.ui:
         env.update(BZ_TEST_DISPLAY="scrgb",BZ_UI_TEST="alpha")
-    warm = max(o.warmup, 80 if o.ui else 40 if o.ms else 0)
+    warm = max(o.warmup, 250 if o.two else 0, 80 if o.ui else 40 if o.ms else 0)
     picks = list(range(len(files))) if o.all else [len(files)-1]
     frames = [warm+i for i in picks]
     args = [app, "--snippets", work, "--out", folder, "--river", "--frames", "1",
@@ -116,6 +124,8 @@ def capture(o, files, folder, w, h):
         raise RuntimeError(f"NR not confirmed. Inspect {folder/'nr.log'}")
     if o.two and not re.search(r"Pass2 totals: [1-9]\d* successful evaluations, errors=0",log):
         raise RuntimeError("Second pass was requested but not confirmed")
+    if o.two and "Pass2 fixed:" not in log:
+        raise RuntimeError("No locked Pass 2 calibration. Refresh the River runtime from the current build.")
     if o.ui and not re.search(r"UI totals: .*nativeCalls=[1-9]\d* .*errors=0",log):
         raise RuntimeError("Native UI was requested but not confirmed")
     return list(zip(picks,frames)), [s.strip() for s in log.splitlines() if "NR budget measured:" in s]
@@ -151,6 +161,7 @@ def main():
     t=time.perf_counter()
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("shot",choices=["valley","face","rapids","portraits"],nargs="?",default="valley")
+    p.add_argument("--terrain", choices=["auto","classic","surfaces","alpine"], default="auto")
     p.add_argument("--width",type=int,default=0,help="16:9 landscape or 3:2 portrait sheet")
     p.add_argument("--start",type=int,default=0,help="first source frame at 60 Hz")
     p.add_argument("--count",type=int,default=1,help="consecutive frames, capture the last by default")
@@ -180,9 +191,16 @@ def main():
         p.error("Portrait references are single static frames with baked lighting")
     cfg=dict(w=w,h=h,shot=o.shot,count=o.count,start=o.start,pan=o.pan,pulse=o.pulse,
              light="dusk" if o.dusk else "sun",sss=not o.no_sss and not cards)
+    if o.terrain=="auto":
+        assets=WORK/"assets"/"alpine"
+        ready=not cards and all((assets/name).is_file() for name in json.loads((HERE/"alpine.json").read_bytes()))
+        o.terrain="alpine" if ready else "classic"
+    if o.terrain!="classic":
+        if cards: p.error("Portrait cards have no terrain")
+        cfg["terrain"]=o.terrain
     files,cached=prepare(cfg)
     ts=time.perf_counter()
-    print(f"{o.shot} {w}x{h}  {'cached' if cached else 'rendered'}  {ts-t:.2f}s  {files[0].parent}",flush=True)
+    print(f"{o.shot} {o.terrain} {w}x{h}  {'cached' if cached else 'rendered'}  {ts-t:.2f}s  {files[0].parent}",flush=True)
     if o.prepare:
         return
     dest=WORK/"shots"
