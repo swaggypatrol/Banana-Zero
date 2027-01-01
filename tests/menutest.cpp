@@ -41,6 +41,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <clocale>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -299,10 +300,17 @@ void TestWrite()
     Check(strstr(merged, "Shoulder") == nullptr, "write: a value at its default is not added");
     Check(strstr(merged, "\n\n") == nullptr && strchr(merged, '\n') != nullptr && strstr(merged, "\r\n") != nullptr,
           "write: CRLF kept, no blank lines made");
+    if (char* intensity = strstr(merged, "Intensity = 0.8"))
+        *intensity = 'i'; // A Turkish locale would treat this as a different INI key.
     Check(WriteAll(g_ini, merged), "write: the merged text goes to the test's ini");
     delete[] merged;
 
+    // Simulate a host with a comma decimal separator and dotted/dotless I.
+    const bool turkish = std::setlocale(LC_ALL, "tr-TR") != nullptr;
+    Check(turkish, "write: host locale available");
     Settings loaded = SettingsLoad(g_ini);
+    Check(std::localeconv()->decimal_point[0] == ',', "write: parser leaves host locale alone");
+    std::setlocale(LC_ALL, "C");
     Check(loaded.generation == 1, "write: the file read (generation %u)", loaded.generation);
     Check(!loaded.enabled, "write: Enabled 0 read back");
     Check(!loaded.model.preset.set, "write: Preset not set");

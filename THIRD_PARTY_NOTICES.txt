@@ -15,7 +15,8 @@ https://github.com/ocornut/imgui, release v1.92.9b, commit f1cc2ae15e53a861a874c
 third_party/imgui/ is unmodified, not one byte changed: the core (imgui.cpp, imgui_draw.cpp, imgui_widgets.cpp,
 imgui_tables.cpp and the headers) and the backends imgui_impl_win32 and imgui_impl_dx12. The demo window, docs,
 examples and misc folders are left out. Configuration lives in src/dlssnr.vcxproj's preprocessor definitions
-(IMGUI_DISABLE_DEMO_WINDOWS, IMGUI_DISABLE_OBSOLETE_FUNCTIONS, IMGUI_IMPL_WIN32_DISABLE_GAMEPAD), not in imconfig.h.
+(IMGUI_DISABLE_DEMO_WINDOWS, IMGUI_DISABLE_OBSOLETE_FUNCTIONS, IMGUI_IMPL_WIN32_DISABLE_GAMEPAD,
+plus IMGUI_DISABLE_DEBUG_TOOLS in Release), not in imconfig.h.
 To upgrade, replace the whole folder and update the version and commit here.
 
 The MIT License (MIT)

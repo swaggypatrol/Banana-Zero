@@ -11,6 +11,7 @@
 #include <new>
 #include <type_traits>
 
+#include "ini_locale.h"
 #include "keys.h"
 #include "settings.h"
 
@@ -226,10 +227,10 @@ size_t LineKey(const char* line, size_t length, size_t* keyStart, size_t* valueS
 
 bool SameKey(const Key& key, const char* text, size_t length)
 {
-    if (strlen(key.name) == length && _strnicmp(key.name, text, length) == 0)
+    if (strlen(key.name) == length && IniEqual(key.name, text, length))
         return true;
     return key.alternative != nullptr && strlen(key.alternative) == length &&
-           _strnicmp(key.alternative, text, length) == 0;
+           IniEqual(key.alternative, text, length);
 }
 
 struct Out
