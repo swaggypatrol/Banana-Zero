@@ -403,6 +403,7 @@ bool Apply(Settings* s, const char* key, const char* value, const char** problem
 
     // Speed.
     if (_stricmp(key, "NRBudgetMs") == 0) return ParseRange(value, 0.0f, 50.0f, &s->budgetMs, problem);
+    if (_stricmp(key, "NRBudgetAuto") == 0) return ParseBool(value, &s->budgetAuto);
     if (_stricmp(key, "ModelScale") == 0)
     {
         if (!ParseRange(value, 33.3f, 100.0f, &s->modelScale, problem))

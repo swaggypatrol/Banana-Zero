@@ -142,6 +142,7 @@ struct Settings
     bool showSky = false;      // ShowSky: stripes over what counts as sky (the menu will not store it)
 
     float budgetMs = 0.0f; // NRBudgetMs: 0 keeps the native resolution.
+    bool budgetAuto = true; // NRBudgetAuto: one frozen-scene search on target commit
 
     // Retained for compatibility with older files.
     float modelScale = 100.0f; // ModelScale: the model works on a copy of the frame this many percent of its size

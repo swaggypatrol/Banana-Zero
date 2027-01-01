@@ -350,6 +350,7 @@ void TestWrite()
     full.skyStructure = 1.25f;
     full.showSky = true;
     full.budgetMs = 3.75f;
+    full.budgetAuto = false;
     full.modelScale = kModelScaleTwoThirds;
     unsigned long error = 0;
     Check(SettingsWriteIni(g_ini, full, &error), "write: SettingsWriteIni (error %lu)", error);
@@ -357,6 +358,7 @@ void TestWrite()
     Check(loaded.model == full.model, "write: the model parameters read back the same");
     Check(loaded.lateNR == 2 && Settings{}.lateNR == kStageAuto, "write: explicit scRGB round trips, default Auto");
     Check(loaded.budgetMs == 3.75f, "write: NR time budget persists independently");
+    Check(!loaded.budgetAuto && Settings{}.budgetAuto, "write: scene calibration defaults on, manual mode persists");
     Check(loaded.ModelInputPercent() == 100.0f && loaded.modelScale == full.modelScale,
           "write: Pure NR+ uses full input without overwriting old ModelScale");
     Check(loaded.inputType == full.inputType && loaded.whiteSource == full.whiteSource &&
@@ -1480,6 +1482,12 @@ void TestModelPageFirstRun()
     }
     else Check(false, "budget: budget slider visible");
     Check(TypeValue("NRBudgetMs/value","3.75") && SettingsCurrent().budgetMs == 3.75f, "budget: type exact ms");
+    Frame();
+    const auto ticket=NrBudget::focusRequest.load();
+    Check(Click("NRRecalibrate") && NrBudget::focusRequest.load()==ticket+1 && SettingsCurrent().budgetMs==3.75f,
+          "budget: take a new scene without moving the target");
+    Check(Click("NRBudgetAuto") && !SettingsCurrent().budgetAuto &&
+          Click("NRBudgetAuto") && SettingsCurrent().budgetAuto, "budget: instant selection remains available");
     Check(Click("NRBudgetMs",.5f,1) && !SettingsCurrent().budgetMs, "budget: right click restores native");
     Frame();
     Check(Choose("Preset", 1) && SettingsCurrent().model.preset.set && SettingsCurrent().model.preset.value == 1,

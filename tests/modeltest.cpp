@@ -5,6 +5,7 @@
 
 #include "model_config.h"
 #include "nr_budget.h"
+#include "nr_focus.h"
 #include "nr_layer_calibration.h"
 #include "ui_pixels.h"
 #include "nr_runtime.h"
@@ -113,6 +114,73 @@ void RuntimeTests()
 }
 }
 
+void FocusTests()
+{
+    using namespace NrBudget;
+    using namespace NrFocus;
+    Controller c{};
+    c.Configure(3840,2160,2,0,Block::None,true);
+    for(unsigned i=0;i<30;++i) c.Update(3.2f,true,5.4f,true);
+    Search s{};
+    s.Plan(c.profile,c.applied);
+    const Size native{3840,2160};
+    const auto estimated=s.trials[1].grid;
+    Check(s.count>=5 && s.count<=capacity && s.trials[0].grid==native && c.locked==native,
+          "focus: hold live grid pending independent comparison");
+    s.extras=.4f; s.trials[0].ms=3.8f;
+    Check(s.NearLimit(2.82f) && s.NearLimit(2.75f) && !s.NearLimit(3.2f),
+          "focus: retime candidates close to either side of the target including overhead");
+    s.Reprice(c.profile,4.1f);
+    bool guarded=true, retained=false;
+    for(unsigned i=1;i<s.count;++i) {
+        const auto grid=s.trials[i].grid;
+        retained|=grid==estimated;
+        guarded&=grid==Screen(grid,2) && grid.w%8==0 && grid.h%8==0;
+        for(unsigned j=0;j<i;++j) guarded&=grid!=s.trials[j].grid;
+    }
+    Check(s.trials[1].grid!=estimated && retained && guarded && c.profile.nativeMs==5.4f && c.locked==native,
+          "focus: warm prices recenter guarded unique candidates without moving the slider");
+    Search a=s;
+    a.count=5;
+    a.trials[1]={{2048,1152},2.6f,.01f,.002f,.001f};
+    a.trials[2]={{3072,1728},2.7f,.008f,.002f,.010f};
+    a.trials[3]={{3200,1800},2.9f,.003f,.001f,.001f};
+    a.trials[4]={{1920,1080},2.2f,.009f,.020f,.001f};
+    Check(a.Select()==1,"focus: reject unstable, over-budget and false-edge wins");
+    auto tmp=a.trials[2];a.trials[2]=a.trials[1];a.trials[1]=tmp;
+    Check(a.Select()==2, "focus: image scores ignore candidate order and resolution");
+    a.trials[4].edge=.002f;a.trials[4].rgb=.0101f;
+    Check(a.Select()==4,"focus: insignificant error difference buys the cheaper candidate");
+    a.target=1.f;
+    Check(!a.Select(),"focus: no fabricated fit when the whole sweep exceeds budget");
+    a.target=5.f;
+    a.Reprice(c.profile,4.2f);
+    Check(a.count==1,"focus: an affordable warm native reference needs no scaling");
+    c.Commit({2456,1384});
+    for(unsigned i=0;i<600;++i) c.Update(3.2f,true,i%2?19.f:.4f,true);
+    Check(c.locked==Size{2456,1384},"focus: real-time load cannot move a between-tier winner");
+    c.Update(0,false,0,true);
+    Check(c.locked==native,"focus: off cancels even a deferred request");
+    for(unsigned i=0;i<16;++i) c.Update(0,true,5.f,true);
+    for(float target:{0.f,.1f,6.f}) {
+        s.Plan(c.profile,target);
+        Check(!s.count,"focus: skip disabled, floor and native requests");
+    }
+    auto unknown=c.profile;
+    unknown.testedPreset=0;
+    s.Plan(unknown,3.7f);
+    Check(!s.count,"focus: unverified model gets the original screened budget path");
+    static Patch patches[NR_FOCUS_POINTS]{};
+    Trial t{};
+    Check(!Measure(patches,t),"focus: a blank screen cannot pick a size");
+    for(auto& v:patches) v={.02f,.04f,.01f,.08f};
+    Check(Measure(patches,t) && std::fabs(t.rgb-.02f)<.00001f && std::fabs(t.edge-.04f)<.00001f,
+          "focus: reduce 2304 sites at constant error");
+    patches[37].drift=NAN;
+    Check(!Measure(patches,t),"focus: invalid GPU statistics fall back");
+    Check(Median3(11,2,3)==3 && Median3(2,3,11)==3 && Median3(3,11,2)==3,
+          "focus: one timing outlier cannot dominate the median");
+}
 void BudgetTests()
 {
     using namespace NrBudget;
@@ -260,6 +328,7 @@ int wmain(int argc, wchar_t** argv)
 {
     RuntimeTests();
     BudgetTests();
+    FocusTests();
     {
         using namespace NrLayers;
         Calibration cal{};

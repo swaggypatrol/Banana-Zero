@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 
@@ -10,6 +11,16 @@ constexpr float ratios[] = { .50f,.55f,.60f,.625f,2.f/3.f,.70f,.75f,.80f,5.f/6.f
 constexpr unsigned full = sizeof(ratios) / sizeof(float) - 1;
 constexpr float maxMs = 50.f;
 enum class Block { None, TypedLoad, Timing, Size, Model, Rejected };
+
+enum class Phase { Idle, Waiting, Testing, Locked, NoScene, NoMemory, Failed, NoFit };
+struct FocusStatus
+{
+    Phase phase{};
+    unsigned done{}, count{};
+    float projected{};
+};
+// A button press is a transient request, never an INI change.
+inline std::atomic_uint focusRequest{};
 
 // Reset the timestamp window on every path change. A temporary change of
 // presentation (including loss of UI tags) must not move an established grid.
@@ -190,7 +201,7 @@ struct Controller
     Profile profile{};
     Size locked{}; // cached once per commitment, including any size substitution
     unsigned preset{}, route{}, good{};
-    float applied{};
+    float applied{},nativeExtras{}; // live pre/post processing outside the model(s)
     bool reported{};
 
     bool Configure(unsigned w, unsigned h, unsigned model, unsigned path, Block reason, bool measuredBuild = false)
@@ -218,11 +229,20 @@ struct Controller
         return true;
     }
 
-    // Returns true once per size/route when a complete timing window lands.
-    // The menu and the evaluator use the exact same immutable price curve.
-    // Updating cached prices, even slowly, moves both the slider and the
-    // sampling footprint under sustained scene load.
-    bool Update(float request, bool fresh, float median)
+    void Commit(Size result)
+    {
+        if (locked == result) return;
+        locked = result;
+        // A measured winner may fall between two coarse tiers. The actual
+        // dimensions live in locked, tier only describes the starting price.
+        profile.tier = result == Size{profile.width,profile.height} ? full : profile.Choose(applied);
+        reported = false;
+        good = 0;
+    }
+
+    // The price curve is immutable while enabled. With a deferred request,
+    // keep the old footprint until a single final Commit.
+    bool Update(float request, bool fresh, float median, bool defer = false)
     {
         auto& p = profile;
         if (p.block != Block::None) return false;
@@ -246,14 +266,7 @@ struct Controller
         if (request > 0 && p.nativeMs > 0 && request != applied)
         {
             applied = request;
-            const unsigned next = p.Choose(request);
-            if (next != p.tier)
-            {
-                p.tier = next;
-                locked = p.Grid(next);
-                reported = false;
-                good = 0;
-            }
+            if (!defer) Commit(p.Grid(p.Choose(request)));
         }
         return measured;
     }

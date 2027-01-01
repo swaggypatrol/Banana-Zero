@@ -103,7 +103,8 @@ def capture(o, files, folder, w, h):
         env["BZ_REAL_SL"] = "1"
     if o.ui:
         env.update(BZ_TEST_DISPLAY="scrgb",BZ_UI_TEST="alpha")
-    warm = max(o.warmup, 250 if o.two else 0, 80 if o.ui else 40 if o.ms else 0)
+    warm = max(o.warmup, 250 if o.two else 0, 80 if o.ui else 0,
+               (340 if o.two else 200) if o.ms and not o.fixed_grid else 40 if o.ms else 0)
     picks = list(range(len(files))) if o.all else [len(files)-1]
     frames = [warm+i for i in picks]
     args = [app, "--snippets", work, "--out", folder, "--river", "--frames", "1",
@@ -112,6 +113,7 @@ def capture(o, files, folder, w, h):
         args.append("--gpu-time")
     for option in ["LateNR=auto", "MatchRange=1", "ExposureStability=adaptive",
                    "Preset="+("1" if o.model=="ht" else "2"), f"NRBudgetMs={o.ms}",
+                   f"NRBudgetAuto={int(not o.fixed_grid)}",
                    f"SecondPass={int(o.two)}", "PassDetail=1", f"PassLight={o.light_gain}"]:
         args += ["--set",option]
     args += [str(files[0])+f"*{warm+1}", *files[1:]]
@@ -128,7 +130,9 @@ def capture(o, files, folder, w, h):
         raise RuntimeError("No locked Pass 2 calibration. Refresh the River runtime from the current build.")
     if o.ui and not re.search(r"UI totals: .*nativeCalls=[1-9]\d* .*errors=0",log):
         raise RuntimeError("Native UI was requested but not confirmed")
-    return list(zip(picks,frames)), [s.strip() for s in log.splitlines() if "NR budget measured:" in s]
+    if "NR focus: frozen" in log and not re.search(r"NR focus: (locked|over budget|low contrast|VRAM|unavailable)",log):
+        raise RuntimeError("Scene calibration still running at capture. Increase --warmup.")
+    return list(zip(picks,frames)), [s.strip() for s in log.splitlines() if "NR budget measured:" in s or "NR focus" in s]
 
 
 def export(o, folder, file, w, h, i, f):
@@ -176,6 +180,7 @@ def main():
     p.add_argument("--two",action="store_true",help="second pass with detail gain 1")
     p.add_argument("--light-gain",type=float,default=0)
     p.add_argument("--ms",type=float,default=0,help="total NR time budget, 0 = native")
+    p.add_argument("--fixed-grid",action="store_true",help="use the budget curve without scene calibration")
     p.add_argument("--warmup",type=int,default=24)
     p.add_argument("--fps",type=int,default=30,help="limit replay load, 0 = unpaced")
     p.add_argument("--prepare",action="store_true",help="populate the scene cache without running DLSS")

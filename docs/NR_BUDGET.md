@@ -2,7 +2,7 @@
 
 On the Model tab, **NR time budget** switches on an optional GPU time target. Start with
 the measured full-size cost. Drag **Target cost** to preview the model dimensions and
-release to apply. Shift bypasses the magnetic marks. Click the number for exact entry
+release to choose once. Shift bypasses the magnetic marks. Click the number for exact entry
 or right-click to return to native resolution. The INI key is `NRBudgetMs` (0 by default).
 An old `ModelScale` setting is preserved and ignored.
 
@@ -33,6 +33,55 @@ load, clock changes, temporarily missing samples and a verified UI route falling
 back to SR/RR no longer resize the model. Turn the budget off to restore full
 size and refresh the reference. The INI stores the target in milliseconds, so
 a new session, preset, resolution, feature or pass count can select a new size.
+
+## Auto calibrate
+
+With the time budget enabled, **Auto calibrate** defaults on for the tested
+310.9.16 HT and CC Small FP8 presets. Pick a view with texture, release the
+target and let the comparison finish. The live image stays on the old grid
+throughout the search. **Recalibrate** samples the current view at the same
+target. A new target cancels a pending decision. Set `NRBudgetAuto=0` for
+immediate selection from the fixed curve. Native and minimum requests bypass
+the search. Blue and gold marks remain offline evidence for specific pairs.
+
+1. Capture one full-size HUD-free proxy with the current HDR encoding, depth
+   and optional control mask. Replay with zero motion on separate model
+   histories. When using two passes, wait for the layer calibration, then
+   reproduce the selected detail and light mix. No probe enters the game's
+   exposure, range, UI, frame-generation or presentation paths.
+2. Warm up the full-size reference and refine the search around the budget
+   with its measured cost. Test up to seven smaller grids including local
+   neighbours, the continuous cost estimate and lower-cost options. Round to
+   eight-pixel tiles, screen known bad pairs and remove duplicates.
+3. Measure three repetitions after three warm-ups. For costs within 3% of
+   the target, collect two more timing samples. Use the median. Time encoding,
+   both models when enabled, layer extraction and full-size reconstruction.
+   Estimate remaining overhead from the live native pre/post intervals,
+   subtracting the replay's native encode cost. Clock and load changes can
+   still move the real cost above or below the estimate.
+4. Compare 2,304 stratified 4×4 patches in the same output coordinates.
+   Keep 10-bit RGB samples on the GPU. Read back only timing and patch
+   statistics. The score adds mean absolute RGB error, 0.35 times horizontal
+   and vertical luminance-gradient error and 0.5 times excess RGB drift from
+   the fifth to the sixth replay relative to the reference. Weight textured
+   patches slightly more. Resolution and sharpness alone earn no points.
+5. Pick the lowest error within budget. Prefer lower cost within 0.1/255 of
+   the best score. If none fits, report the overrun and use the fastest tested
+   candidate. Insufficient detail, unavailable private features, low VRAM and
+   invalid measurements fall back to the screened static estimate.
+
+The comparison adds temporary GPU work, at most one replay every two
+delivered frames. Creating private histories can cause a short hitch.
+Their large allocations retire after 120 idle NR frames. The selected size
+can change the picture once when committed. A static reference measures
+fidelity to this model on this view. It cannot certify motion stability,
+artistic preference or performance on other scenes.
+
+For a repeatable comparison use `tools/river/river.py` with identical shot,
+resolution, preset, pass mix and `--warmup`. Run once with `--ms 0`, once
+with a positive `--ms` and once at the same target with `--fixed-grid`.
+Check that the DLSS-only images match before comparing the full-frame NR
+outputs. The log records per-candidate cost and error plus the locked size.
 
 ## Native UI and Pass 2
 

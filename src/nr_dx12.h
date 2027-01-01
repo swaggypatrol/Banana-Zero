@@ -95,6 +95,7 @@ struct NrStatusState
     unsigned modelWidth, modelHeight; // the model's picture (ModelScale): the frame's size, or smaller; 0 until the
                                       // model's first evaluation
     NrBudget::Profile budget;
+    NrBudget::FocusStatus focus;
     bool haveTiming;                  // gpuMs and modelMs hold a measurement
     float gpuMs;            // the whole pass on the GPU, encode to composite: the median of the last 16 frames
     float modelMs;          // of which the model itself

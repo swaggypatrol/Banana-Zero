@@ -66,6 +66,13 @@
 #define NR_MODE_SKY 6         // the game's depth -> the control mask: the sky sliders on the sky, 1 elsewhere
 #define NR_MODE_UNCOVER 9 // restore scene RGB from UI-corrected pass one
 #define NR_MODE_LAYER_SAMPLE 16 // sparse calibration of the unweighted second pass
+#define NR_MODE_FOCUS 17 // frozen-scene NR quality comparison
+#define NR_MODE_STILL 18 // stationary motion field for independent replay
+#define NR_FOCUS_COLS 64
+#define NR_FOCUS_ROWS 36
+#define NR_FOCUS_POINTS (NR_FOCUS_COLS * NR_FOCUS_ROWS)
+#define NR_FOCUS_SCORES (NR_FOCUS_POINTS * 16 * 4 * 2)
+#define NR_FOCUS_BYTES (NR_FOCUS_POINTS * 16 + 16)
 #define NR_LAYER_COLS 32
 #define NR_LAYER_ROWS 18
 #define NR_MODE_LAYERS 10 // extract only the second model's change

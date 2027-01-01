@@ -988,7 +988,7 @@ void BudgetRow(Settings& d, const NrStatusState& st, bool have, bool& commit)
         commit = true;
     }
     ImGui::EndDisabled();
-    Explain("Set an estimated cost for both passes and UI correction. Size locks on release.\n"
+    Explain("Set a target cost for both passes and UI correction. Locks after calibration.\n"
             "Live cost can vary. Turn off to restore native size and refresh calibration.");
     if (why)
     {
@@ -1021,20 +1021,50 @@ void BudgetRow(Settings& d, const NrStatusState& st, bool have, bool& commit)
         ImGui::SetTooltip("River tests compare each mark with both neighbors at +/-1 point of scale.\n"
                           "Gold = closer to full-size NR. Blue = consistently faster.\n"
                           "Adjusted = avoids a measured problem size before locking.\n"
-                          "Fixed size after release. Shift skips snapping. Running time may vary.\n"
+                          "Release to choose once. Shift skips snapping. Running time may vary.\n"
                           "Click the number for exact entry. Right-click turns the budget off.\n"
                           "Example at 120 FPS before NR, GPU-bound without FG: about %.0f FPS.",
                           1000.0 / (1000.0 / 120.0 + double(preview)));
+    const bool supported=(live.testedPreset==1 || live.testedPreset==2) && live.width>=320 && live.height>=180;
+    ImGui::BeginDisabled(!supported);
+    commit |= Bool("NRBudgetAuto","Auto calibrate",&d.budgetAuto,true);
+    ImGui::EndDisabled();
+    Explain("Compare one frozen scene against full-size NR on release. Locks once.\n"
+            "Briefly uses extra GPU time and VRAM. Full size and minimum skip the search.\n"
+            "Turn off for instant selection from the estimated cost curve.");
+    if(d.budgetAuto && supported)
+    {
+        ImGui::SameLine();
+        ImGui::BeginDisabled(dragging || live.Choose(d.budgetMs)==full || d.budgetMs<=live.Estimate(0)+.005f);
+        if(ImGui::Button("Recalibrate")) focusRequest.fetch_add(1,std::memory_order_relaxed);
+        Record("NRRecalibrate");
+        ImGui::EndDisabled();
+        Explain("Take a new sample with the current view and settings.");
+    }
+    const auto phase=st.focus.phase;
+    const bool busy=phase==Phase::Testing || phase==Phase::Waiting;
     const unsigned selected = dragging ? frozen.Choose(preview) : live.tier;
     const float ms = dragging ? frozen.Estimate(selected) : st.gpuMs;
-    const bool floor = selected == 0 && ms > preview * 1.07f;
-    const Size grid = frozen.Grid(selected);
-    const bool adjusted = grid != frozen.Raw(selected);
-    const Mark hint = st.model.KnownMulti() ? Hint(frozen,selected) : Mark::None;
+    const Size grid = dragging || !st.modelWidth ? frozen.Grid(selected) : Size{st.modelWidth,st.modelHeight};
+    const bool floor = grid==frozen.Grid(0) && ms > preview * 1.07f;
+    const bool adjusted = grid==frozen.Grid(selected) && grid != frozen.Raw(selected);
+    Mark hint=Mark::None;
+    if(st.model.KnownMulti())
+        for(unsigned i=0;i<full;++i)
+            if(grid==frozen.Grid(i) && Hint(frozen,i)!=Mark::None) hint=Hint(frozen,i);
     const char* suffix = floor ? "   Minimum size" : hint == Mark::Fidelity ? "   Fidelity" :
                          hint == Mark::Speed ? "   Efficient" : "";
-    ImGui::TextDisabled("%s %ux%u   %.2f ms%s%s", dragging ? "Estimate" : st.haveTiming ? "Locked" : "Settling",
+    ImGui::TextDisabled("%s %ux%u   %.2f ms%s%s", dragging ? "Estimate" : busy ? "Current" : st.haveTiming ? "Locked" : "Settling",
                         grid.w,grid.h,double(ms),suffix,adjusted ? "   Adjusted" : "");
+    if(dragging || !d.budgetAuto) return;
+    if(!supported) ImGui::TextDisabled("Scene test unavailable. Using cost estimate.");
+    else if(phase==Phase::Waiting) ImGui::TextDisabled("Waiting for stable NR settings...");
+    else if(phase==Phase::Testing) ImGui::TextDisabled("Comparing frozen scene   %u / %u",st.focus.done,st.focus.count);
+    else if(phase==Phase::Locked) ImGui::TextDisabled("Scene calibrated   %.2f ms estimated",double(st.focus.projected));
+    else if(phase==Phase::NoFit) ImGui::TextDisabled("Over budget. Fastest tested size locked.");
+    else if(phase==Phase::NoScene) ImGui::TextDisabled("Too little detail. Using cost estimate.");
+    else if(phase==Phase::NoMemory) ImGui::TextDisabled("Low VRAM headroom. Using cost estimate.");
+    else if(phase==Phase::Failed) ImGui::TextDisabled("Scene test unavailable. Using cost estimate.");
 }
 
 bool ModelPage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
@@ -1171,6 +1201,7 @@ bool ModelPage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
         d.materialMask = def.materialMask;
         d.secondPass = def.secondPass;
         d.budgetMs = def.budgetMs;
+        d.budgetAuto = def.budgetAuto;
         d.preFG = def.preFG;
         d.passDetail = def.passDetail;
         d.passLight = def.passLight;

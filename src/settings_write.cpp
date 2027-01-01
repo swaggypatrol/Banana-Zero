@@ -195,6 +195,7 @@ Plan MakePlan(const Settings& s)
     AddFloat(&plan, "SkyStructure", s.skyStructure, d.skyStructure);
     Omit(&plan, "ShowSky");
     AddFloat(&plan, "NRBudgetMs", s.budgetMs, d.budgetMs);
+    AddBool(&plan, "NRBudgetAuto", s.budgetAuto, d.budgetAuto);
     AddFloat(&plan, "ModelScale", s.modelScale, d.modelScale);
     return plan;
 }

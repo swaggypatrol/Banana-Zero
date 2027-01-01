@@ -30,6 +30,8 @@
 // the preview; the menu holds it only to copy that out.
 
 #include "nr_dx12.h"
+#include "nr_focus.h"
+#include <dxgi1_6.h>
 
 #include <atomic>
 #include <algorithm>
@@ -81,9 +83,9 @@ constexpr unsigned kUav1 = kSrvs + 1;
 constexpr unsigned kUav2 = kSrvs + 2;
 constexpr unsigned kTable = kSrvs + 3;
 #ifdef BZ_CAPTURE
-constexpr unsigned kTablesPerFrame = 21;
+constexpr unsigned kTablesPerFrame = 24;
 #else
-constexpr unsigned kTablesPerFrame = 18;
+constexpr unsigned kTablesPerFrame = 21;
 #endif      // last table reserved for late guide alignment
 constexpr unsigned kDescriptorsPerFrame = kTable * kTablesPerFrame + AD_DESCRIPTORS;
 constexpr uint64_t kEvaluatesBetweenCreates = 30; // the driver's feature slots
@@ -106,8 +108,7 @@ constexpr double kPreviewHold = 0.5;          // seconds the preview is kept aft
 // The log's statistics come when they are due, apart from these.
 constexpr double kPreviewSeconds = 1.0 / 30.0;
 constexpr double kPanelStatsSeconds = 0.1;
-constexpr unsigned kTimestamps = 4;           // per frame: the pass begins, the model begins, the model ends, the
-                                              // pass ends
+constexpr unsigned kTimestamps = 5;           // start, P1 start/end, end of both models, end of composite
 constexpr unsigned kTimingSamples = 16;       // the menu and the log get the median of the last this many
 constexpr uint64_t kModelSizeSettle = 60;     // frames a new model size holds before it is logged (ModelScale)
 static_assert(kNrPreviewBins == NR_HIST_BINS && kNrPreviewEvMin == NR_HIST_EV_MIN &&
@@ -521,6 +522,7 @@ struct Nr
     bool timingFailed = false;
     float passSamples[kTimingSamples] = {};
     float modelSamples[kTimingSamples] = {};
+    float extraSamples[kTimingSamples] = {};
     unsigned samples = 0;       // how many of them hold a measurement
     unsigned nextSample = 0;
     float passMs = 0.0f;        // their medians
@@ -1300,9 +1302,11 @@ void DropFit()
     g_nr.raw = {};
 }
 
+void CancelFocus();
 // Both features and their shared textures, for a new frame size or an uncached rebuild.
 void ParkCurrent()
 {
+    CancelFocus();
     ID3D12Resource* const resources[2] = { g_nr.proxy.resource, g_nr.modelOutput.resource };
     Park(g_nr.handle, resources, 2);
     g_nr.handle = nullptr;
@@ -1836,7 +1840,7 @@ bool EnsureTiming(ID3D12GraphicsCommandList* list)
     }
     D3D12_QUERY_HEAP_DESC heap = {};
     heap.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-    heap.Count = kRing * (kTimestamps+2);
+    heap.Count = kRing * (kTimestamps+2) + 3; // one independent replay in flight
     const HRESULT hr = g_nr.device->CreateQueryHeap(&heap, IID_PPV_ARGS(&g_nr.queries));
     if (FAILED(hr))
     {
@@ -1879,12 +1883,13 @@ void CollectTiming(unsigned slot)
     g_nr.timed[slot] = false;
     uint64_t t[kTimestamps];
     memcpy(t, g_nr.timingReadback.mapped + uint64_t(slot) * kTimestamps * 8, sizeof t);
-    if (t[0] <= g_nr.lastTick || t[1] < t[0] || t[2] < t[1] || t[3] < t[2])
+    if (t[0] <= g_nr.lastTick || t[1] < t[0] || t[2] < t[1] || t[3] < t[2] || t[4] < t[3])
         return;
-    const double pass = double(t[3] - t[0]) / g_nr.ticksPerMs;
+    const double pass = double(t[4] - t[0]) / g_nr.ticksPerMs;
     if (pass > 1000.0)
         return;
-    g_nr.lastTick = t[3];
+    g_nr.lastTick = t[4];
+    g_nr.extraSamples[g_nr.nextSample] = float(double((t[1]-t[0])+(t[4]-t[3])) / g_nr.ticksPerMs);
     g_nr.passSamples[g_nr.nextSample] = float(pass);
     g_nr.modelSamples[g_nr.nextSample] = float(double(t[2] - t[1]) / g_nr.ticksPerMs);
     g_nr.nextSample = (g_nr.nextSample + 1) % kTimingSamples;
@@ -2304,6 +2309,7 @@ struct UIWork
 };
 #include "material.inl"
 #include "second_pass.inl"
+#include "focus.inl"
 #include "prefg_slots.inl"
 #include "comparison.inl"
 void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, unsigned feature, bool previewing,
@@ -2358,7 +2364,11 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         list->EndQuery(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps);
     }
     const auto prior = budget.locked;
-    const bool measured = budget.Update(s.budgetMs, lastTick != g_nr.lastTick, g_nr.passMs);
+    const float previous = budget.applied;
+    const bool measured = budget.Update(s.budgetMs, lastTick != g_nr.lastTick, g_nr.passMs, true);
+    if (budget.profile.tier==NrBudget::full && budget.good==0 && g_nr.samples==kTimingSamples)
+        budget.nativeExtras=Median(g_nr.extraSamples,g_nr.samples);
+    FocusControl(s,previous);
     if (measured && s.budgetMs > 0)
         Log("NR budget measured: %ux%u UI=%u passes=%u total=%.3f ms first=%.3f ms",
             prior.w, prior.h, unsigned(ui != nullptr),
@@ -2367,7 +2377,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     if (prior != budget.locked)
     {
         const auto raw = budget.profile.Raw(budget.profile.tier);
-        if (raw != budget.locked)
+        if (raw != budget.locked && budget.locked == budget.profile.Grid(budget.profile.tier))
             Log("NR budget: avoiding measured outlier %ux%u, using %ux%u (preset %u)",
                 raw.w,raw.h,modelWidth,modelHeight,budget.profile.testedPreset);
         Log("NR budget %.2f ms: %ux%u -> %ux%u (prior median %.3f ms)", double(s.budgetMs),
@@ -2777,11 +2787,15 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     list->ResourceBarrier(count, barriers);
     const bool layered=delivered && runTwo &&
         SecondRun(list,f,s,ui,constants,base,reset!=0,skyMask,frameIndex);
+    if (timing)
+        list->EndQuery(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps + 3);
     if (scaled && delivered && runTwo && !layered)
     {
         g_nr.budgetRejected |= 1u << mode;
         Log("NR budget: second pass rejected the subrect, retrying at full size");
     }
+    if (delivered && focus.status.phase==NrBudget::Phase::Waiting)
+        FocusCapture(list,base,f,s,constants,frameView,exposureV,depth,sky ? &control : nullptr,skyMask,layered);
     if (fit)
     {
         Dispatch(list, g_nr.fitPipeline, fitTable, constants, modelX, modelY);
@@ -3050,11 +3064,13 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     list->ResourceBarrier(count, barriers);
     if (timing)
     {
-        list->EndQuery(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps + 3);
+        list->EndQuery(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps + 4);
         list->ResolveQueryData(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps, kTimestamps,
                                g_nr.timingReadback.resource, uint64_t(timingSlot) * kTimestamps * 8);
-        g_nr.timed[timingSlot] = delivered && (!runTwo || layered);
+        g_nr.timed[timingSlot] = delivered && (!runTwo || layered) && !focus.capturedNow;
     }
+    if (delivered && focus.status.phase==NrBudget::Phase::Testing)
+        FocusReplay(list,base);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -3632,6 +3648,7 @@ void PublishStatus(const Evaluation& current, unsigned feature, Skip skip)
     g_status.evaluatesSeen = g_nr.evaluatesSeen;
     g_status.sinceCreate = g_nr.evaluatesSeen - g_nr.createdAt;
     g_status.budget = g_nr.budget.profile;
+    g_status.focus = focus.status;
     g_status.modelWidth = g_nr.modelWidth;
     g_status.modelHeight = g_nr.modelHeight;
     g_status.adaptive = live && g_nr.stability && !g_status.off && g_status.haveFeature;
@@ -4001,6 +4018,7 @@ unsigned ReleaseEverything()
     observers.Clear();
     unsigned released = 0;
     Log("Pass2 totals: %llu successful evaluations, errors=%u",second.calls,second.errors);
+    CancelFocus();
     RetireSecond();
     CloseFG();
     CloseComparisons();
@@ -4051,6 +4069,9 @@ void ReleaseBuffers()
     DropBuffer(&g_nr.statsReadback);
     DropBuffer(&layerMeter.samples);
     DropBuffer(&layerMeter.read);
+    DropBuffer(&focus.samples);
+    DropBuffer(&focus.read);
+    focus={};
     layerMeter={};
     DropBuffer(&g_nr.timingReadback);
     DropBuffer(&pair.trial.read);

@@ -69,7 +69,11 @@ to cover the acquisition timeout and fade. The capture checks the lock log.
   and opaque pixels. Compare then uses the displayed buffers before and after NR.
   Frame generation and game-specific RR material tags are outside this fixture.
 - --two defaults to second-pass detail only. --light-gain controls broad light.
-  --ms is a soft total NR target. Inspect nr.log for tier changes and actual times.
+  --ms is a soft total NR target. With an intermediate target, the tested
+  HT and FP8 models compare a frozen warmup view before locking. The
+  --fixed-grid option skips the comparison. For paired captures, give both
+  runs the same --warmup (200 for one pass or 340 for two). Inspect nr.log
+  for NR focus scores, predicted cost, the final grid and live GPU timings.
   The camera rig is deterministic. Neural output may vary slightly across runs.
 - The scanned face uses approximate channel-dependent diffuse wrap, spatially
   smoothed normals for diffuse light, a local ear transmission term and the

@@ -709,12 +709,80 @@ float4 DumpProxy(uint2 id, bool linearHdr)
 // 256 distributed points this frame before applying any change, on the GPU.
 #include "material.hlsli"
 #include "nr_layers.hlsli"
+
+// One thread per 4x4 focus site. Reference and preceding outputs stay on
+// the GPU. Only per-site errors leave it, never colour samples. Identical
+// coordinates across all candidates, irrespective of the model subrect.
+float3 FocusRead(uint address)
+{
+    const uint v = gDump.Load(address);
+    return float3(v & 1023, (v>>10) & 1023, (v>>20) & 1023) / 1023.0;
+}
+void MeasureFocus(uint2 id)
+{
+    const uint2 grid=uint2(NR_FOCUS_COLS,NR_FOCUS_ROWS);
+    if (any(id>=grid)) return;
+    const uint i=id.y*grid.x+id.x;
+    const uint2 size=uint2(g.width,g.height);
+    const uint2 a=id*size/grid, b=(id+1)*size/grid;
+    // Desynchronise sampling from periodic fence/grass textures.
+    uint hash=(i+1)*0x9e3779b9u;
+    hash=(hash^(hash>>16))*0x85ebca6bu;
+    const uint2 top=a+uint2(hash>>16,hash & 65535u)%(b-a-3);
+    float4 sum=0;
+    float2 left=0, above[4];
+    bool valid=true;
+    [loop] for (uint n=0; n<16; ++n)
+    {
+        const uint2 q=top+uint2(n&3,n>>2);
+        const float3 original=gFrame.Load(int3(q,0)).rgb;
+        float3 output;
+        [branch] if (Scaled()) output=BudgetOutput(q,original);
+        else {
+            output=gModel.Load(int3(q,0)).rgb;
+            if(g.reserved & NR_COMBINE_LAYERS) output=ApplyLayers(q,output,false);
+        }
+        const uint address=(i*16+n)*4;
+        const uint prev=address+NR_FOCUS_SCORES/2;
+        valid=valid && all(isfinite(output));
+        const uint3 bits=uint3(round(saturate(output)*1023));
+        const uint packed=bits.x | (bits.y<<10) | (bits.z<<20);
+        if (g.part==1) { gDump.Store(prev,packed); continue; }
+        output=float3(bits)/1023.0;
+        float3 delta=0;
+        if(g.part==0) gDump.Store(address,packed);
+        else delta=output-FocusRead(address);
+        sum.x+=dot(abs(delta),float3(1,1,1));
+        sum.z+=dot(abs(output-FocusRead(prev)),float3(1,1,1));
+        const float2 y=float2(dot(delta,kLuma),dot(original,kLuma));
+        if(n&3) sum.yw+=abs(y-left);
+        if(n>=4) sum.yw+=abs(y-above[n&3]);
+        left=above[n&3]=y;
+    }
+    if(g.part!=1) {
+        if(!valid) sum.x=-1;
+        gDump.Store4(NR_FOCUS_SCORES+i*16,asuint(sum/float4(48,24,48,24)));
+        if(!i) gDump.Store(NR_FOCUS_SCORES+NR_FOCUS_POINTS*16,g.frame);
+    }
+}
 groupshared uint2 uiMatches[64];
 [numthreads(8, 8, 1)]
 void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex)
 {
     const uint2 base = uint2(g.baseX, g.baseY);
     const bool linearHdr = (g.flags & NR_FLAG_LINEAR_HDR) != 0;
+    if (g.mode == NR_MODE_FOCUS) {
+        if (g.part==3) {
+            if(id.x<g.width && id.y<g.height)
+                gTarget[id.xy]=float4(BudgetOutput(id.xy,gFrame.Load(int3(id.xy,0)).rgb),1);
+        }
+        else MeasureFocus(id.xy);
+        return;
+    }
+    if (g.mode == NR_MODE_STILL) {
+        if(id.x<g.width && id.y<g.height) gTarget[id.xy]=0;
+        return;
+    }
     if (g.mode == NR_MODE_LAYER_SAMPLE) { SampleLayers(id.xy); return; }
     if (g.mode == NR_MODE_LAYERS) { ExtractLayers(id.xy,local.xy,lane); return; }
     if (g.mode == NR_MODE_UNCOVER)
