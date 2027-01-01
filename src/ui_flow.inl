@@ -122,8 +122,14 @@ void UICollect()
     }
     constexpr unsigned n=UiPixels::patches*UiPixels::edge*UiPixels::edge;
     const bool enough=k.zero>=n/4 && k.busyTiles>=UiPixels::patches/3;
-    const bool consistent=!k.bad && k.clean*100>=k.zero*99;
+    const bool consistent=UiPixels::Consistent(k,u.ready);
     const bool informative=enough && k.bright>k.dark+40 && (k.inside>=24 || k.middle>=64);
+    if (consistent && k.clean*100<k.zero*99)
+    {
+        // Recheck a marginal pair sooner, without re-routing through RR.
+        u.nextSample=direct.serial+30;
+        Log("UI local guard: serial=%u clear=%u mismatch=%u",t.seq,k.zero,k.zero-k.clean);
+    }
     if(!consistent || (!enough && !u.ready))
     {
         UIInvalidate("Scene and UI pixels disagree");

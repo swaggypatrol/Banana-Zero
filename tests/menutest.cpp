@@ -1463,7 +1463,7 @@ void TestModelPageFirstRun()
     g_fakeStatus.budget.block = NrBudget::Block::None;
     g_fakeStatus.budget.width = 3840;
     g_fakeStatus.budget.height = 2160;
-    g_fakeStatus.budget.costs[NrBudget::full] = 7.f;
+    g_fakeStatus.budget.nativeMs = 7.f;
     g_fakeStatus.budget.fixed = .3f;
     Frame();
     Check(Click("TimeBudget") && SettingsCurrent().budgetMs == 7.f, "budget: starts at measured native cost");

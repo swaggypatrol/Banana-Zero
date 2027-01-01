@@ -21,17 +21,24 @@ The estimator reads the matching model subrect while retaining full-frame depth 
 coordinates for exposure stabilization. Match game range uses the same reconstruction as
 the final output. A new size clears model history. Expect some transient change on a switch.
 
-The controller uses a 16-sample median and learns the fixed part of the GPU cost from
-different input areas. Sizes use 8-pixel tiles between half and full dimensions. A new
-size gets six windows to settle. Three windows over 107% of target can lower it. Six
-windows below 89% can raise it if a larger tier fits with headroom. Manual changes
-and turning the control off bypass this automatic cooldown. Budget is a soft target.
+The budget selects a fixed size. While the control is off the full-size GPU
+median refreshes every 16 valid samples. Enabling the budget freezes that
+reference and the slider marks. The estimate reserves 30% for fixed costs at
+six megapixels and above, 46% below that. It scales the remainder by pixel area.
+Sizes use 8-pixel tiles between half and full dimensions.
+
+Releasing the slider or entering a target chooses a size once. **Locked** shows
+that size and the live GPU cost. Actual cost can exceed the target. Sustained
+load, clock changes, temporarily missing samples and a verified UI route falling
+back to SR/RR no longer resize the model. Turn the budget off to restore full
+size and refresh the reference. The INI stores the target in milliseconds, so
+a new session, preset, resolution, feature or pass count can select a new size.
 
 ## Native UI and Pass 2
 
 The target covers both evaluations together, including UI packing, scene recovery,
 detail and light separation, and full-size composition. Both passes use the same
-model size. Changing the UI route or pass count starts a new full-size calibration.
+model size. A UI route transition discards pending timestamps and keeps the locked grid.
 The controller keeps the selected preset, pass count, UI route and exposure controls.
 
 With verified Native UI, the model receives area-averaged coverage and display color
@@ -44,9 +51,9 @@ The second evaluation uses the recovered scene without another UI correction.
 Detail and light gains apply to the model taps before reconstruction, so zero
 light gain still selects detail alone. A size change resets both histories.
 The magnetic marks come from the single-pass reference below. Their time positions
-adapt to the current route and cost. Their quality ranking may differ in two passes.
+follow the frozen calibration. Their quality ranking may differ in two passes.
 
-Unverified models, missing timing, small outputs or a rejected subrect fall back to
+Unverified models, unavailable timing hardware, small outputs or a rejected subrect fall back to
 full size. Scaled Native UI also needs FP16 typed UAV loads. A rejected subrect
 disables scaling for that UI and pass combination until the feature is rebuilt.
 
@@ -74,3 +81,25 @@ does not establish universal optimal ratios, temporal stability or a causal mech
 Only these exact output dimensions and model build get marks. Their positions use local
 cost estimates. A mark is hidden if a larger tier already fits at that cost. Other
 supported sizes still use the controller without speculative marks.
+
+## Display verification
+
+Acquisition still needs three qualifying samples with at least 99% agreement
+in the uncovered scene. After verification, a small local discrepancy can
+retain the route if 98% of the clear samples match, mean absolute channel-peak
+error is at most 0.001 and at least 90% of the sampled tiles agree. Recheck
+such a frame sooner. Invalid samples and broken output invariants still fail.
+
+A separate 64 by 64 GPU check runs each frame. Clear pixels fade to the
+original backbuffer between 0.001 and 0.005 disagreement. The whole frame
+fades only as the mismatch rate goes from 2% to 4%. A missing or invalid
+mask, insufficient clear samples and gross mismatches still bypass NR.
+The same weights protect the pre-FG scene and the display.
+
+For a repeatable stress test, run nrhost with BZ_REAL_SL=1,
+BZ_TEST_DISPLAY=hdr10 and BZ_UI_TEST=stripe. Capture frames 80 to 85 of
+a stationary scene. A bright untagged rectangle covering 3/256 of the screen
+appears every other frame. Compare the lower half of the raw displayed frame
+(2) against its unmodified backbuffer (1). The rectangle must stay identical
+and the remainder must retain NR on all six frames. BZ_UI_TEST=cut instead
+replaces the entire frame at index 39 and must trigger full bypass.

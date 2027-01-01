@@ -356,6 +356,14 @@ float4 hud(float4 p:SV_Position):SV_Target {return float4(0.25,0.5,0.75,p.x<128?
         g.list->RSSetScissorRects(1,&rect);
         g.list->SetPipelineState(ui);
         g.list->DrawInstanced(3,1,0,0);
+        // A small, untagged display-only reflection on alternating frames.
+        // Its 3/256 legacy probes used to turn off NR across the entire image.
+        if (mask && coverage=="stripe" && n>=80 && (n&1))
+        {
+            const FLOAT gleam[]={.58f,.55f,.51f,1};
+            const D3D12_RECT patch={LONG(6*w/16),LONG(4*h/16),LONG(9*w/16),LONG(5*h/16)};
+            g.list->ClearRenderTargetView(r,gleam,1,&patch);
+        }
         if(mask && ((coverage=="cut" && n==39) || coverage=="bad"))
         {
             const FLOAT bar[]={.1f,.3f,.2f,1};

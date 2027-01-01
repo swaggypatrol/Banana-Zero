@@ -978,18 +978,18 @@ void BudgetRow(Settings& d, const NrStatusState& st, bool have, bool& commit)
         live.block == Block::Rejected ? "Model rejected scaling." :
         live.block == Block::Model ? "Unverified model subrect support." :
         live.block == Block::Size ? "Input too small to scale." :
-        !have || !st.haveFeature || st.off || live.block != Block::None || !live.costs[full] ?
+        !have || !st.haveFeature || st.off || live.block != Block::None || !live.nativeMs ?
             "Waiting for GPU timing." : nullptr;
     bool enabled = d.budgetMs > 0;
     ImGui::BeginDisabled(why && !enabled);
     if (Bool("TimeBudget", "NR time budget", &enabled, false))
     {
-        d.budgetMs = enabled ? std::clamp(std::ceil(live.costs[full]*100.f)*.01f,.1f,maxMs) : 0.f;
+        d.budgetMs = enabled ? std::clamp(std::ceil(live.nativeMs*100.f)*.01f,.1f,maxMs) : 0.f;
         commit = true;
     }
     ImGui::EndDisabled();
-    Explain("Total NR cost per real frame, including both passes and UI correction.\n"
-            "Both passes use the same size. HUD stays full size. Off restores native.");
+    Explain("Set an estimated cost for both passes and UI correction. Size locks on release.\n"
+            "Live cost can vary. Turn off to restore native size and refresh calibration.");
     if (why)
     {
         ImGui::SameLine();
@@ -1005,7 +1005,7 @@ void BudgetRow(Settings& d, const NrStatusState& st, bool have, bool& commit)
     {
         frozen = live;
         preview = d.budgetMs;
-        top = std::clamp(std::ceil(std::fmax(preview, live.costs[full] * 1.15f)), 1.f, maxMs);
+        top = std::clamp(std::ceil(std::fmax(preview, live.nativeMs * 1.15f)), 1.f, maxMs);
         dragging = false;
     }
     const auto state = Notches("NRBudgetMs", "Target cost", &preview, .1f, top, int(top*100.f)-9,
@@ -1019,7 +1019,7 @@ void BudgetRow(Settings& d, const NrStatusState& st, bool have, bool& commit)
     }
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
         ImGui::SetTooltip("Single-pass samples: gold = closer to native, blue = efficient size.\n"
-                          "Estimated times. Shift skips snapping. Release to apply.\n"
+                          "Fixed size after release. Shift skips snapping. Running time may vary.\n"
                           "Click the number for exact entry. Right-click turns the budget off.\n"
                           "Example at 120 FPS before NR, GPU-bound without FG: about %.0f FPS.",
                           1000.0 / (1000.0 / 120.0 + double(preview)));
@@ -1029,7 +1029,7 @@ void BudgetRow(Settings& d, const NrStatusState& st, bool have, bool& commit)
     const Mark hint = st.model.KnownMulti() ? Hint(frozen,selected) : Mark::None;
     const char* suffix = floor ? "   Minimum size" : hint == Mark::Fidelity ? "   Fidelity" :
                          hint == Mark::Speed ? "   Efficient" : "";
-    ImGui::TextDisabled("%s %ux%u   %.2f ms%s", dragging ? "Estimate" : st.haveTiming ? "Running" : "Settling",
+    ImGui::TextDisabled("%s %ux%u   %.2f ms%s", dragging ? "Estimate" : st.haveTiming ? "Locked" : "Settling",
                         Side(frozen.width,selected),Side(frozen.height,selected),double(ms),
                         suffix);
 }

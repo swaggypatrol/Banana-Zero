@@ -732,14 +732,16 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
     if (g.mode == NR_MODE_UI_CHECK)
     {
         uint2 valid = 0;
-        [unroll] for (uint i=0; i<4; ++i)
+        // 64x64 stratified taps in the same workgroup. Three isolated
+        // outliers used to switch the entire frame (and pre-FG) off.
+        [loop] for (uint i=0; i<64; ++i)
         {
-            uint2 xy = local.xy*2 + uint2(i&1, i>>1);
-            int3 uv = int3((2*xy+1)*uint2(g.width,g.height)/32,0);
+            uint2 xy = local.xy + 8 * uint2(i&7, i>>3);
+            int3 uv = int3((2*xy+1)*uint2(g.width,g.height)/128,0);
             float4 mask = gModel.Load(uv);
             float a = (g.flags & NR_FLAG_UI_RED) ? mask.r : mask.a;
             float3 delta = abs(gProxy.Load(uv).rgb - gFrame.Load(uv).rgb);
-            if (!isfinite(a) || a<0 || a>1 || !all(isfinite(delta))) valid.y += 256;
+            if (!isfinite(a) || a<0 || a>1 || !all(isfinite(delta))) valid.y += 4096;
             else if (a<=0.001)
             {
                 ++valid.x;
@@ -753,7 +755,12 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
             if (lane<step) uiMatches[lane] += uiMatches[lane+step];
         }
         if (lane==0)
-            gTarget[uint2(0,0)] = (uiMatches[0].x>=64 && uiMatches[0].y*100<=uiMatches[0].x) ? 1.0 : 0.0;
+        {
+            uint2 count=uiMatches[0];
+            float miss=float(count.y)/max(1u,count.x);
+            float confidence=count.x>=1024 ? 1.0-smoothstep(.02,.04,miss) : 0.0;
+            gTarget[uint2(0,0)]=confidence;
+        }
         return;
     }
     // Uniform branch, before all per-thread bounds checks, including the split divider.
@@ -942,16 +949,24 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
     float4 result = frame;
     // DLSS on the left, NR on the right. The divider is dark on one side and white on the other.
     const bool left = g.splitX != 0 && id.x < g.splitX;
+    float agreement=1.0;
     if (withUI)
     {
         // A split or unmodified pixel must always come from the real game image.
         // Refuse untagged UI, opaque edges, out-of-range colours and bright UI.
-        bool unmatched = ui.a <= 0.001 && Max3(abs(back.rgb-rawFrame.rgb)) > 0.005;
+        agreement = gSlope.Load(int3(0,0,0)).r;
+        if (ui.a <= 0.001)
+        {
+            // Keep the hard protection boundary. Ease the NR contribution
+            // out before reaching it, so one PQ code cannot flip a highlight.
+            float difference = Max3(abs(back.rgb-rawFrame.rgb));
+            agreement *= 1.0-smoothstep(.001,.005,difference);
+        }
         // Uncovered scene light already fades back to the original peak
         // through LateResult. Only covered bright pixels need a UI bypass.
         bool hot = ((g.flags & NR_FLAG_LATE_PQ) && max(Max3(back.rgb),Max3(rawFrame.rgb)) >= 669.5/1023.0) ||
                    ((g.flags & NR_FLAG_LATE_SCRGB) && max(Max3(back.rgb),Max3(rawFrame.rgb)) >= 406.0/80.0);
-        if (gSlope.Load(int3(0,0,0)).r < 0.5 || unmatched || visible <= 0.01 || (hot && (measuring || ui.a > 0.001)) || !all(isfinite(back)) || !all(isfinite(frame)) ||
+        if (!(agreement>0) || visible <= 0.01 || (hot && (measuring || ui.a > 0.001)) || !all(isfinite(back)) || !all(isfinite(frame)) ||
             (left && id.x + 2 < g.splitX))
         {
             if (!measuring) gTarget[pos] = back;
@@ -1081,6 +1096,10 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         }
     }
 
+    // Fade the scene correction before both range metering and composition.
+    // The HUD-less pre-FG copy and backbuffer must receive the same change.
+    if (withUI && write && agreement<1)
+        result.rgb=lerp((g.flags & NR_FLAG_LATE_HDR)?max(frame.rgb,0.0):frame.rgb,result.rgb,agreement);
     if (measuring)
     {
         // Exclude even semi-transparent tagged UI. HDR display paths also leave

@@ -49,8 +49,12 @@ float WideContrast(int2 q, int2 end, float3 c, int radius)
 
 float WideTexture(uint2 p)
 {
-    int2 q=int2(p), end=int2(g.width,g.height)-1;
-    int radius=clamp(int((g.height+540)/1080),1,3);
+    // gProxy is only valid inside the current NR input, even though its
+    // allocation stays display-sized across subrect changes.
+    uint2 size=Scaled()?uint2(g.modelWidth,g.modelHeight):uint2(g.width,g.height);
+    int2 end=int2(size)-1;
+    int2 q=Scaled()?min(int2((float2(p)+.5)*float2(size)/float2(g.width,g.height)),end):int2(p);
+    int radius=clamp(int((size.y+540)/1080),1,3);
     float3 c=gProxy[q].rgb;
     float contrast=WideContrast(q,end,c,1);
     if (radius>1) contrast=max(contrast,WideContrast(q,end,c,radius));

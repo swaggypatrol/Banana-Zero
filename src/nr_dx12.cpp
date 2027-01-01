@@ -2356,12 +2356,11 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         list->EndQuery(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps);
     }
     const unsigned prior = budget.profile.tier;
-    const bool firstSample = s.budgetMs > 0 && !budget.profile.costs[prior];
-    budget.Update(s.detailStrength > 0 ? s.budgetMs : 0.f, lastTick != g_nr.lastTick, g_nr.passMs);
-    if (firstSample && budget.profile.costs[prior] > 0)
+    const bool measured = budget.Update(s.budgetMs, lastTick != g_nr.lastTick, g_nr.passMs);
+    if (measured && s.budgetMs > 0)
         Log("NR budget measured: %ux%u UI=%u passes=%u total=%.3f ms first=%.3f ms",
             NrBudget::Side(f.width,prior), NrBudget::Side(f.height,prior), unsigned(ui != nullptr),
-            second.active ? 2u : 1u, double(budget.profile.costs[prior]), double(g_nr.modelMs));
+            second.active ? 2u : 1u, double(g_nr.passMs), double(g_nr.modelMs));
     const unsigned tier = budget.profile.tier;
     if (prior != tier)
     {

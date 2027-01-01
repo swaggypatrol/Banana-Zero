@@ -65,6 +65,16 @@ struct Metrics
     unsigned changed{},alphaError{},protectedUI{},protectedMid{},peaks{},peakErrors{},solid{},solidErrors{};
     double diff{},uiDiff{};
 };
+// Keep acquisition strict. Once paired, a small local overlay can cover
+// a few more clear samples. Only tolerate it with strong spatial agreement,
+// low mean error and valid values. The shader still gates individual pixels.
+inline bool Consistent(const Metrics& k, bool established)
+{
+    if (k.bad || k.clean>k.zero) return false;
+    if (k.clean*100>=k.zero*99) return true;
+    return established && k.zero>=patches*edge*edge/4 && k.busyTiles>=patches*9/10 &&
+           k.clean*100>=k.zero*98 && k.diff<=.001*k.zero;
+}
 inline Metrics Measure(const uint8_t* buf,DXGI_FORMAT scene,DXGI_FORMAT mask,bool red, bool after,bool flip=false)
 {
     Metrics k{};

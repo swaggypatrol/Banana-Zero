@@ -4274,6 +4274,53 @@ void TestRangeUI()
                 Decode(kHalf,two.data()+offset).r<=Decode(kHalf,single.data()+offset).r)) ++errors;
     }
     Check(!errors,"scaled UI: P2 affects visible pixels, HUD and pre-FG scene stay separate (%u errors)",errors);
+    // Keep the UI confirmation gate on real shader code. A small untagged
+    // overlay, a widespread mismatch and an invalid alpha have different risks.
+    auto* hudless=MakeTexture(kHalf.dxgi,w,h,srv);
+    Upload(hudless,s.bytes,8,srv);
+    auto inspect=Table({back,kHalf.dxgi},{mask,kHalf.dxgi},{hudless,kHalf.dxgi},{},{ok,kHalf.dxgi});
+    c.mode=NR_MODE_UI_CHECK;
+    Barrier(ok,srv,uav);
+    auto gate=[&](unsigned rows, bool invalid=false) {
+        std::vector<Pixel> colors(n,Pixel{.42f,.42f,.42f,1});
+        for(unsigned i=0;i<rows*w;++i) colors[i].r=.78f;
+        Upload(back,Encode(colors),8,srv);
+        Upload(mask,Encode(std::vector<Pixel>(n,Pixel{invalid?2.f:0.f,0,0,0})),8,srv);
+        Dispatch(g.nr,inspect,c,1,1);
+        return Decode(kHalf,Read(ok,8,uav).data()).r;
+    };
+    const float base=gate(0),localPatch=gate(2),soft=gate(4),large=gate(8),invalid=gate(0,true);
+    Check(base==1 && localPatch==1 && soft>0 && soft<1 && large==0 && invalid==0,
+          "native UI: small reflection stays local, broad mismatch and invalid masks bypass (%.3f %.3f %.3f %.3f %.3f)",
+          double(base),double(localPatch),double(soft),double(large),double(invalid));
+    gate(0);
+    Barrier(ok,uav,srv);
+    // Read() recycled the previous command list's descriptor tables.
+    draw=Table({},{clean,kHalf.dxgi},{s.proxy,kHalf.dxgi},{layer,kHalf.dxgi},
+               OutputView(s),buf,bytes,{ok,kHalf.dxgi},{back,kHalf.dxgi},{mask,kHalf.dxgi});
+    WriteTextureUav(draw+kSrvs+2,{companion,kHalf.dxgi});
+    std::vector<Pixel> stepColors(n,Pixel{.42f,.42f,.42f,1});
+    for(unsigned i=0;i<n;++i) stepColors[i].r+=.001f*(i%7);
+    Upload(back,Encode(stepColors),8,srv);
+    Upload(s.output,s.bytes,8,uav);
+    c.mode=NR_MODE_COMPOSITE;
+    c.reserved=NR_SHARE_SCENE;
+    Dispatch(g.nr,draw,c,Groups(w,8),Groups(h,8));
+    const auto ramp=Read(s.output,8,uav);
+    const auto fgRamp=Read(companion,8,uav);
+    float last=10.f;
+    unsigned badRamp=0;
+    for(unsigned j=0;j<7;++j)
+    {
+        const float delta=Decode(kHalf,ramp.data()+j*8).r-stepColors[j].r;
+        const float sharedDelta=Decode(kHalf,fgRamp.data()+j*8).r-.42f;
+        if (delta>last+.001f || std::abs(delta-sharedDelta)>.001f ||
+            (j==0 && delta<.02f) || (j==3 && !(delta>.001f && delta<last-.001f)) ||
+            (j==6 && std::abs(delta)>.001f)) ++badRamp;
+        last=delta;
+    }
+    Check(!badRamp,"native UI: continuous local protection agrees with pre-FG (%u errors)",badRamp);
+    hudless->Release();
     for (auto* resource : { layer, ok, back, mask, ui, companion, buf, clean }) resource->Release();
     Drop(s);
 }

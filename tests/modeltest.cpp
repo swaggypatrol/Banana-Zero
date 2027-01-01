@@ -5,6 +5,7 @@
 
 #include "model_config.h"
 #include "nr_budget.h"
+#include "ui_pixels.h"
 #include "nr_runtime.h"
 #include "nvsdk_ngx_params.h"
 
@@ -124,22 +125,17 @@ void BudgetTests()
     feed(1,7);
     const unsigned start = c.profile.tier;
     Check(start > 0 && start < full && c.profile.Estimate(start) <= 4.01f, "select affordable subrect");
-    feed(128,4);
-    feed(16,8);
-    feed(128,4);
-    Check(c.profile.tier == start, "one expensive window cannot reset history");
-    feed(48,5);
-    Check(c.profile.tier < start, "sustained overrun reduces input size");
-    const unsigned lowered = c.profile.tier;
-    feed(480,2);
-    Check(c.profile.tier > lowered, "sustained headroom restores resolution");
-    feed(16,4,.1f);
-    Check(c.profile.tier == 0, "unattainable target uses minimum");
-    for (int n=0;n<120;++n) c.Update(.1f,false,0);
-    Check(c.profile.tier == full && !c.profile.costs[full], "missing timestamps reset calibration");
-    feed(16,6);
+    const float gold=c.profile.Estimate(8), blue=c.profile.Estimate(6);
+    feed(512,10);
+    feed(512,1);
+    Check(c.profile.tier==start && c.profile.Estimate(8)==gold && c.profile.Estimate(6)==blue,
+          "sustained load shifts neither the texture grid nor the slider detents");
+    c.Update(.1f,false,0);
+    Check(c.profile.tier==0,"committed target applies immediately on the calibrated curve");
+    for (int n=0;n<240;++n) c.Update(.1f,false,0);
+    Check(c.profile.tier == 0 && c.profile.nativeMs==7, "missing samples do not move a locked grid");
     c.Update(0,false,0);
-    Check(c.profile.tier == full, "off immediately restores native resolution");
+    Check(c.profile.tier == full && !c.profile.nativeMs, "off restores native and requests fresh calibration");
     for (Block block : {Block::Timing,Block::TypedLoad,Block::Model,Block::Size,Block::Rejected})
     {
         c.Configure(3840,2160,1,0,block);
@@ -154,23 +150,50 @@ void BudgetTests()
           Side(2560,4)==1704 && Side(1440,4)==960, "measured 1440p detent selects tested subrect");
     Check(Snap(p,mark-.05f,.04f)==mark-.05f, "dragging outside detent is continuous");
     c.Configure(3440,1440,2,0,Block::None);
-    Check(!p.costs[full] && Hint(p,4)==Mark::None && Side(3440,full)==3440, "no invented ultrawide hints");
+    Check(!p.nativeMs && Hint(p,4)==Mark::None && Side(3440,full)==3440, "no invented ultrawide hints");
     feed(16,7);
     c.Configure(3440,1440,1,0,Block::None);
-    Check(!p.costs[full] && p.tier==full, "preset changes invalidate timing");
+    Check(!p.nativeMs && p.tier==full, "preset changes invalidate timing");
     feed(16,7);
-    c.Configure(3440,1440,1,2,Block::None);
-    Check(!p.costs[full] && p.tier==full, "stage changes invalidate timing");
-    for (bool two : {false, true})
-        for (bool ui : {false, true})
-        {
-            const unsigned route = Route(0x08000000u, true, true, Mode(ui,two));
-            Check(c.Configure(3440,1440,1,route,Block::None) && !p.costs[full] && p.tier==full,
-                  "UI and pass changes invalidate the old route's cost");
-            feed(16,7);
-            Check(p.tier < full && !c.Configure(3440,1440,1,route,Block::None),
-                  "each UI and pass combination scales and keeps its own timings");
-        }
+    // Replay the HDR10 -> RR -> HDR10 fallback sequence from a 4K UI trace.
+    for (bool two : {false,true})
+    {
+        const float target=two?7.29f:3.66f;
+        const unsigned late=Route(0x08000000u,true,true,Mode(true,two));
+        const unsigned early=Route(0,true,true,Mode(false,two));
+        Check(c.Configure(3840,2160,2,late,Block::None) && !p.nativeMs && p.tier==full,
+              "pass count and output changes need fresh calibration");
+        feed(16,two?9.243f:4.698f,target);
+        const unsigned before=p.tier;
+        Check(before!=full && c.Configure(3840,2160,2,early,Block::None) && p.tier==before,
+              "UI loss keeps the exact grid on the first fallback frame");
+        feed(90,two?8.866f:4.392f,target);
+        Check(c.Configure(3840,2160,2,late,Block::None) && p.tier==before,
+              "UI restoration has no intermediate full-size frame");
+        feed(240,two?9.047f:4.664f,target);
+        Check(p.tier==before && p.Choose(target)==before,"restored route keeps locked size");
+    }
+    c.Configure(3840,2160,2,Route(0,true,true,Mode(false,true)),Block::None);
+    c.Update(0,false,0);
+    feed(16,8.618f,7.02f);
+    const float reference=p.Estimate(8);
+    feed(320,14.183f,7.02f);
+    feed(320,6.228f,7.02f);
+    Check(p.tier==8 && p.Estimate(8)==reference && Side(p.width,p.tier)==3200,
+          "4K dual 7.02 ms calibration holds the 3200x1800 detent across load changes");
+    UiPixels::Metrics k{};
+    k.zero=89945;k.clean=88965;k.busyTiles=156;k.diff=k.zero*.000346;
+    Check(!UiPixels::Consistent(k,false) && UiPixels::Consistent(k,true),"marginal 4K pair can only sustain a verified route");
+    k.zero=88505;k.clean=87395;k.busyTiles=153;k.diff=k.zero*.000636;
+    Check(UiPixels::Consistent(k,true),"second 4K local discrepancy keeps its pairing");
+    k.bad=1;
+    Check(!UiPixels::Consistent(k,true),"invalid samples fail even after verification");
+    k.bad=0;k.clean=86000;
+    Check(!UiPixels::Consistent(k,true),"larger disagreement rejects the pair");
+    k.clean=87400;k.busyTiles=80;
+    Check(!UiPixels::Consistent(k,true),"insufficient spatial support rejects marginal pairs");
+    k.busyTiles=153;k.diff=k.zero*.002;
+    Check(!UiPixels::Consistent(k,true),"excessive average discrepancy rejects marginal pairs");
 }
 
 int wmain(int argc, wchar_t** argv)
