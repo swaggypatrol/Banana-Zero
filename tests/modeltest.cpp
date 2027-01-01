@@ -5,6 +5,7 @@
 
 #include "model_config.h"
 #include "nr_budget.h"
+#include "nr_layer_calibration.h"
 #include "ui_pixels.h"
 #include "nr_runtime.h"
 #include "nvsdk_ngx_params.h"
@@ -200,6 +201,63 @@ int wmain(int argc, wchar_t** argv)
 {
     RuntimeTests();
     BudgetTests();
+    {
+        using namespace NrLayers;
+        Calibration cal{};
+        uint32_t data[points]{};
+        auto fill=[&](int fine,int broad,bool dc) {
+            for(unsigned i=0;i<points;++i) {
+                const int sign=i%2?1:-1;
+                data[i]=unsigned(256+fine*sign)|(unsigned(256+broad*(dc?1:sign))<<9)|((10+i%25)<<18);
+            }
+        };
+        cal.Accept(data);
+        Check(!cal.count,"pass 2 ignores empty or masked frames");
+        fill(10,100,true);
+        for(auto& v:data) v=(v&0x3ffffu)|(15u<<18);
+        cal.Accept(data);
+        Check(!cal.count,"pass 2 ignores flat loading screens");
+        fill(10,30,false);
+        for(unsigned i=0;i<frames-1;++i) cal.Accept(data);
+        Check(!cal.locked && cal.visibility==0 && cal.model.tone==1,"no partial fit during acquisition");
+        fill(160,190,true);
+        cal.Accept(data);
+        Check(cal.locked && !cal.fallback && cal.model.structure==1 && cal.model.tone==1 && cal.model.intensity==1,
+              "pass 2 median ignores an extreme frame without boosting weak detail");
+        Calibration over{};
+        fill(20,85,true);
+        for(unsigned i=0;i<frames;++i) over.Accept(data);
+        Check(over.model.structure==1 && over.model.tone==.75f,"coherent exposure overshoot limits only lighting");
+        bool smooth=true;
+        for(unsigned i=0;i<56;++i) {
+            const float old=over.visibility;
+            over.Advance();
+            smooth &= old<=over.visibility && over.visibility-old<.032f && (i>=8 || over.visibility==0);
+        }
+        Check(smooth && over.visibility==1,"hidden history warm-up followed by monotone bounded fade");
+        const auto held=over.model;
+        fill(150,200,false);
+        for(unsigned i=0;i<600;++i) { over.Accept(data); over.Advance(); }
+        Check(over.model.tone==held.tone && over.model.structure==held.structure && over.attempts==frames && over.visibility==1,
+              "pass 2 stays locked after a scene change");
+        Calibration detail{};
+        fill(145,20,false);
+        for(unsigned i=0;i<frames;++i) detail.Accept(data);
+        Check(detail.model.structure==.90f && detail.model.tone==1 && detail.model.intensity==1,"strong texture leaves lighting independent");
+        Calibration clipped{};
+        fill(110,120,false);
+        for(unsigned i=0;i<frames;++i) clipped.Accept(data);
+        Check(clipped.model.intensity==.94f && clipped.model.tone==1 && clipped.model.structure==1,
+              "unit-mix clipping damps the second inference without moving either slider");
+        Calibration resets{};
+        for(unsigned i=0;i<240;++i) resets.StartFrame(true);
+        Check(resets.fallback && resets.visibility==1,"constant game resets cannot starve the second pass");
+        Calibration empty{};
+        fill(0,0,false);
+        for(unsigned i=0;i<maxAttempts;++i) empty.Accept(data);
+        Check(empty.fallback && empty.locked && empty.model.tone==1 && empty.model.structure==1,
+              "no useful signal locks unchanged baseline");
+    }
     const ModelCapabilities old { 310, 8, 0, 0 }, fresh { 310, 9, 16, 0 }, unknown { 310, 10, 0, 0 };
     Check(old.Known() && !old.MaskBlend() && old.DefaultPreset() == 1, "310.8 legacy capabilities");
     Check(fresh.Known() && fresh.MaskBlend() && fresh.DefaultPreset() == 2, "310.9 capabilities");

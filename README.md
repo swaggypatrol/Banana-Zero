@@ -216,9 +216,11 @@ If the entire neighbourhood gains 0.10 EV in this representation, e, m and b all
 | Control | Default | Role |
 | --- | --- | --- |
 | SecondPass | Off | Opt in to another inference and history. |
-| PassDetail / PassLight | 1.00 / 0.00 | Keep fine contrast and discard the broad band. |
-| PassTone / PassStructure | 0.70 / 1.10 | Guide the second model evaluation itself. |
-| PassIntensity | 1.00 | Set second-pass model strength. |
+| PassDetail / PassLight | 1.00 / 0.00 | Texture and Lighting. Keep fine contrast and discard the broad band by default. |
+| PassTone / PassStructure | 0.70 / 1.10 | INI baselines for second-pass tone and structure. |
+| PassIntensity | 1.00 | INI baseline for second-pass model strength. |
+
+The menu exposes **Texture** and **Lighting**. During [one-time calibration](GUIDE.md#display-stage-and-second-pass), pass 1 stays visible while the second pass measures its own changes. The result locks for the session per preset. The numerical comparisons below describe the original v0.4.3 measurements.
 
 > **Cost and limits.** Zero broad lighting changes the composite. It does not switch off tone processing inside NVIDIA’s network or eliminate the cost of a second inference.
 

@@ -332,10 +332,24 @@ the verified pre-UI image. Banana-Zero maps depth, motion and any active materia
 It leaves the colour image at its original sampling positions. This is automatic within the selected
 late stage. The [compatibility notes](docs/DLSSNR_COMPATIBILITY.md#lens-alignment) describe the limits.
 
-**Model → Pass 2** is optional. It needs additional GPU time and a second history at full resolution.
-It uses the selected weights again. **Fine detail** controls the extra texture, while **Broad lighting**
-defaults to zero so the first pass controls overall lighting. If pass 2 is unavailable, pass 1 stays active.
-Range matching, its peak guard and manual grading are applied once after the pass mix.
+**Model → Pass 2** adds a second inference with its own history at the selected working resolution.
+**Texture** controls extra fine contrast. **Lighting** controls broader shading and defaults to zero.
+Set both to zero to skip the second inference. Both sliders work after inference.
+Range matching, its peak guard and manual grading run once after the mix. Pass 1 remains
+available if the second inference fails.
+
+At first use, the game shows pass 1 while the second model warms up. A 32 x 18 grid samples
+the extra luminance bands before either slider. The meter rejects near-black and bright samples,
+flat frames and, where the guides exist, sky, covered UI and fast motion. It takes the median of
+nine usable frames. High fine contrast, broad shading or exposure drift, and frequent clipping
+can reduce Structure, Tone and Intensity by at most 10%, 25% and 6% respectively. These are
+conservative limits in the model's working space. If the sample is unreliable, the baseline stays
+in effect. No calibration frame is written to disk.
+
+The second model then gets eight hidden frames and fades in over 48 successful evaluations.
+Calibration stays locked per model preset for this session, including across camera cuts, size
+changes and toggling pass 2. A new session measures again. Existing INI values are starting
+points. The meter never rewrites them or changes the resolution budget.
 
 #### Depth and sky
 
@@ -394,11 +408,11 @@ writes it for you; this is for people who like to open the back panel.
 | `LateNR` | `auto`, `probe` (pin SR/RR), `hdr10`, `scrgb`, `sdr` | `auto` | Pipeline selector on every page |
 | `PreFG` | 1 / 0 | 1 | Pre-FG, when eligible |
 | `SecondPass` | 1 / 0 | 0 | Pass 2 |
-| `PassDetail` | 0 to 1.6 | 1 | Fine detail |
-| `PassLight` | 0 to 1 | 0 | Broad lighting |
-| `PassTone` | 0 to 1.5 | 0.7 | Pass 2 tone |
-| `PassStructure` | 0 to 1.5 | 1.1 | Pass 2 structure |
-| `PassIntensity` | 0 to 1 | 1 | Pass 2 strength |
+| `PassDetail` | 0 to 1.6 | 1 | Texture |
+| `PassLight` | 0 to 1 | 0 | Lighting |
+| `PassTone` | 0 to 1.5 | 0.7 | INI baseline for tone |
+| `PassStructure` | 0 to 1.5 | 1.1 | INI baseline for structure |
+| `PassIntensity` | 0 to 1 | 1 | INI baseline for intensity |
 | `AutoMask` | 1 / 0 | not set (0) | Auto mask |
 | `Preset` | 0 DLL default, 1 HT, 2 CC Small FP8 | not set (0) | Weights. 310.8 always selects HT. On 310.9.16.0, 0 and 2 share the same cached feature |
 | `MaskBlendMode` | `auto`, 0 to 3 | not set (Auto) | Mask blend. 0 sky only, 1 average, 2 keep the lower, 3 keep the higher. Requires model support. |

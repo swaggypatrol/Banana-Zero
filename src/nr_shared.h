@@ -65,6 +65,9 @@
 #define NR_MATCH_RANGE 4u       // composite-only bit in reserved
 #define NR_MODE_SKY 6         // the game's depth -> the control mask: the sky sliders on the sky, 1 elsewhere
 #define NR_MODE_UNCOVER 9 // restore scene RGB from UI-corrected pass one
+#define NR_MODE_LAYER_SAMPLE 16 // sparse calibration of the unweighted second pass
+#define NR_LAYER_COLS 32
+#define NR_LAYER_ROWS 18
 #define NR_MODE_LAYERS 10 // extract only the second model's change
 #define NR_MODE_MAT_VIEW 12 // diagnostic plane, called only in BZ_CAPTURE
 #define NR_MODE_MATERIAL 11 // derive an external ControlMask from validated current-evaluation RR guides

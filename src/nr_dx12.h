@@ -59,6 +59,8 @@ struct NrStatusState
     bool lensAligned{}, paired{}, nativeNR{};
     unsigned materialAvailable{}, materialUsed{}, adaptiveFlags{}, adaptiveFX{};
     bool secondActive{}, secondFailed{}, preFGSeen{}, preFGUsed{};
+    unsigned layerSamples{};
+    bool layerLocked{}, layerFallback{};
     unsigned uiRole{}; // verified SL coverage channel, zero when not using native UICorrection
     const char* stageNote{};
     NrInputs inputs;

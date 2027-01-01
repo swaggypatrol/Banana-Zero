@@ -1104,18 +1104,16 @@ bool ModelPage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
     if (d.secondPass)
     {
         if (st.secondFailed) ImGui::TextDisabled("Unavailable on this input. Using pass 1.");
-        else if (!st.secondActive) ImGui::TextDisabled("Waiting for full resolution and a second history.");
+        else if (!d.passIntensity) ImGui::TextDisabled("PassIntensity is zero in dlssnr.ini.");
+        else if (!d.passDetail && !d.passLight) ImGui::TextDisabled("Both at zero. Pass 2 is idle.");
+        else if (!st.secondActive) ImGui::TextDisabled("Waiting for a second history.");
+        else if (st.layerFallback) ImGui::TextDisabled("Locked at baseline. No reliable sample.");
+        else if (st.layerLocked) ImGui::TextDisabled("Calibration locked for this model.");
+        else ImGui::TextDisabled("Calibrating from stable frames (%u/9)", st.layerSamples);
         ImGui::BeginDisabled(st.secondFailed);
-        commit |= Float("PassDetail", "Fine detail", &d.passDetail, 0, 1.6f, 33, false, def.passDetail, "%.2f");
-        commit |= Float("PassLight", "Broad lighting", &d.passLight, 0, 1, 21, false, def.passLight, "%.2f");
-        Explain("Zero broad lighting keeps the first pass in charge of exposure. Highlights and the sky stay protected.");
-        if (ImGui::TreeNode("Pass 2 model"))
-        {
-            commit |= Float("PassIntensity", "Pass 2 strength", &d.passIntensity, 0, 1, 21, false, def.passIntensity, "%.2f");
-            commit |= Float("PassTone", "Pass 2 tone", &d.passTone, 0, 1.5f, 31, false, def.passTone, "%.2f");
-            commit |= Float("PassStructure", "Pass 2 structure", &d.passStructure, 0, 1.5f, 31, false, def.passStructure, "%.2f");
-            ImGui::TreePop();
-        }
+        commit |= Float("PassDetail", "Texture", &d.passDetail, 0, 1.6f, 33, false, def.passDetail, "%.2f");
+        commit |= Float("PassLight", "Lighting", &d.passLight, 0, 1, 21, false, def.passLight, "%.2f");
+        Explain("Lighting at zero keeps only fine texture. Set both to zero to skip pass 2.");
         ImGui::EndDisabled();
     }
     ImGui::Separator();

@@ -54,6 +54,7 @@ thread_local LateScope currentSL{};
 #include "nr_frame.h"
 #include "nr_output.h"
 #include "nr_white.h"
+#include "nr_layer_calibration.h"
 #include "nr_runtime.h"
 #include "nr_schedule.h"
 #include "nr_shader.h"
@@ -3573,6 +3574,10 @@ void PublishStatus(const Evaluation& current, unsigned feature, Skip skip)
     g_status.materialUsed=live && MaterialCurrent(f)?f.materialUsed:0;
     g_status.secondActive=live && second.active;
     g_status.secondFailed=second.failed;
+    const auto& cal=layerMeter.Current();
+    g_status.layerSamples=cal.count;
+    g_status.layerLocked=cal.locked;
+    g_status.layerFallback=cal.fallback;
     g_status.preFGSeen=fg.recent || fgSeenUntil>0;
     g_status.preFGUsed=g_status.uiRole && s.preFG && !fg.failed && !s.compare && !s.showSky &&
                        fg.recent && fg.current && fg.lastUsed && fg.lastUsed+1>=fg.current;
@@ -4042,6 +4047,9 @@ void ReleaseBuffers()
     DropBuffer(&g_nr.meter);
     DropBuffer(&g_nr.stats);
     DropBuffer(&g_nr.statsReadback);
+    DropBuffer(&layerMeter.samples);
+    DropBuffer(&layerMeter.read);
+    layerMeter={};
     DropBuffer(&g_nr.timingReadback);
     DropBuffer(&pair.trial.read);
     UIShutdown();

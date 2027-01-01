@@ -91,6 +91,34 @@ void ExtractLayers(uint2 id, uint2 local, uint lane)
     float2 bands=room*float2(fine,broad);
     gTarget[id]=all(isfinite(bands)) ? float4(bands,0,1) : 0;
 }
+// t1 = unweighted bands, t2 = clean P1. Sample a stratified grid only
+// during acquisition. No scene pixels or neural output are read back.
+void SampleLayers(uint2 id)
+{
+    uint2 grid=uint2(NR_LAYER_COLS,NR_LAYER_ROWS);
+    if (any(id>=grid)) return;
+    uint i=id.y*NR_LAYER_COLS+id.x;
+    uint2 phase=(g.part*uint2(5,11)+uint2(3,7))%16;
+    uint2 p=((id*16+phase)*uint2(g.width,g.height))/(grid*16);
+    float4 bands=gModel.Load(int3(p,0));
+    float3 a=gProxy.Load(int3(p,0)).rgb;
+    float y=dot(a,kLuma);
+    bool usable=bands.w>.5 && y>.085 && Max3(a)<.83 && all(isfinite(a));
+    if (g.flags & NR_FLAG_UI_NATIVE) usable=usable && gRaw.Load(int3(p,0)).a<.02;
+    if (g.flags & NR_FLAG_STABLE_MOTION)
+    {
+        uint2 size=uint2(g.outWidth,g.outHeight);
+        uint2 q=min((2*p+1)*size/(2*uint2(g.width,g.height)),size-1);
+        float2 flow=gSlope.Load(int3(q+uint2(g.motionBaseX,g.motionBaseY),0)).xy*float2(g.stepX,g.stepY);
+        usable=usable && all(isfinite(flow)) && dot(flow,flow)<.000144;
+    }
+    // Signed EV in 1/1024 stops, biased by 256. A coarse brightness bin
+    // distinguishes a usable view from a nearly uniform loading screen.
+    uint2 b=uint2(round(clamp(bands.xy,-.24,.24)*1024)+256);
+    uint packet=b.x|(b.y<<9)|(uint(saturate(y)*63)<<18);
+    gDump.Store(i*4,usable ? packet : 0);
+    if (!i) gDump.Store(NR_LAYER_COLS*NR_LAYER_ROWS*4,g.frame);
+}
 float3 ApplyLayers(uint2 p, float3 first, bool nativeUI)
 {
     // Late UI works at a fixed reference white, leaving t3 available.

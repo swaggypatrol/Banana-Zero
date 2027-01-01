@@ -715,6 +715,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
 {
     const uint2 base = uint2(g.baseX, g.baseY);
     const bool linearHdr = (g.flags & NR_FLAG_LINEAR_HDR) != 0;
+    if (g.mode == NR_MODE_LAYER_SAMPLE) { SampleLayers(id.xy); return; }
     if (g.mode == NR_MODE_LAYERS) { ExtractLayers(id.xy,local.xy,lane); return; }
     if (g.mode == NR_MODE_UNCOVER)
     {
