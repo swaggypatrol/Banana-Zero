@@ -2348,7 +2348,8 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         f.width < 128 || f.height < 128 ? Block::Size : Block::None;
     auto& budget = g_nr.budget;
     const unsigned route = NrBudget::Route(f.displayFlags, feature == 13, LinearHdr(f,s), mode);
-    if (budget.Configure(f.width, f.height, g_nr.createdPreset, route, reason) || !timing)
+    if (budget.Configure(f.width, f.height, ModelPresetKey(g_nr.model,g_nr.createdPreset),
+                         route, reason, g_nr.model.KnownMulti()) || !timing)
         StopTiming();
     const auto lastTick = g_nr.lastTick;
     if (timing)
@@ -2356,22 +2357,23 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
         CollectTiming(timingSlot);
         list->EndQuery(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps);
     }
-    const unsigned prior = budget.profile.tier;
+    const auto prior = budget.locked;
     const bool measured = budget.Update(s.budgetMs, lastTick != g_nr.lastTick, g_nr.passMs);
     if (measured && s.budgetMs > 0)
         Log("NR budget measured: %ux%u UI=%u passes=%u total=%.3f ms first=%.3f ms",
-            NrBudget::Side(f.width,prior), NrBudget::Side(f.height,prior), unsigned(ui != nullptr),
+            prior.w, prior.h, unsigned(ui != nullptr),
             second.active ? 2u : 1u, double(g_nr.passMs), double(g_nr.modelMs));
-    const unsigned tier = budget.profile.tier;
-    if (prior != tier)
+    const auto [modelWidth,modelHeight] = budget.locked;
+    if (prior != budget.locked)
     {
+        const auto raw = budget.profile.Raw(budget.profile.tier);
+        if (raw != budget.locked)
+            Log("NR budget: avoiding measured outlier %ux%u, using %ux%u (preset %u)",
+                raw.w,raw.h,modelWidth,modelHeight,budget.profile.testedPreset);
         Log("NR budget %.2f ms: %ux%u -> %ux%u (prior median %.3f ms)", double(s.budgetMs),
-            NrBudget::Side(f.width,prior), NrBudget::Side(f.height,prior),
-            NrBudget::Side(f.width,tier), NrBudget::Side(f.height,tier), double(g_nr.passMs));
+            prior.w,prior.h,modelWidth,modelHeight,double(g_nr.passMs));
         StopTiming();
     }
-    const unsigned modelWidth = NrBudget::Side(f.width,tier);
-    const unsigned modelHeight = NrBudget::Side(f.height,tier);
     const bool scaled = modelWidth != f.width || modelHeight != f.height;
     if (ui && scaled && (modelWidth!=g_nr.modelWidth || modelHeight!=g_nr.modelHeight))
         Log("Budget UI: UICorrection=1 packed=%ux%u HUD=%ux%u source=%s",

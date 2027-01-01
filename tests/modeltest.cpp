@@ -120,16 +120,21 @@ void BudgetTests()
     auto feed = [&](unsigned n, float ms, float request = 4.f) {
         for (unsigned j = 0; j < n; ++j) c.Update(request, true, ms);
     };
-    c.Configure(3840,2160,1,0,Block::None);
+    c.Configure(3840,2160,1,0,Block::None,true);
     feed(15,7);
     Check(c.profile.tier == full, "warm up native before budgeting");
     feed(1,7);
     const unsigned start = c.profile.tier;
     Check(start > 0 && start < full && c.profile.Estimate(start) <= 4.01f, "select affordable subrect");
-    const float gold=c.profile.Estimate(8), blue=c.profile.Estimate(6);
+    const auto grid=c.locked;
+    const float blue=MarkCost(c.profile,4);
+    Check(Hint(c.profile,4)==Mark::Speed && c.profile.Grid(4)==Size{2560,1440} &&
+          c.profile.Choose(Snap(c.profile,blue-.02f,.04f))==4, "4K speed mark snaps to 2560x1440");
+    Check(Hint(c.profile,6)==Mark::None && Hint(c.profile,7)==Mark::None &&
+          Hint(c.profile,8)==Mark::None, "4K one-sided and inconsistent wins have no mark");
     feed(512,10);
     feed(512,1);
-    Check(c.profile.tier==start && c.profile.Estimate(8)==gold && c.profile.Estimate(6)==blue,
+    Check(c.profile.tier==start && c.locked==grid && MarkCost(c.profile,4)==blue,
           "sustained load shifts neither the texture grid nor the slider detents");
     c.Update(.1f,false,0);
     Check(c.profile.tier==0,"committed target applies immediately on the calibrated curve");
@@ -143,15 +148,69 @@ void BudgetTests()
         feed(200,8);
         Check(c.profile.tier == full, "unsupported paths stay native");
     }
-    c.Configure(2560,1440,2,0,Block::None);
+    c.Configure(2560,1440,2,0,Block::None,true);
     feed(16,4,0);
     const auto& p = c.profile;
-    const float mark = p.Estimate(4);
-    Check(p.Choose(Snap(p,mark-.02f,.04f)) == 4 && Hint(p,4)==Mark::Fidelity &&
-          Side(2560,4)==1704 && Side(1440,4)==960, "measured 1440p detent selects tested subrect");
+    const float mark = MarkCost(p,9);
+    Check(p.Choose(Snap(p,mark-.02f,.04f)) == 9 && Hint(p,9)==Mark::Fidelity &&
+          p.Grid(9)==Size{2240,1264}, "1440p gold beats both neighbors");
+    Check(Hint(p,4)==Mark::None && Hint(p,6)==Mark::None && Hint(p,7)==Mark::Speed &&
+          p.Grid(7)==Size{2048,1152}, "1440p 8/10 quality wins fail, 10/10 speed wins qualify");
     Check(Snap(p,mark-.05f,.04f)==mark-.05f, "dragging outside detent is continuous");
-    c.Configure(3440,1440,2,0,Block::None);
+    c.Configure(2560,1440,1,0,Block::None);
+    Check(!p.testedPreset && Hint(p,9)==Mark::None && p.Grid(9)==p.Raw(9),
+          "other DLLs inherit neither marks nor substitutions");
+    c.Configure(3440,1440,2,0,Block::None,true);
     Check(!p.nativeMs && Hint(p,4)==Mark::None && Side(3440,full)==3440, "no invented ultrawide hints");
+    feed(16,7,.1f);
+    Check(p.Raw(0)==Size{1720,720} && p.Grid(0)==Size{1712,720} && c.locked==p.Grid(0) &&
+          p.Area(0)==float(1712*720)/float(3440*1440), "ultrawide avoids measured outlier and prices the replacement");
+    for (unsigned i=0;i<1024;++i)
+    {
+        c.Configure(3440,1440,2,Route(0,true,true,Mode(i%3==0,false)),Block::None,true);
+        c.Update(.1f,i%4!=0,i%2?77.f:.3f);
+    }
+    Check(c.locked==Size{1712,720} && p.nativeMs==7 && p.tier==0,
+          "substituted grid survives UI route churn, stalls and sustained load");
+    c.Update(0,false,0);
+    Check(c.locked==Size{3440,1440} && !p.nativeMs, "off always restores exact native dimensions");
+    c.Configure(1920,1080,2,0,Block::None,true);
+    feed(16,10,0);
+    Check(p.Raw(10)==Size{1728,976} && p.Grid(10)==Size{1712,960} && p.Choose(p.Estimate(10))==10,
+          "1080p FP8 prices the measured substitute in the 90 percent tier");
+    c.Update(p.Estimate(10),false,0);
+    Check(c.locked==p.Grid(10) && p.tier==10, "exact budget selects the previewed pair");
+    c.Configure(1920,1080,1,0,Block::None,true);
+    Check(p.Grid(10)==p.Raw(10) && !p.nativeMs, "an FP8-only guard cannot remove an HT size");
+    c.Configure(1720,720,2,0,Block::None,true);
+    Check(p.Grid(full)==Size{1720,720}, "excluded subrect is still legal as a native output");
+    Check(Screen({1704,960},1)==Size{1704,960} && Screen({1704,952},1)==Size{1696,944} &&
+          Screen({1704,968},2)==Size{1696,960} && Screen({2248,1264},1)==Size{2240,1264} &&
+          Screen({3072,1720},2)==Size{3072,1712} && Screen({3072,1736},1)==Size{3072,1728} &&
+          Screen({1720,720},0)==Size{1720,720}, "bad pairs do not blacklist entire widths, heights or model builds");
+    bool consistent=true;
+    for (unsigned y=64;y<=2160;y+=8)
+        for (unsigned x=64;x<=3840;x+=8)
+            for (unsigned model : {1u,2u})
+            {
+                const auto [a,b]=Screen({x,y},model);
+                consistent &= a<=x && b<=y && x-a<=16 && y-b<=16 && a%8==0 && b%8==0 &&
+                              Screen({a,b},model)==Size{a,b};
+            }
+    Check(consistent,"through 4K all repairs are bounded, aligned, never more expensive in pixels and idempotent");
+    bool reachable=true;
+    for (const auto& r : repairs)
+        for (unsigned model : {1u,2u})
+            if (r.presets & model)
+            {
+                c.Configure(2u*r.w,2u*r.h,model,0,Block::None,true);
+                feed(16,6,.1f);
+                reachable &= p.tier==0 && c.locked==Size{r.x,r.y} && c.locked==p.Grid(0);
+                for (unsigned j=1;j<=full;++j)
+                    reachable &= p.Estimate(j)>p.Estimate(j-1);
+            }
+    Check(reachable,"every measured replacement is reachable and preserves tier ordering");
+    c.Configure(3440,1440,2,0,Block::None);
     feed(16,7);
     c.Configure(3440,1440,1,0,Block::None);
     Check(!p.nativeMs && p.tier==full, "preset changes invalidate timing");
@@ -181,7 +240,7 @@ void BudgetTests()
     feed(320,14.183f,7.02f);
     feed(320,6.228f,7.02f);
     Check(p.tier==8 && p.Estimate(8)==reference && Side(p.width,p.tier)==3200,
-          "4K dual 7.02 ms calibration holds the 3200x1800 detent across load changes");
+          "4K dual 7.02 ms calibration holds the unmarked 3200x1800 tier across load changes");
     UiPixels::Metrics k{};
     k.zero=89945;k.clean=88965;k.busyTiles=156;k.diff=k.zero*.000346;
     Check(!UiPixels::Consistent(k,false) && UiPixels::Consistent(k,true),"marginal 4K pair can only sustain a verified route");

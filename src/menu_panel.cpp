@@ -230,8 +230,8 @@ SliderState Notches(const char* key, const char* label, float* v, float lo, floa
         {
             auto kind = NrBudget::Hint(*hints,i);
             if (kind == NrBudget::Mark::None) continue;
-            const float cost = std::ceil(hints->Estimate(i) * 100.f) * .01f;
-            if (cost < lo || cost > hi || hints->Choose(cost) != i) continue;
+            const float cost = NrBudget::MarkCost(*hints,i);
+            if (cost < lo || cost > hi) continue;
             const float x = at(cost);
             const ImU32 tint = kind == NrBudget::Mark::Fidelity ? IM_COL32(255,189,62,255) : IM_COL32(57,158,255,255);
             draw->AddLine(ImVec2(x,cy-fs*.34f),ImVec2(x,cy+fs*.34f),tint,fs*.11f);
@@ -1018,7 +1018,9 @@ void BudgetRow(Settings& d, const NrStatusState& st, bool have, bool& commit)
         commit = true;
     }
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
-        ImGui::SetTooltip("Single-pass samples: gold = closer to native, blue = efficient size.\n"
+        ImGui::SetTooltip("River tests compare each mark with both neighbors at +/-1 point of scale.\n"
+                          "Gold = closer to full-size NR. Blue = consistently faster.\n"
+                          "Adjusted = avoids a measured problem size before locking.\n"
                           "Fixed size after release. Shift skips snapping. Running time may vary.\n"
                           "Click the number for exact entry. Right-click turns the budget off.\n"
                           "Example at 120 FPS before NR, GPU-bound without FG: about %.0f FPS.",
@@ -1026,12 +1028,13 @@ void BudgetRow(Settings& d, const NrStatusState& st, bool have, bool& commit)
     const unsigned selected = dragging ? frozen.Choose(preview) : live.tier;
     const float ms = dragging ? frozen.Estimate(selected) : st.gpuMs;
     const bool floor = selected == 0 && ms > preview * 1.07f;
+    const Size grid = frozen.Grid(selected);
+    const bool adjusted = grid != frozen.Raw(selected);
     const Mark hint = st.model.KnownMulti() ? Hint(frozen,selected) : Mark::None;
     const char* suffix = floor ? "   Minimum size" : hint == Mark::Fidelity ? "   Fidelity" :
                          hint == Mark::Speed ? "   Efficient" : "";
-    ImGui::TextDisabled("%s %ux%u   %.2f ms%s", dragging ? "Estimate" : st.haveTiming ? "Locked" : "Settling",
-                        Side(frozen.width,selected),Side(frozen.height,selected),double(ms),
-                        suffix);
+    ImGui::TextDisabled("%s %ux%u   %.2f ms%s%s", dragging ? "Estimate" : st.haveTiming ? "Locked" : "Settling",
+                        grid.w,grid.h,double(ms),suffix,adjusted ? "   Adjusted" : "");
 }
 
 bool ModelPage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)

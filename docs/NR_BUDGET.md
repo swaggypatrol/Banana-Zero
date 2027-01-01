@@ -50,72 +50,107 @@ backbuffer values. The optional pre-FG scene copy also stays at display size.
 The second evaluation uses the recovered scene without another UI correction.
 Detail and light gains apply to the model taps before reconstruction, so zero
 light gain still selects detail alone. A size change resets both histories.
-The magnetic marks come from the single-pass reference below. Their time positions
-follow the frozen calibration. Their quality ranking may differ in two passes.
+The marks use a survey covering both single and double passes. They stay
+in place while the budget is locked.
 
 Unverified models, unavailable timing hardware, small outputs or a rejected subrect fall back to
 full size. Scaled Native UI also needs FP16 typed UAV loads. A rejected subrect
 disables scaling for that UI and pass combination until the feature is rebuilt.
 
-## How the marks were chosen
+## What the colored marks measure
 
-Local screening on an RTX 5090 with 310.9.16.0 tested HT and CC Small FP8 on two
-different game stills at each output size. Each run replayed the same SDR frame through
-DLAA and single-pass NR with exposure stabilization off. The sweep used a full-size
-reference at each end and 8 triplets of candidate sizes, for 26 stages per run and 208
-samples total. Each stage lasted 24 NR frames. GPU time is the median of its last 16.
-Each center was compared with the arithmetic mean of the two neighbors at ±1 percentage
-point of linear scale, after rounding to 8-pixel tiles.
+**Gold** requires lower RGB mean absolute error and lower luma Laplacian
+error against the same full-size NR reference than **each** neighboring
+probe. **Blue** requires lower measured GPU time than **each** probe and
+at least 0.5% median savings over the faster one in the main sweep. Every
+one of the ten cases must pass, plus separate HT and FP8 dusk repeats
+with the size order reversed. A tie, missing case or one-sided win fails.
+Fidelity takes precedence if both qualify.
 
-| Output | Model input | Mark | Result across the four image and model pairs |
-|---|---|---|---|
-| 2560×1440 | 1704×960 | Gold | 22.5–56.3% lower RGB error relative to the full-size NR reference |
-| 3840×2160 | 3200×1800 | Gold | 3.1–7.8% lower RGB error by the same measure |
-| 2560×1440 | 1920×1080 | Blue | 1.6–16.0% less measured GPU time |
-| 3840×2160 | 2880×1624 | Blue | 0.7–6.3% less measured GPU time |
+The neighbors here are test points at ±1 percentage point of linear
+scale, rounded to the nearest 8 pixels on each axis. They can differ
+from the next selectable budget tiers. Gains use the better neighbor
+for each metric in each case, then the median across the ten cases.
+The probes include poor sizes the runtime now avoids.
 
-Gold describes similarity to the full-size NR result. It does not measure perceived
-realism. A center can beat the neighbor mean without beating each neighbor. Blue
-describes a local cost dip. Timings vary with GPU clocks and load. This small sample
-does not establish universal optimal ratios, temporal stability or a causal mechanism.
-Only these exact output dimensions and model build get marks. Their positions use local
-cost estimates. A mark is hidden if a larger tier already fits at that cost. Other
-supported sizes still use the controller without speculative marks.
+| Output | NR input | Mark | Main / reversed wins | Median advantage |
+|---|---|---|---|---|
+| 2560×1440 | 2048×1152 | Blue | 10/10, 2/2 | 0.60% less GPU time |
+| 2560×1440 | 2240×1264 | Gold | 10/10, 2/2 | 68.63% lower RGB error and 13.08% lower edge error |
+| 3840×2160 | 2560×1440 | Blue | 10/10, 2/2 | 5.06% less GPU time |
 
-## River cross-check on the same GPU
+The 1440p gold point sits between 2216×1248 and 2264×1272, two unusually
+poor probes. The large error reduction says little about the distance
+to other good sizes or about subjective realism. 1704×960 at 1440p won
+the RGB comparison only 8/10 times. At 4K, 3200×1800 won 4/10 times and
+3072×1728 only 1/10. There is no gold point at 4K. Both former 75% speed
+marks failed the consistency test. The 1440p speed effect is small enough
+to be obscured by clock variation.
 
-The River sweep used classic materials, new surfaces under classic light,
-daylight HDR sky and dusk HDR sky with the same camera. Each was mapped to
-SDR for a single inference. A fifth condition used the daylight scene in
-linear HDR with adaptive exposure, range matching and both pass 2 layers.
-Its calibration locked at native size before each sweep. The earlier image
-sweep wrote top-down PNG rows to a bottom-up PFM reader. The River test
-writes upright input using bottom-up PFM storage.
+These are reference results on an RTX 5090 with 310.9.16.0. Only the
+tested build and the exact output and input sizes receive marks.
+A mark is hidden and cannot attract the slider if rounding its price
+to the displayed precision selects another tier. The frozen time estimate
+sets the position. Actual GPU cost still varies.
 
-An isolated build of adfda3a recorded exact dimensions and GPU timestamps.
-The 26-stage schedule above gave 520 samples across two presets and two
-resolutions. Positive percentages mean lower RGB error than the average of
-the two neighbors. The two rightmost columns require beating both neighbors
-individually. The ten cases per output share a single scene layout.
+## Avoiding anomalous inputs
 
-| Output | Input | Median RGB error reduction | Lower error than both | Faster than both |
-|---|---|---:|---:|---:|
-| 1440p | 1704 x 960 | 39.8% | 8/10 | 0/10 |
-| 1440p | 1920 x 1080 | -1.6% | 0/10 | 6/10 |
-| 1440p | 2048 x 1152 | -1.8% | 0/10 | 10/10 |
-| 1440p | 2240 x 1264 | 68.7% | 10/10 | 9/10 |
-| 2160p | 2560 x 1440 | -3.0% | 1/10 | 10/10 |
-| 2160p | 2880 x 1624 | -0.6% | 1/10 | 1/10 |
-| 2160p | 3072 x 1728 | 48.2% | 1/10 | 8/10 |
-| 2160p | 3200 x 1800 | 4.2% | 4/10 | 1/10 |
+An NR call can succeed and still produce a much larger image error than
+nearby sizes. At 1440p, FP8 produced RGB errors of 8.49, 3.29 and 8.52
+on a 0–255 scale at width 1704 and heights 952, 960 and 968. HT showed the
+same pattern. 1704×960 is retained. This is why the screen keys on an exact
+pair and resolved preset and leaves native size alone.
 
-A further 104 daylight samples varied one axis at a time and repeated the
-centers. At 1440p and width 1704, heights 952, 960 and 968 produced RGB MAE
-of 8.49, 3.29 and 8.52 for FP8, and 7.83, 3.38 and 7.88 for HT (0–255 scale).
-At fixed height 960, widths 1696 and 1712 also scored well. At 4K, moving
-from 3072 x 1728 to 3080 x 1728 lowered error for both presets. A large
-advantage over the neighbor mean can come from a single poor neighbor.
-These observations leave the runtime marks unchanged.
+In a separate paired run at 3440×1440, moving the half-size input from
+1720×720 to 1712×720 reduced FP8 error from 9.60 to 5.25 and HT error
+from 8.80 to 4.08. With HDR and two passes the same move took the errors
+from 10.31 to 7.32 and from 11.13 to 6.57. At 1080p the 90% tier uses
+1712×960 for FP8. HT keeps 1728×976 because the alternate pair gave
+mixed results across outputs.
+
+The offline screen requires paired tests in single-pass SDR and two-pass
+HDR, lower RGB error on every comparison, median reduction of at least
+20% and at most 2% edge-error regression in any comparison. Candidates
+can reduce either axis by at most 16 pixels. A candidate which itself
+needs repair is ineligible. Among qualified replacements, prefer broader
+test coverage, then better aspect preservation and more pixels. This is
+an empirical policy for the measured build. The 312 paired comparisons
+yielded 58 rules for 56 input pairs. Two pairs use different replacements
+on the two presets. Unseen pairs are unchanged.
+
+**Adjusted** shows when a substitution was made. The estimate, preview,
+committed dimensions, UI packing and both passes use the same pair.
+Resolution is selected when the target is applied. The controller caches
+the actual dimensions until a deliberate change or a required rebuild.
+There is no extra evaluation, readback or in-game exploration. A failed
+NGX evaluation still has the separate native-size safety fallback.
+
+## Replaying the survey
+
+Run `python tools/river/budget_marks.py` to check the two shipping tables
+against the recorded CSV files. The script needs only Python's standard
+library. Each row of `budget_probes.csv` holds left, center and right
+measurements in increasing size order. The reverse runs executed in
+decreasing order. `budget_pairs.csv` holds the paired before/after errors.
+
+River used the same camera with classic assets, new surfaces under classic
+light, daylight and dusk lighting. Those four inputs ran as upright SDR
+stills with exposure stabilization off. A fifth ran in linear HDR with
+adaptive exposure, range matching and both pass 2 layers calibrated at
+native size. Each condition ran on both presets. Each sweep used native
+references at both ends, 24 frames per stage, a final-frame image and
+median GPU time from the last 16 frames. The main sweep contained 520
+stages and the single-axis check another 104. Another 1,040 stages covered
+1080p, 1440p, 3440×1440 and 4K, including reversed ordering and paired
+substitutions. These related stills cannot establish temporal behavior
+or a universal performance gain across games.
+
+Static inspection found the HT and CC Small FP8 weight resources and
+19 PTX entries in the front-end bundle, including separate full-rectangle
+and subrect-capable postprocessing variants. The pre-block computes
+thread-block origins in steps of eight. This does not establish a general
+16-pixel alignment requirement or identify which kernel produced a given
+outlier. The model binary and weights are unchanged.
 
 ## Display verification
 

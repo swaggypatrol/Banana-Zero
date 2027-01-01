@@ -1463,6 +1463,7 @@ void TestModelPageFirstRun()
     g_fakeStatus.budget.block = NrBudget::Block::None;
     g_fakeStatus.budget.width = 3840;
     g_fakeStatus.budget.height = 2160;
+    g_fakeStatus.budget.testedPreset = 2;
     g_fakeStatus.budget.nativeMs = 7.f;
     g_fakeStatus.budget.fixed = .3f;
     Frame();

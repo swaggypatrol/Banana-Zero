@@ -101,3 +101,7 @@ The optional [Poly Haven CC0 assets](https://polyhaven.com/license) are
 [Rock Face 03](https://polyhaven.com/a/rock_face_03),
 [Kloofendal 48d Partly Cloudy](https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky)
 and [Qwantani Dusk 2](https://polyhaven.com/a/qwantani_dusk_2_puresky).
+
+Run `python tools/river/budget_marks.py` from the repository root to replay
+the [budget survey](../../docs/NR_BUDGET.md) against the checked-in measurements.
+It checks the marks and size substitutions without loading a model or GPU.
