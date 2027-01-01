@@ -3131,6 +3131,7 @@ void TestExposureStability(const Format& f)
     bool skyPulse = false, inverted = true, fineDetail = false;
     float skyLevel = 0.0f;
     bool rangeLamp = false;
+    View skyCurve{};
     bool bands = false;
     bool rockBands = false;
     float rockEV = 0.0f;
@@ -3178,9 +3179,11 @@ void TestExposureStability(const Format& f)
         Upload(s.model, proxy, 8, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Barrier(s.proxy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Barrier(history, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        const unsigned table = Table(depth, { s.model, kHalf.dxgi }, { s.proxy, kHalf.dxgi }, ExposureView(s, u),
+        const unsigned table = Table(depth, { s.model, kHalf.dxgi }, { s.proxy, kHalf.dxgi },
+                                     skyCurve.resource ? skyCurve : ExposureView(s, u),
                                      OutputView(s), history, size, motion);
         NrConstants c = Constants(s, u, NR_STATS_STABILIZE);
+        if (skyCurve.resource) c.flags |= NR_FLAG_AUTO_INPUT;
         c.flags |= NR_FLAG_STABILIZE;
         if (mode == ExposureStability::Scene)
             c.flags |= NR_FLAG_STABLE_SCENE;
@@ -3401,6 +3404,35 @@ void TestExposureStability(const Format& f)
     const auto matched = ReadBuffer(history, size, D3D12_RESOURCE_STATE_COMMON);
     Check(matched[NR_RANGE_OFFSET/4] == u.frame && flicker < 0.012f && std::fabs(keptCloud - 1.32f) < .055f,
           "sky range: %s swinging foreground lamp, cloud step %.4f EV, natural NR light %.3fx", f.name, flicker, keptCloud);
+    if (f.linear)
+    {
+        // Bright overcast sky over a dark street. Same input curve in both paths.
+        // Only automatic range matching should offset the persistent sky loss.
+        skyLevel = 0.95f;
+        const auto manual = draw(Mode::Scene, 1.0f, 0.78f, false, true);
+        auto* curve = MakeTexture(DXGI_FORMAT_R32_FLOAT, 4, 1, state);
+        const float texels[] = { u.exposure, u.knobs.shoulder, 0.0f, u.exposure };
+        std::vector<uint8_t> data(sizeof(texels));
+        std::memcpy(data.data(), texels, sizeof(texels));
+        Upload(curve, data, 4, state);
+        Submit();
+        skyCurve = { curve, DXGI_FORMAT_R32_FLOAT };
+        const auto overcast = draw(Mode::Scene, 1.0f, 0.78f, false, true);
+        const float input = value(s.bytes, 90);
+        const float before = value(manual, 90) / input, after = value(overcast, 90) / input;
+        float skyStep = 0.0f;
+        for (int i = 0; i < 12; ++i)
+        {
+            const auto pulse = draw(Mode::Scene, 1.0f, (i & 1) ? 0.78f : 0.83f, !(i & 1), false);
+            skyStep = std::max(skyStep, std::fabs(std::log2(value(pulse, 90) / (input * after))));
+        }
+        Check(before < 0.78f && after > 0.82f && after < 0.98f && skyStep < 0.04f &&
+                  !std::memcmp(manual.data() + at(32, 8), overcast.data() + at(32, 8), f.bytes),
+              "sky range: %s overcast %.3fx -> %.3fx, pulse %.4f EV, wall unchanged", f.name, before, after, skyStep);
+        skyCurve = {};
+        curve->Release();
+        skyLevel = 0.32f;
+    }
     rangeLamp = false;
     for (const auto mode : { Mode::Game, Mode::Scene })
     {

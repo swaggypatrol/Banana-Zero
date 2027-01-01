@@ -330,13 +330,27 @@ float3 SkyLighting(float3 source, float3 proxy, float3 model, bool linearHdr)
     const float yp = dot(p, kLuma), yo = dot(o, kLuma);
     if (min(yp, yo) < 1.0e-6 || any(source < 0.0))
         return source;
-    const float2 endpoints = asfloat(gDump.Load2(NR_SKY_CORRECTION));
+    const uint4 history = gDump.Load4(NR_SKY_CORRECTION);
+    const float2 endpoints = asfloat(history.xy);
     const float correction = lerp(endpoints.x, endpoints.y, SkyBand(yp));
     if (all(proxy == model) && correction == 0.0)
         return source;
     // The saturated sun supplies no reliable exposure reading. Keep its direct emission.
     const float confidence = 1.0 - smoothstep(0.92, 1.0, Max3(p));
-    const float gain = SkyDeltaEV(p, o, yp, yo) + correction;
+    float gain = SkyDeltaEV(p, o, yp, yo) + correction;
+    // A bright overcast sky can end up darker than the hazy skyline: the surface
+    // fit restores the buildings but deliberately excludes the sky. Reuse the
+    // slow sky-only baseline, never the surface histogram or last frame's pixels.
+    if (linearHdr && (g.flags & NR_FLAG_AUTO_INPUT) && (g.reserved & NR_MATCH_RANGE) &&
+        history.w == g.frame && history.z > 8u)
+    {
+        const float brightEV = asfloat(gDump.Load(NR_SKY_FILTER + 12));
+        const float lift = clamp((-brightEV - 0.04) * 0.80, 0.0, 0.45);
+        // A shared offset preserves local cloud contrast. Fade out in dim sky,
+        // tiny gaps and near identity. Never turn a negative gain positive.
+        const float weight = smoothstep(8.0, 48.0, float(history.z)) * smoothstep(0.33, 0.68, yp);
+        gain += min(weight * lift, 0.90 * max(-gain, 0.0));
+    }
     const float top = linearHdr ? kMaxOutput : 1.0;
     const float target = min(top, dot(source, kLuma) * exp2(gain));
     const float3 sky = FitColour(target, o * (target / yo) - target, top);
