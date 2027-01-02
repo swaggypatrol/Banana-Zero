@@ -1,16 +1,18 @@
-# Banana-Zero user and developer guide
+# ![Banana-Zero · DLSS Neural Rendering for DirectX 12](docs/banana-zero.svg)
 
-**Congratulations on your new Banana-Zero.** You now own a neural rendering subwoofer for your eyeballs. It does not
-move air. It moves pixels, gently, in the direction NVIDIA's DLSS Neural Rendering model thinks they should go.
+**User and developer guide** · [Installation](#installation) · [Controls](#the-in-game-menu) · [Troubleshooting](#troubleshooting)
 
-In plain words: Banana-Zero runs NVIDIA's DLSS Neural Rendering (NR) model inside DirectX 12 games that already use
-DLSS. Every time the game finishes its own DLSS Super Resolution (SR) or Ray Reconstruction (RR) pass, the NR model
-gets another look at that frame, at full resolution by default, and the result goes back into the game's picture. Press
-`End` in game for a menu with sliders; the picture follows a slider while you drag it.
+Banana-Zero runs NVIDIA's DLSS Neural Rendering (NR) model inside DirectX 12 games that already use
+DLSS. Auto looks for a verified scene after tone mapping and can fall back to the output of DLSS Super
+Resolution (SR) or Ray Reconstruction (RR). Press `End` to check the active route, compare the picture
+and adjust the optional NR time budget. Full resolution and one pass are the defaults.
 
-**RTX 50 series only.** NVIDIA's model does not run on anything older. We checked. It sulks.
+**Supported setup** · RTX 50 series and your own NVIDIA model. For upgrades, keep your existing settings.
 
-This is a hobby project and it would love some company. See [Help wanted](#help-wanted).
+**Quick setup** · Open **Model → NR time budget** to set a GPU time target. On supported 310.9.16
+presets, aim at a detailed view and let **Auto calibrate** lock the model size. For an extra pass that
+emphasizes fine contrast, enable **Pass 2** and start with **Texture 1.00** and **Lighting 0.00**.
+[How calibration works](docs/NR_BUDGET.md)
 
 **Upgrading** · Close the game and replace both Banana-Zero DLLs together. Keep your own model
 and `dlssnr.ini`. **Pure NR+ → Match game range** now fits scene-linear HDR input and protects
@@ -63,8 +65,6 @@ tests. Detection depends on the buffers available in the current game build and 
 See [Checking a different game](#checking-a-different-game).
 
 ## Installation
-
-Like any good sub, placement matters.
 
 1. Close the game.
 2. Find the folder that holds the game's main `.exe` (see the table above).
@@ -133,7 +133,7 @@ Press **`End`**. The menu only opens while the game is actually running DLSS, so
 | Tab | Controls |
 |---|---|
 | **Pure NR+** | Adaptive lighting, sky, Match game range and the three filters |
-| **Model** | Weights, style, strength, local adjustments, masks and depth controls |
+| **Model** | Weights, NR time budget, Auto calibrate, Pass 2, style, strength, local adjustments, masks and depth |
 | **Settings** | Shortcuts, interface, preview, diagnostics and full reset |
 
 **NR on**, **Freeze**, **Split** and **A/B original** stay under the tabs. Freeze reuses the captured frame
@@ -482,7 +482,7 @@ file next to the game (that one is not picked up then, and the menu's next save 
 - **DirectX 12 only.** Vulkan is the next milestone. DX11 is not planned.
 - **Compatibility varies by game and build.** The `dxgi.dll` export list comes from Windows 11; other Windows versions are
   untested.
-- **It costs frame time.** Check the status line on your machine. This build runs the model at full resolution.
+- **It costs frame time.** Check the status line on your machine. The model runs at full resolution by default. Set **Model → NR time budget** to target a lower cost.
 - **The model's knobs are undocumented.** `nrprobe --tuning` measured that they act and what their defaults are; what
   each one does to the picture is our best guess from its name.
 - Night scenes in Witcher 3, the pause menus and photo modes have not been tested specifically.
@@ -494,6 +494,7 @@ file next to the game (that one is not picked up then, and the menu's next save 
 
 | Version | What changed |
 |---|---|
+| v1.0.1 | Smaller DX12 DLLs, fewer startup resources and locale-independent INI formatting. The log reader now recognizes automatic HDR input. Keep your existing settings and replace both DLLs together. |
 | v1.0.0 | Optional GPU time budget and one-time scene calibration. Pass 2 gains independent sizes, automatic model selection and separate Texture and Lighting controls. Bright sky recovery is independent of the ground exposure fit. |
 | v0.4.3 | **Auto** selects the highest verified NR stage and shows the active route. Adds wide-gamut HDR detail, material mask compensation and a calibrated CC Small FP8 matte response. |
 | v0.4.2 | **Match game range** fits scene-linear HDR input, matches output brightness to the game and limits new extreme highlights. Depth-identified sky keeps its own lighting history. Adds pre-UI lens-field alignment and runtime diagnostics. Retires the separate HDR input panel, **Auto calibrate** and **Protect whites**. |
@@ -572,6 +573,7 @@ withdraws exposure for the middle 32 frames. Check `NR inputs` in `dlssnr.log` f
 
 | Program | Needs | Checks |
 |---|---|---|
+| `python -B tests/test_bzstats.py` | Python 3 | Verifies automatic and legacy HDR statistics, regional and sky diagnostics, and SDR log records |
 | `build\Release\dxgitest.exe` | nothing special | The export table matches the real `dxgi.dll`, every export reaches its real function, and a DXGI factory and D3D12 device can be made through ours |
 | `build\Release\ngxtest.exe` | nothing special | The five hooks against a fake NGX runtime and the bridge against a fake model |
 | `build\Release\menutest.exe` | nothing special | Draws the panel with no GPU, drags sliders with fake mouse events, checks that every step of a drag applies at once, right-click reset and the ini write-back. Then the menu's input on a hidden window with a message loop of its own: the hook, the raw input going to a thread of ours with the mouse's window messages off, and the game's own registration put back. Then a game that registers its raw input as GTA V does (no window, no flags), its window holding the mouse capture: a click in the menu leaves the capture alone and asks the game's window for no `WM_MOUSELEAVE`, a key held at the open keeps the keyboard the game's until it is let go, and a wheel notch in every frame is taken in that frame, every frame ending at the menu's own pointer. Then the menu's own copy when a file cannot be replaced (a read-only one), with `%LOCALAPPDATA%` pointed at the test's own folder under `%TEMP%`. It sends F24 and a one-count mouse move and back with `SendInput`, which leave your keyboard and cursor as they were |
@@ -581,7 +583,7 @@ withdraws exposure for the middle 32 frames. Check `NR inputs` in `dlssnr.log` f
 | `build\Release\nrprobe.exe --model <path> --preset N --mask-tests` | the same; a DLL with MaskBlendMode | Runs all 16 combinations of blend mode, AutoMask and external mask (finite output each), then checks the modes' behaviour: 1 to 3 equal 0 without Auto mask or without an external mask, differ from 0 with both, and min differs from max |
 | `build\Release\nrprobe.exe --model <path> --preset N --preset-tests` | the same; a DLL with two weight sets | Creates a feature per preset request 0, 1 and 2 and checks that requests selecting the same weights give the same picture and the others do not, so the creation key demonstrably reaches the model |
 | `build\Release\nrprobe.exe --tuning` | the same | Also measures what the model does with its knobs: that each one acts when written every frame, the model's own defaults and clamps, which motion-vector scale it wants, whether motion vectors dilated by depth help it along moving edges and thin bars, whether a control mask sets it per pixel, and, given Witcher 3 frame dumps (`DumpEvery`), how each setting moves the colours |
-| `python tools\nrloop.py identity` (also `bright`, `night`, `frames`) | RTX 50, the model and a DLSS DLL (`python tools\nrloop.py prepare --model <path> --dlss <path>` copies them into `build\Release`), Python with numpy | Runs `build\Release\nrhost.exe`, a game with no window: DLSS Super Resolution at DLAA through the driver's NGX runtime, `dxgi.dll`'s NR pass after it with the real model, and a second DLSS feature on the same input that NR does not follow, so every frame comes out with NR and without. `identity`: NR off and DetailStrength 0 leave DLSS's picture bit for bit. The others measure from the pictures themselves what NR does to greys and colours, on synthetic scenes or on frames from `tools\q2capture.py` (Quake II RTX's demo, path traced, in HDR; it needs the display in Windows' HDR mode). One run at a time: each writes `dlssnr.ini` beside `nrhost.exe` |
+| `python tools\nrloop.py identity` (also `bright`, `night`, `frames`) | RTX 50, the model and a DLSS DLL (`python tools\nrloop.py prepare --model <path> --dlss <path>` copies them into `build\Release`), Python with numpy | Runs `build\Release\nrhost.exe`, a game with no window: DLSS Super Resolution at DLAA through the driver's NGX runtime, `dxgi.dll`'s NR pass after it with the real model, and a second DLSS feature on the same input that NR does not follow, so every frame comes out with NR and without. `identity`: NR off and DetailStrength 0 leave DLSS's picture bit for bit. The other commands compare the legacy v0.3 white balance settings. Pure NR+ ignores GlobalColour and omits the white balance R/G log field. Use `tools/bzstats.py` for current exposure and sky statistics. The pixel measurements run on synthetic scenes or on frames from `tools\q2capture.py` (Quake II RTX's demo, path traced, in HDR; it needs the display in Windows' HDR mode). One run at a time: each writes `dlssnr.ini` beside `nrhost.exe` |
 | `build\Release\nrprobe.exe --subrects` | the same | Runs the model on smaller pictures inside a feature made for the full one, as Model input size does: that the result matches a feature made at the smaller size, that nothing outside the smaller picture is written, how long each size takes, and which motion-vector scale it wants then |
 
 For Streamline integration checks, run each of `tests/replay_ui.py`, `tests/replay_late.py`,

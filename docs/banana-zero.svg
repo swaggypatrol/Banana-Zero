@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1120" height="212" viewBox="0 0 1120 212" role="img" aria-labelledby="title desc">
+  <title id="title">Banana-Zero · DirectX 12</title>
+  <desc id="desc">A golden crescent forms a zero. A viewfinder frames a mountain ridge, illustrating the single-scene calibration.</desc>
+  <defs>
+    <linearGradient id="sky" x2="1" y2=".45">
+      <stop stop-color="#091724"/><stop offset=".65" stop-color="#102739"/><stop offset="1" stop-color="#154249"/>
+    </linearGradient>
+    <linearGradient id="fruit" x2=".3" y2="1">
+      <stop stop-color="#fff4a5"/><stop offset=".64" stop-color="#ffd354"/><stop offset="1" stop-color="#f8a333"/>
+    </linearGradient>
+    <linearGradient id="ridge" x2="1" y2="0">
+      <stop stop-color="#59e3ce" stop-opacity="0"/><stop offset=".5" stop-color="#59e3ce"/><stop offset="1" stop-color="#bcefd1"/>
+    </linearGradient>
+    <clipPath id="frame"><rect width="1120" height="212" rx="20"/></clipPath>
+    <path id="line" d="M507 174Q557 140 610 150T716 129L763 99L791 105L851 54L879 78L890 73L942 107L966 103L1040 142L1140 104"/>
+    <g id="band" fill="none" stroke="url(#ridge)" stroke-width="1.4">
+      <use xlink:href="#line"/><use xlink:href="#line" y="7"/><use xlink:href="#line" y="14"/><use xlink:href="#line" y="21"/>
+    </g>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1120" height="212" fill="url(#sky)"/>
+    <circle cx="966" cy="66" r="27" fill="url(#fruit)"/>
+    <path d="M620 145l74-65 53 23 44-29 40 9 57 28 55-22 54 13 76-58 65 42V230H620Z" fill="#285567" opacity=".62"/>
+    <path d="M507 174Q557 140 610 150T716 129L763 99L791 105L851 54L879 78L890 73L942 107L966 103L1040 142L1140 104V222H507Z" fill="#0c2231"/>
+    <use xlink:href="#band" opacity=".94"/><use xlink:href="#band" y="28" opacity=".64"/>
+    <use xlink:href="#band" y="56" opacity=".46"/><use xlink:href="#band" y="84" opacity=".32"/>
+    <use xlink:href="#band" y="112" opacity=".20"/><use xlink:href="#band" y="140" opacity=".12"/>
+    <path d="M808 53V32h21m44 0h21v21m0 47v21h-21m-44 0h-21v-21" fill="none" stroke="#f3fffb" stroke-width="3.5" stroke-linecap="round"/>
+    <g transform="translate(38 38)">
+      <circle cx="68" cy="68" r="53" fill="none" stroke="#67daca" stroke-width="13"/>
+      <path d="M9 68C43 135 123 69 111 20L122 15C151 104 51 171 12 91Q7 82 9 68Z" fill="url(#fruit)" stroke="#0a1926" stroke-width="5"/>
+      <path d="M111 20l-3-9 14-5 3 11Z" fill="#ffe074"/>
+      <path d="M37 107Q81 125 115 67" fill="none" stroke="#fff2aa" stroke-width="3" stroke-linecap="round"/>
+    </g>
+    <g font-family="Segoe UI,Arial,sans-serif">
+      <text x="198" y="65" fill="#82e5d3" font-size="16" letter-spacing="3" font-weight="600">DIRECTX 12</text>
+      <text x="195" y="125" fill="#f5fbff" font-size="64" font-weight="700" letter-spacing="-2">Banana-Zero</text>
+      <text x="199" y="164" fill="#c1d5e1" font-size="23">DLSS Neural Rendering</text>
+    </g>
+  </g>
+</svg>

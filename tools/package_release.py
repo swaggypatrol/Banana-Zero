@@ -36,13 +36,16 @@ DLLS = ["dxgi.dll", "banana.nvngx.dll"]
 
 # Name in the zip -> file in the repository. The DLLs come from the build directory.
 CONTENTS = {
-    # Keep the offline installation guide in the ZIP. The repository homepage is the engineering report.
+    # The offline guide shares its banner with the repository homepage.
     "README.md": "GUIDE.md",
+    "docs/banana-zero.svg": "docs/banana-zero.svg",
     "LICENSE.txt": "LICENSE",
     "dlssnr.hdr10.example.ini": "profiles/HDR10/dlssnr.ini",
     "docs/Manual-Colour-zh.md": "docs/Manual-Colour-zh.md",
     "docs/NR_BUDGET.md": "docs/NR_BUDGET.md",
     "docs/DLSSNR_COMPATIBILITY.md": "docs/DLSSNR_COMPATIBILITY.md",
+    "docs/CODE_SIGNING_POLICY.md": "docs/CODE_SIGNING_POLICY.md",
+    "docs/cc-response.json": "docs/cc-response.json",
     "docs/ht-response.json": "docs/ht-response.json",
     "THIRD_PARTY_NOTICES.txt": "THIRD_PARTY_NOTICES.txt",
 }
@@ -180,7 +183,14 @@ def package(tag, build_dir):
         files.append((name, data))
     for name, source in CONTENTS.items():
         with open(os.path.join(ROOT, source), "rb") as f:
-            files.append((name, text_for_zip(f.read())))
+            data = f.read()
+        # The archive renames the license and omits the source tree.
+        if name == "README.md":
+            data = data.replace(b"](LICENSE)", b"](LICENSE.txt)")
+        elif name == "docs/Manual-Colour-zh.md":
+            url = f"https://github.com/swaggypatrol/Banana-Zero/blob/{tag}/tests/shadertest.cpp"
+            data = data.replace(b"](../tests/shadertest.cpp)", f"]({url})".encode("ascii"))
+        files.append((name, text_for_zip(data)))
 
     folder = package_dir(tag)
     os.makedirs(folder, exist_ok=True)

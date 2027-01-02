@@ -7,6 +7,10 @@ captured frame comes out twice, after NR and as DLSS alone. This script makes th
 change NR made on regions it knows, from the pictures themselves: dxgi.dll's own "kept" log line is a prediction, the
 numbers here are what the Output holds.
 
+The GlobalColour comparisons in bright, night and frames target the v0.3 composite.
+Pure NR+ ignores GlobalColour and omits the white balance R/G diagnostic.
+Use tools/bzstats.py for current exposure, shoulder and sky statistics.
+
     python tools/nrloop.py prepare --model <nvngx_dlssnr.dll> --dlss <nvngx_dlss.dll>
     python tools/nrloop.py identity           the rig: NR off and DetailStrength 0 leave DLSS's picture bit for bit
     python tools/nrloop.py bright [--sdr]     the model's white balance on greys from the mid-tones to the top,
@@ -619,6 +623,9 @@ def main():
     if args.command == "prepare":
         prepare(args.model, args.dlss)
         return 0
+    if args.command in ("bright", "night", "frames"):
+        print("Legacy v0.3 experiment. Pure NR+ ignores GlobalColour and omits the white balance R/G diagnostic.",
+              file=sys.stderr)
     os.makedirs(RUNS, exist_ok=True)
     return {"identity": identity, "bright": bright, "night": night_experiment, "frames": frames_experiment}[args.command](args)
 

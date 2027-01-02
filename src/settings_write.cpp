@@ -39,7 +39,7 @@ void Float(char* out, size_t size, float value)
     if (result.ec == std::errc {})
         *result.ptr = '\0';
     else
-        snprintf(out, size, "%.9g", double(value));
+        _snprintf_s_l(out, size, _TRUNCATE, "%.9g", IniLocale(), double(value));
 }
 
 template <typename T> void Tunable(Key* key, const char* name, const ::Tunable<T>& t)

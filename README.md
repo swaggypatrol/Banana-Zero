@@ -1,16 +1,40 @@
-# Banana-Zero
+# ![Banana-Zero · DLSS Neural Rendering for DirectX 12](docs/banana-zero.svg)
 
-Banana-Zero runs **NVIDIA DLSS Neural Rendering (NR)** in DirectX 12 games that already use DLSS Super Resolution or Ray Reconstruction. It chooses where to process each frame, protects the HUD and stabilizes lighting. Press **End** during gameplay to see which route is active.
+**[Download v1.0.1](https://github.com/swaggypatrol/Banana-Zero/releases/tag/v1.0.1)** · [Installation](GUIDE.md#installation) · [Tested games](GUIDE.md#tested-games) · [Troubleshooting](GUIDE.md#troubleshooting) · [中文调整指南](docs/Manual-Colour-zh.md)
 
-**[Download the latest release](https://github.com/swaggypatrol/Banana-Zero/releases/latest)** · [Installation](GUIDE.md#installation) · [Tested games](GUIDE.md#tested-games) · [Settings](GUIDE.md#the-in-game-menu) · [Troubleshooting](GUIDE.md#troubleshooting) · [中文调整指南](docs/Manual-Colour-zh.md)
+Banana-Zero runs NVIDIA **DLSS Neural Rendering** (NR) in DirectX 12 games that already use DLSS Super Resolution or Ray Reconstruction. Set a GPU time target, calibrate once on a scene you care about and keep the selected resolution as the workload changes.
 
-> **Before installing** — Use an RTX 50 series GPU and your own `nvngx_dlssnr.dll`. Install `dxgi.dll` and `banana.nvngx.dll` from the same release. Keep your existing `dlssnr.ini` when upgrading. Avoid online modes and [games with anti-cheat](GUIDE.md#anti-cheat).
+> **Requirements** · RTX 50 series, a compatible DX12 game and your own `nvngx_dlssnr.dll`. Use offline and avoid [anti-cheat environments](GUIDE.md#anti-cheat). The download contains the two Banana-Zero DLLs. NVIDIA supplies the model separately.
 
-## New in v1.0.0
+## First run
 
-NR runs at full resolution by default. To spend less GPU time, open **Model → NR time budget**, choose a textured view and set **Target cost** in milliseconds. On supported 310.9.16 presets, **Auto calibrate** compares several sizes against a full-resolution rendering of that same view. It locks the result so a busier scene won't move the texture grid. The target is approximate.
+1. **Install the pair.** Close the game. Place `dxgi.dll` and `banana.nvngx.dll` from the same release beside the [game executable](GUIDE.md#tested-games), together with your model. Keep `dlssnr.ini` on upgrades. Check for [other DXGI plugins](GUIDE.md#installation) first.
+2. **Enable DLSS in the game and press End.** Leave the pipeline on **Auto**. The green **NR** marker shows where processing actually ran. The text beside it explains any fallback.
+3. **Check the difference.** Use **A/B original** for a temporary comparison, **Split** for a side-by-side view or **NR on** to switch the effect off. Assign a comparison key in **Settings → Shortcuts**.
 
-With **Pass 2** enabled, choose the first model and adjust **Texture** and **Lighting** independently. Calibration can select HT or CC Small FP8 for the second pass and a different size for each pass. [How calibration works](docs/NR_BUDGET.md) · [Upgrade guide](GUIDE.md#installation)
+## Tune the picture
+
+| Goal | In the menu |
+| --- | --- |
+| Switch models | **Model → Weights** selects HT or CC Small FP8 on 310.9.16. The DLL defaults to FP8. Version 310.8 offers HT only. |
+| Spend less GPU time | Enable **Model → NR time budget**, lower **Target cost** in milliseconds and leave **Auto calibrate** on. Full resolution is the default with budgeting off. |
+| Bring out texture without a second lighting change | Enable **Model → Pass 2**. Start at **Texture 1.00** and **Lighting 0.00**. Raise Lighting only if you want broader shading changes. |
+| Keep the game's brightness range | **Pure NR+ → Match game range** matches the original frame's brightness range and limits extreme highlights added by NR in HDR or SDR. |
+| Reduce lighting flicker | **Adaptive** tracks regional changes in NR lighting. With usable depth, sky and ground have separate histories. [Lighting controls](GUIDE.md#adaptive-lighting) |
+
+### Calibrate once, then play
+
+Aim at a view with leaves, stone or fine lettering. Release **Target cost** and wait for **Locked**. Like single-shot autofocus, the search works on one view. On supported 310.9.16 presets it compares **2,304 patches** against full-resolution NR, measuring colour, edge detail and variation between repeated renders. The search keeps the live picture on its previous grid until it commits a choice.
+
+With **Pass 2**, the target covers both passes together. You choose the first model. Calibration can select a different second model and a separate resolution for each pass. A heavier scene can run over budget without shifting the texture grid. Use **Recalibrate** to sample a new view. The target covers NR work only, so actual game FPS will vary.
+
+[How the search works](docs/NR_BUDGET.md) · [HUD protection and frame generation](GUIDE.md#display-stage-and-second-pass) · [Material masks](GUIDE.md#adaptive-material-mask) · [All controls](GUIDE.md#the-in-game-menu)
+
+### What's smaller in v1.0.1
+
+The two DX12 DLLs together are **about 54% smaller** than v1.0.0. The build removes an unused startup shader and unused rendering paths, with no runtime unpacking. It also keeps decimal points consistent when saving settings and restores automatic HDR input statistics in `bzstats.py`. [Build details](docs/LEAN_BUILD.md) · [Version history](GUIDE.md#version-history)
+
+---
 
 ## Inside Banana-Zero
 
@@ -203,7 +227,7 @@ We run the same preset again with independent history. Then we decide how much o
 
 ### Two evaluations, one scene
 
-Pass 2 shares the first pass’s resolution, geometry, motion scale and mask. When Native UI is active, we recover a clean first-pass image before the second evaluation. Both passes use the same weights. A missing frame, reset or changed model setting breaks the second history. Failure leaves pass 1 available.
+In the v0.4.3 measurements, both passes used the same resolution, weights, geometry, motion scale and mask. The [v1.0 calibration](docs/NR_BUDGET.md#native-ui-and-pass-2) can choose different sizes and weights. When Native UI is active, we recover a clean first-pass image before the second evaluation. A missing frame, reset or changed model setting breaks the second history. Failure leaves pass 1 available.
 
 ### What “detail only” means
 
@@ -287,6 +311,6 @@ The release build passed 823 shader, 562 menu and 100 model checks, plus DXGI an
 
 ## Project resources
 
-[Full guide](GUIDE.md) · [Configuration reference](GUIDE.md#dlssnrini) · [Building](GUIDE.md#building) · [Tests](GUIDE.md#tests) · [Version history](GUIDE.md#version-history) · [Changes since v0.4.2](https://github.com/swaggypatrol/Banana-Zero/compare/v0.4.2...v0.4.3)
+[Full guide](GUIDE.md) · [Configuration reference](GUIDE.md#dlssnrini) · [Building](GUIDE.md#building) · [Tests](GUIDE.md#tests) · [Version history](GUIDE.md#version-history) · [Changes since v1.0.0](https://github.com/swaggypatrol/Banana-Zero/compare/v1.0.0...v1.0.1)
 
 Banana-Zero is an independent [MIT-licensed](LICENSE) project. NVIDIA does not endorse or support it. NVIDIA, GeForce, RTX and DLSS are trademarks of NVIDIA Corporation. The NVIDIA model is supplied separately. See the [third-party notices](THIRD_PARTY_NOTICES.txt) and [code signing policy](docs/CODE_SIGNING_POLICY.md).

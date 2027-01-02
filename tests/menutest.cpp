@@ -361,7 +361,10 @@ void TestWrite()
     full.budgetAuto = false;
     full.modelScale = kModelScaleTwoThirds;
     unsigned long error = 0;
+    Check(std::setlocale(LC_ALL, "tr-TR") != nullptr, "write: comma-decimal locale available for saving");
     Check(SettingsWriteIni(g_ini, full, &error), "write: SettingsWriteIni (error %lu)", error);
+    Check(std::localeconv()->decimal_point[0] == ',', "write: saving leaves host locale alone");
+    std::setlocale(LC_ALL, "C");
     loaded = SettingsLoad(g_ini);
     Check(loaded.model == full.model, "write: the model parameters read back the same");
     Check(loaded.lateNR == 2 && Settings{}.lateNR == kStageAuto, "write: explicit scRGB round trips, default Auto");

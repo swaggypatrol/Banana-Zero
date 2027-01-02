@@ -25,7 +25,7 @@ LINE = re.compile(
     r"; largest channel / W in EV: p1 " + NUM + r", p10 " + NUM + r", p50 " + NUM + r", p90 " + NUM +
     r", p99 " + NUM + r", p99.9 " + NUM + r", max ([-+0-9.]+) \(value ([0-9.e+-]+)\)"
     r"; luminance / W: p50 " + NUM + r", p99 " + NUM +
-    r"(?:; Shoulder ([0-9.]+): in it ([0-9.]+)%, compressed >3 EV ([0-9.]+)%)?"
+    r"(?:(?: \[auto HDR input\])?; Shoulder ([0-9.]+): in it ([0-9.]+)%, compressed >3 EV ([0-9.]+)%)?"
     r"; 0 in 8 bits ([0-9.]+)%, black ([0-9.]+)%, negative ([0-9.]+)%, not finite (\d+)"
     r"(?:; (?:Pure NR\+?|unrestricted) \([^;\r\n]*\))?"
     r"(?:; (?:NR contrast|regions) [^;\r\n]*)?(?:; sky [^;\r\n]*)?"
