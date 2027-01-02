@@ -41,6 +41,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <clocale>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -299,10 +300,17 @@ void TestWrite()
     Check(strstr(merged, "Shoulder") == nullptr, "write: a value at its default is not added");
     Check(strstr(merged, "\n\n") == nullptr && strchr(merged, '\n') != nullptr && strstr(merged, "\r\n") != nullptr,
           "write: CRLF kept, no blank lines made");
+    if (char* intensity = strstr(merged, "Intensity = 0.8"))
+        *intensity = 'i'; // A Turkish locale would treat this as a different INI key.
     Check(WriteAll(g_ini, merged), "write: the merged text goes to the test's ini");
     delete[] merged;
 
+    // Simulate a host with a comma decimal separator and dotted/dotless I.
+    const bool turkish = std::setlocale(LC_ALL, "tr-TR") != nullptr;
+    Check(turkish, "write: host locale available");
     Settings loaded = SettingsLoad(g_ini);
+    Check(std::localeconv()->decimal_point[0] == ',', "write: parser leaves host locale alone");
+    std::setlocale(LC_ALL, "C");
     Check(loaded.generation == 1, "write: the file read (generation %u)", loaded.generation);
     Check(!loaded.enabled, "write: Enabled 0 read back");
     Check(!loaded.model.preset.set, "write: Preset not set");
@@ -1046,7 +1054,7 @@ void TestPanel()
     io.DisplaySize = ImVec2(1920.0f, 1200.0f);
     io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures; // no renderer here: the atlas stays unbuilt, allowed
     io.IniFilename = nullptr;
-    io.Fonts->AddFontDefault();
+    io.Fonts->AddFontDefaultBitmap();
 
     g_fakeStatus = {};
     FullInputs();
@@ -1401,7 +1409,7 @@ void TestRangePanel()
     io.DisplaySize = ImVec2(1920.0f, 1080.0f);
     io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
     io.IniFilename = nullptr;
-    io.Fonts->AddFontDefault();
+    io.Fonts->AddFontDefaultBitmap();
     MenuSetOpen(true);
     Frame();
     Frame();
@@ -1453,7 +1461,7 @@ void TestModelPageFirstRun()
     io.DisplaySize = ImVec2(1920.0f, 1200.0f);
     io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
     io.IniFilename = nullptr;
-    io.Fonts->AddFontDefault();
+    io.Fonts->AddFontDefaultBitmap();
     MenuSetOpen(true);
     Frame();
     Frame();
@@ -1910,7 +1918,7 @@ void TestInputGame()
     io.DisplaySize = ImVec2(640.0f, 360.0f);
     io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures; // no renderer here: the atlas stays unbuilt, allowed
     io.IniFilename = nullptr;
-    io.Fonts->AddFontDefault();
+    io.Fonts->AddFontDefaultBitmap();
     ImGui_ImplWin32_Init(game.window);
 
     const RAWINPUTDEVICE gta[2] = { { 1, 2, 0, nullptr }, { 1, 6, 0, nullptr } };
@@ -2214,7 +2222,7 @@ void CreatePanel(MenuTheme theme, int height)
     wcscat_s(fontPath, MAX_PATH, L"\\Fonts\\segoeui.ttf");
     WideCharToMultiByte(CP_UTF8, 0, fontPath, -1, font, sizeof font, nullptr, nullptr);
     if (io.Fonts->AddFontFromFileTTF(font, 20.0f) == nullptr)
-        io.Fonts->AddFontDefault();
+        io.Fonts->AddFontDefaultBitmap();
     MenuStyleApply(theme, float(height) / 1080.0f);
     ImGui::GetStyle().AntiAliasedLinesUseTex = false; // lines drawn as triangles: the atlas's line texels need filtering
 

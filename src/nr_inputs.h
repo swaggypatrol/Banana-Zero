@@ -7,7 +7,7 @@
 enum class NrDepth { None, Hardware, Linear, Relative };
 enum class NrMotion { Unreadable, Scaled, NoScale, BadScale, UncertainSize, Frozen };
 enum class NrFlags { Absent, Creation, Evaluation };
-enum class NrRange { Flag, ExposureHint, AssumedMapped, Override };
+enum class NrRange { AssumedMapped, Flag, ExposureHint, Override };
 enum class NrBlock { None, Source, Params, Output, Depth, Motion, Layout, Format, Writable, State, Model };
 
 struct NrInputs

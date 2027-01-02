@@ -4,6 +4,14 @@
 
 #include "nr_shared.h"
 
+// The shader test harness also dispatches pre-Pure NR modes. Make this a
+// compile-time choice so those reference filters never enter the shipped DXIL.
+#if defined(NR_SHIPPING)
+static const bool kComparison = false;
+#else
+static const bool kComparison = true;
+#endif
+
 ConstantBuffer<NrConstants> g : register(b0);
 Texture2D<float4> gFrame : register(t0);    // the game's Output (see nr_shared.h)
 Texture2D<float4> gModel : register(t1);    // the model's output

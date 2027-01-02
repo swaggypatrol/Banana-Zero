@@ -196,8 +196,9 @@ struct Tracked
     std::atomic<unsigned> outHeight { 0 };
     std::atomic<unsigned> renderWidth { 0 };
     std::atomic<unsigned> renderHeight { 0 };
-    std::atomic<int> createFlags { -1 };
-    std::atomic<int> depthType { -1 }, roughnessMode { -1 };
+    // Track publishes the actual values (including -1 for unknown) before the handle.
+    std::atomic<int> createFlags { 0 };
+    std::atomic<int> depthType { 0 }, roughnessMode { 0 };
 };
 
 // What CreateFeature(SR/RR) was given, as far as we read it.

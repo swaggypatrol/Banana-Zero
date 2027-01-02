@@ -13,6 +13,14 @@
 
 #include "nr_common.hlsli"
 
+// The input and gain histograms are sampled only for menu/log diagnostics.
+// Avoid inlining four copies of their HDR and gain calculations in production.
+#if defined(NR_SHIPPING)
+#define NR_HIST_LOOP [loop]
+#else
+#define NR_HIST_LOOP [unroll]
+#endif
+
 // Scene meters use frame coordinates for depth and motion. stepX/Y carry
 // motion scale here, so map only the model and its input by the size ratio.
 uint2 MeterModelTexel(uint2 q)
@@ -399,7 +407,7 @@ void Stabilize(uint gi)
         }
         if (sky)
             ++skyPixels;
-        else if ((g.flags & NR_FLAG_GAME_LIGHT) && g.nrContrast == 0.0)
+        else if (kComparison && (g.flags & NR_FLAG_GAME_LIGHT) && g.nrContrast == 0.0)
             continue;
         if ((g.flags & NR_FLAG_UI_NATIVE) && DisplayCoverage(gUICoverage.Load(int3(q,0))) > 0.001) continue;
         const uint2 m = MeterModelTexel(q);
@@ -423,10 +431,10 @@ void Stabilize(uint gi)
                 AddLightingSample(moments, square, SkyBand(yp), SkyDeltaEV(inLight, outLight, yp, yo));
             }
             // The independently treated sky must never drive compensation on the ground.
-            if (g.flags & (NR_FLAG_STABLE_SCENE | NR_FLAG_GAME_LIGHT))
+            if (!kComparison || (g.flags & (NR_FLAG_STABLE_SCENE | NR_FLAG_GAME_LIGHT)))
                 continue;
         }
-        if (g.flags & NR_FLAG_GAME_LIGHT)
+        if (kComparison && (g.flags & NR_FLAG_GAME_LIGHT))
         {
             if (Max3(inLight) < 0.50 && yp > 0.0002)
                 AddLightingSample(surfaces, surfaceSquare, SurfaceBand(source), output - source);
@@ -454,17 +462,21 @@ void Stabilize(uint gi)
     InterlockedAdd(sCount[8], moments.z);
     InterlockedAdd(sCount[9], moments.w);
     InterlockedAdd(sCount[10], square);
-    InterlockedAdd(sCount[11], surfaces.x);
-    InterlockedAdd(sCount[12], surfaces.y);
-    InterlockedAdd(sCount[13], surfaces.z);
-    InterlockedAdd(sCount[14], surfaces.w);
-    InterlockedAdd(sCount[15], surfaceSquare);
+    if (kComparison)
+    {
+        InterlockedAdd(sCount[11], surfaces.x);
+        InterlockedAdd(sCount[12], surfaces.y);
+        InterlockedAdd(sCount[13], surfaces.z);
+        InterlockedAdd(sCount[14], surfaces.w);
+        InterlockedAdd(sCount[15], surfaceSquare);
+    }
     GroupMemoryBarrierWithGroupSync();
     if (gi != 0)
         return;
     const float logWhite = (g.flags & NR_FLAG_LINEAR_HDR) ? log2(WhitePoint()) : 0.0;
     SkyHistory(logWhite);
-    if (g.flags & NR_FLAG_STABLE_SCENE)
+    // nr_dx12 always pairs STABILIZE with STABLE_SCENE.
+    if (!kComparison || (g.flags & NR_FLAG_STABLE_SCENE))
     {
         // A thin ridge can still have a useful history when almost the entire view is sky.
         gStats.Store4(NR_REGION_GLOBAL, uint4(0, 0, g.seconds > 0.0 ? 0u : 1u, g.frame));
@@ -505,7 +517,7 @@ void Stabilize(uint gi)
     const float delta = validHistory ? measured.x - previous.z : 0.0;
     const float whiteStep = validHistory ? logWhite - previous.w : 0.0;
     const bool cut = abs(delta) >= 1.5 && abs(delta + whiteStep) >= 1.5;
-    if (g.flags & NR_FLAG_STABLE_SCENE)
+    if (!kComparison || (g.flags & NR_FLAG_STABLE_SCENE))
     {
         gStats.Store4(NR_REGION_GLOBAL, uint4(asuint(whiteStep), asuint(delta),
                       (cut || g.seconds <= 0.0) ? 1u : 0u, g.frame));
@@ -976,7 +988,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         Regions(id.xy >> 4, gi);
         return;
     }
-    if (g.mode == NR_STATS_LIGHT_FIELD)
+    if (kComparison && g.mode == NR_STATS_LIGHT_FIELD)
     {
         LightField(id.xy >> 4, gi);
         return;
@@ -1072,7 +1084,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         sHist[i] = 0;
     if (gi < NR_COUNTS)
         sCount[gi] = 0;
-    if (gi == 0)
+    if (kComparison && gi == 0)
         sWaves = 0;
     GroupMemoryBarrierWithGroupSync();
 
@@ -1087,7 +1099,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         const float white = linearHdr ? WhitePoint() : 1.0;
         const float s = InputShoulder();
         const float heavyAt = s + kHeavyT * (1.0 - s);
-        [unroll] for (uint n = 0; n < 4; ++n)
+        NR_HIST_LOOP for (uint n = 0; n < 4; ++n)
         {
             const uint2 q = id.xy * 2 + uint2(n & 1, n >> 1);
             if (q.x >= g.width || q.y >= g.height)
@@ -1133,7 +1145,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                 ++count[NR_C_DARK];
         }
     }
-    else if (g.mode == NR_STATS_CAST)
+    else if (kComparison && g.mode == NR_STATS_CAST)
     {
         // The white balance's first sums alone (AddGrey), for the composite of a frame without statistics; a frame
         // with them reads the gain pass's, which are the same.
@@ -1155,7 +1167,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         float global[NR_GLOBALS];
         [unroll] for (uint z = 0; z < NR_GLOBALS; ++z)
             global[z] = 0.0;
-        [unroll] for (uint n = 0; n < 4; ++n)
+        NR_HIST_LOOP for (uint n = 0; n < 4; ++n)
         {
             const uint2 q = id.xy * 2 + uint2(n & 1, n >> 1);
             if (q.x >= g.width || q.y >= g.height)
@@ -1176,6 +1188,9 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
             const float3 chroma = ModelChroma(p, o);
             if (abs(chroma.r) + abs(chroma.g) + abs(chroma.b) > 0.05)
                 ++count[NR_C_COLOUR];
+            // Only the old non-Pure output reads the white-balance fit.
+            if (!kComparison)
+                continue;
             // The brightness by the proxy's luminance, the white balance by greyness; each weight at most 1 and each
             // value held to +-2. NrStatsScale gives every sum room in int32 at this model size.
             const float weight = dot(p, kLuma);
@@ -1186,9 +1201,10 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
             global[NR_G_IN_G] += p.g;
             global[NR_G_IN_B] += p.b;
         }
-        AddToGroup(global, gi);
+        if (kComparison)
+            AddToGroup(global, gi);
     }
-    else if (g.mode == NR_STATS_SPREAD)
+    else if (kComparison && g.mode == NR_STATS_SPREAD)
     {
         // The fit's second sums (nr.hlsl's CastTint): the greyish pixels' chroma and tint each less its mean, the mean
         // being the sums the gain or cast pass left in this buffer over their greyness, worked out as CastTint does.
@@ -1246,7 +1262,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
 
     // Merge: every non-empty bin and count once per group (the cast and spread passes: their sums alone).
-    if (g.mode != NR_STATS_CAST && g.mode != NR_STATS_SPREAD)
+    if (!kComparison || (g.mode != NR_STATS_CAST && g.mode != NR_STATS_SPREAD))
     {
         const uint histWords = g.mode == NR_STATS_INPUT ? NR_HIST_BINS * 2 : NR_GAIN_BINS;
         const uint histStart = g.mode == NR_STATS_INPUT ? NR_S_MAX_HIST : NR_S_GAIN_HIST;
@@ -1260,7 +1276,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         if (gi == NR_C_MAX_BITS && sCount[gi] != 0)
             gStats.InterlockedMax((NR_S_COUNTS + gi) * 4, sCount[gi]);
     }
-    if (g.mode != NR_STATS_INPUT && gi < NR_GLOBALS)
+    if (kComparison && g.mode != NR_STATS_INPUT && gi < NR_GLOBALS)
     {
         // The slots in the order of their waves' first threads, not of the waves' arrival, so that the float sum, and
         // its rounding, is the same every run (in arrival order a frame's white balance changed by a step of the

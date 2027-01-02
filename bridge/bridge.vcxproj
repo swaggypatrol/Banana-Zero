@@ -30,6 +30,7 @@
     <!-- Beside dxgi.dll: the game directory holds the two together. The name must contain "nvngx.dll" and must
          not be exactly nvngx.dll. -->
     <OutDir>$(RepoRoot)build\$(Configuration)\</OutDir>
+    <GenerateManifest Condition="'$(Configuration)'=='Release'">false</GenerateManifest>
     <IntDir>$(RepoRoot)build\$(Configuration)\obj\bridge\</IntDir>
     <TargetName>banana.nvngx</TargetName>
     <LinkIncremental>false</LinkIncremental>
@@ -63,6 +64,14 @@
       <Optimization>MaxSpeed</Optimization>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
     </ClCompile>
+    <Link>
+      <OptimizeReferences>true</OptimizeReferences>
+      <!-- Only explicit kernel32 calls, constant initialization and zero-filled globals.
+           No CRT startup, TLS, dynamic initializers or destructors. Keep compiler checks enabled.
+           Remove both settings before adding code that requires runtime initialization. -->
+      <IgnoreAllDefaultLibraries>true</IgnoreAllDefaultLibraries>
+      <NoEntryPoint>true</NoEntryPoint>
+    </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="bridge.cpp" />

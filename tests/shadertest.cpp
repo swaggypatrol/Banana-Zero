@@ -1,5 +1,5 @@
-// shadertest: runs the NR shaders (src/nr.hlsl, src/nr_stats.hlsl and src/nr_fit.hlsl, as the build embeds them in
-// nr_shader.h, nr_stats_shader.h and nr_fit_shader.h) on this PC's D3D12 device over synthetic frames, and checks what
+// shadertest: runs the shipped NR shaders and separate reference builds with legacy modes and nr_fit.hlsl
+// on this PC's D3D12 device over synthetic frames, and checks what
 // they write against a CPU copy of their formulas. No game, no model, nothing written outside this process.
 //
 //   build\Release\shadertest.exe
@@ -49,7 +49,9 @@
 #include <vector>
 
 #include "list_state.h"
-#include "nr_fit_shader.h"
+#include "nr_fit_ref_shader.h"
+#include "nr_ref_shader.h"
+#include "nr_stats_ref_shader.h"
 #include "nr_warp_shader.h"
 #include "nr_output.h"
 #include "nr_white.h"
@@ -503,6 +505,8 @@ struct Gpu
     ID3D12RootSignature* root = nullptr;
     ID3D12PipelineState* nr = nullptr;
     ID3D12PipelineState* stats = nullptr;
+    ID3D12PipelineState* nrRef = nullptr;
+    ID3D12PipelineState* statsRef = nullptr;
     ID3D12PipelineState* fit = nullptr;
     ID3D12PipelineState* warp = nullptr;
     ID3D12DescriptorHeap* heap = nullptr;
@@ -601,7 +605,11 @@ void Init(bool software)
     pipeline.CS = { nr_stats_cso, sizeof nr_stats_cso };
     Must(g.device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&g.stats)),
          "CreateComputePipelineState(nr_stats)");
-    pipeline.CS = { nr_fit_cso, sizeof nr_fit_cso };
+    pipeline.CS = { nr_ref_cso, sizeof nr_ref_cso };
+    Must(g.device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&g.nrRef)), "CreateComputePipelineState(nr_ref)");
+    pipeline.CS = { nr_stats_ref_cso, sizeof nr_stats_ref_cso };
+    Must(g.device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&g.statsRef)), "CreateComputePipelineState(stats_ref)");
+    pipeline.CS = { nr_fit_ref_cso, sizeof nr_fit_ref_cso };
     Must(g.device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&g.fit)), "CreateComputePipelineState(nr_fit)");
     pipeline.CS = { nr_warp_cso, sizeof nr_warp_cso };
     Must(g.device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&g.warp)), "CreateComputePipelineState(nr_warp)");
@@ -860,6 +868,17 @@ void Dispatch(ID3D12PipelineState* pipeline, unsigned table, const NrConstants& 
     ID3D12DescriptorHeap* heaps[] = { g.heap };
     g.list->SetDescriptorHeaps(1, heaps);
     g.list->SetComputeRootSignature(g.root);
+    // Exercise the actual DLL shaders for current settings. The comparison cases
+    // below can also request raw NR, legacy composite or non-regional lighting.
+    constexpr unsigned pure = NR_FLAG_PURE | NR_FLAG_PROTECT;
+    const bool legacy = (c.flags & pure) != pure || (c.flags & (NR_FLAG_CAST | NR_FLAG_GAME_LIGHT)) ||
+                        ((c.flags & NR_FLAG_STABILIZE) && !(c.flags & NR_FLAG_STABLE_SCENE));
+    if (pipeline == g.nr && legacy && (c.mode == NR_MODE_COMPOSITE || c.mode == NR_MODE_RANGE_SAMPLE))
+        pipeline = g.nrRef;
+    if (pipeline == g.stats && (c.mode == NR_STATS_CAST || c.mode == NR_STATS_SPREAD ||
+                                c.mode == NR_STATS_LIGHT_FIELD || (legacy && c.mode == NR_STATS_STABILIZE) ||
+                                (legacy && c.mode == NR_STATS_GAIN)))
+        pipeline = g.statsRef;
     g.list->SetPipelineState(pipeline);
     g.list->SetComputeRoot32BitConstants(0, NR_CONSTANTS_DWORDS, &c, 0);
     D3D12_GPU_DESCRIPTOR_HANDLE handle = g.heap->GetGPUDescriptorHandleForHeapStart();
@@ -1017,7 +1036,7 @@ NrConstants Constants(const Scene& s, const Setup& u, uint32_t mode)
     settings.adaptive = u.stability == ExposureStability::Scene || u.stability == ExposureStability::Game;
     settings.nrSky = u.nrSky;
     NrSetOutput(c, settings);
-    // Generate old flags only for reference comparisons, using the same compiled shaders.
+    // Generate old flags only for the comparison shaders.
     if (u.outputMode != OutputMode::PurePlus)
     {
         c.flags = 0;
@@ -1540,8 +1559,11 @@ void CheckStats(Scene& s, const Setup& u, const std::vector<uint8_t>& modelBytes
     Dispatch(g.stats, input, Constants(s, u, NR_STATS_INPUT), Groups(s.width, 32), Groups(s.height, 32));
     UavBarrier(stats);
     Dispatch(g.stats, gain, Constants(s, u, NR_STATS_GAIN), Groups(s.width, 32), Groups(s.height, 32));
-    UavBarrier(stats);
-    Dispatch(g.stats, gain, Constants(s, u, NR_STATS_SPREAD), Groups(s.width, 32), Groups(s.height, 32));
+    if (u.outputMode != OutputMode::PurePlus)
+    {
+        UavBarrier(stats);
+        Dispatch(g.statsRef, gain, Constants(s, u, NR_STATS_SPREAD), Groups(s.width, 32), Groups(s.height, 32));
+    }
     Barrier(s.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Barrier(s.proxy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     const std::vector<uint32_t> w = ReadBuffer(stats, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -1581,21 +1603,24 @@ void CheckStats(Scene& s, const Setup& u, const std::vector<uint8_t>& modelBytes
               SameHistogram(w.data() + NR_S_LUM_HIST, e.lumHist, NR_HIST_BINS, slack) &&
               SameHistogram(w.data() + NR_S_GAIN_HIST, e.gainHist, NR_GAIN_BINS, slack),
           "statistics, %s: the three histograms", s.format->name);
-    // The frame-wide sums: within a rounding per group (1/64 each) and the GPU's float sums.
-    bool globalRight = true;
-    double worst = 0.0;
-    for (unsigned i = 0; i < NR_GLOBALS; ++i)
+    if (u.outputMode != OutputMode::PurePlus)
     {
-        const double got = double(int32_t(w[NR_S_GLOBAL + i])) / StatsScale(s, u);
-        const double error = std::fabs(got - e.global[i]);
-        worst = std::max(worst, error);
-        globalRight = globalRight && error <= 0.5 + 1.0e-4 * std::fabs(e.global[i]);
+        // The frame-wide sums: within a rounding per group (1/64 each) and the GPU's float sums.
+        bool globalRight = true;
+        double worst = 0.0;
+        for (unsigned i = 0; i < NR_GLOBALS; ++i)
+        {
+            const double got = double(int32_t(w[NR_S_GLOBAL + i])) / StatsScale(s, u);
+            const double error = std::fabs(got - e.global[i]);
+            worst = std::max(worst, error);
+            globalRight = globalRight && error <= 0.5 + 1.0e-4 * std::fabs(e.global[i]);
+        }
+        Check(globalRight && e.global[NR_G_WEIGHT] > 1.0,
+              "statistics, %s: the frame-wide sums (weight %.2f, gain %.3f, greyness %.2f, tint R %.3f B %.3f), worst "
+              "%.3f off",
+              s.format->name, e.global[NR_G_WEIGHT], e.global[NR_G_GAIN], e.global[NR_G_GREY], e.global[NR_G_TINT_R],
+              e.global[NR_G_TINT_B], worst);
     }
-    Check(globalRight && e.global[NR_G_WEIGHT] > 1.0,
-          "statistics, %s: the frame-wide sums (weight %.2f, gain %.3f, greyness %.2f, tint R %.3f B %.3f), worst "
-          "%.3f off",
-          s.format->name, e.global[NR_G_WEIGHT], e.global[NR_G_GAIN], e.global[NR_G_GREY], e.global[NR_G_TINT_R],
-          e.global[NR_G_TINT_B], worst);
     Check(Bits(c[NR_C_WHITE]) == WhiteOf(u) && Bits(c[NR_C_EXPOSURE]) == (u.useExposure ? u.exposure : 0.0f) &&
               Bits(c[NR_C_MAX_BITS]) == e.largest,
           "statistics, %s: white point %g (want %g), exposure %g, largest value %g (want %g)", s.format->name,
@@ -4972,6 +4997,12 @@ void TestLinear(const Format& f, UINT border)
     Setup statsExposure = exposure;
     statsExposure.frame = 777;
     CheckStats(s, statsExposure, Encode(mixed));
+    // Check the shipping histograms without the comparison-only grey fit.
+    Setup production = base;
+    production.outputMode = OutputMode::PurePlus;
+    CheckStats(s, production, brighterBytes);
+    statsExposure.outputMode = OutputMode::PurePlus;
+    CheckStats(s, statsExposure, Encode(mixed));
     CheckMeter(s);
     CheckCast(s, base);
     CheckGreyPrior(s, base);
@@ -5988,9 +6019,9 @@ int main(int argc, char** argv)
     TestWideDisplay();
     D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
     g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof options);
-    Say("shadertest: nr_cso %zu bytes, nr_stats_cso %zu bytes, nr_fit_cso %zu bytes, typed UAV loads of the "
+    Say("shadertest: nr_cso %zu bytes, nr_stats_cso %zu bytes, nr_fit_ref_cso %zu bytes, typed UAV loads of the "
         "additional formats: %s",
-        sizeof nr_cso, sizeof nr_stats_cso, sizeof nr_fit_cso, options.TypedUAVLoadAdditionalFormats ? "yes" : "no");
+        sizeof nr_cso, sizeof nr_stats_cso, sizeof nr_fit_ref_cso, options.TypedUAVLoadAdditionalFormats ? "yes" : "no");
     TestLinear(kHalf, 4); // inside a larger texture, as a game with an output subrect
     TestLinear(kSmall, 0);
     TestDisplayEncoded(kUnorm);
