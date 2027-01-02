@@ -1,25 +1,15 @@
-// nrprobe: does the real NR model accept our bridge, our Init_Ext arguments and our own parameter blocks, and does
-// it produce a picture? A standalone console program: no game, no injection, nothing written to a game directory.
-// Needs the NVIDIA driver, an RTX 50 and the user's copy of nvngx_dlssnr.dll (read only).
+// nrprobe: run NR through the NVIDIA driver's D3D12 NGX core. Requires the
+// user's unmodified nvngx_dlssnr.dll. No game or game-directory writes.
 //
-//   build\Release\nrprobe.exe [--model <path\nvngx_dlssnr.dll>] [--size WxH] [--evaluates N] [--init N]
-//                             [--capability] [--no-model-shutdown] [--no-core-shutdown] [--nvapi-first]
-//                             [--tuning] [--dumps <folder>] [--subrects]
+//   build\Release\nrprobe.exe [--model <path\nvngx_dlssnr.dll>] [--size WxH] [--evaluates N]
+//                             [--nvapi-first] [--tuning] [--dumps <folder>] [--subrects]
 //                             [--preset N] [--mask-blend 0..3] [--mask-tests] [--preset-tests]
+//                             [--ui-tests] [--runtime-tests] [--response-dir <folder>]
 //
-// It makes the same calls in the same order as dxgi.dll's NR pass (src/nr_dx12.cpp), one line of output per step,
-// and stops at the first step that fails: device, the driver's core and its Init, the bridge from beside this exe,
-// the model, the Init_Ext ladder, the parameter blocks, CreateFeature on a command list, then N
-// evaluations over a synthetic frame with the output read back and compared with the input. --init N runs only the
-// Nth attempt of the ladder (1..5). --capability uses the core's capability block for everything instead of
-// AllocateParameters. The exit code is 0 when the feature was created and every evaluation succeeded.
-//
-// The teardown is the same as dxgi.dll's when a game shuts NGX down: ReleaseFeature, the model's own Shutdown1
-// through the bridge, then the core's Shutdown1. Left to its DLL_PROCESS_DETACH instead, the model's clean-up
-// faulted inside NvAPI at process exit; the three switches vary the teardown to show what the fault
-// depends on: --no-model-shutdown skips the model's Shutdown1, --no-core-shutdown skips the core's, --nvapi-first
-// has this exe initialise NvAPI before anything else and never unload it, as a game does. The verdict line (PASS or
-// FAIL) is printed before any shutdown; whether the process then exits cleanly is what its exit code shows.
+// The model directory is supplied to NGX before Init_Ext. The driver owns
+// model loading, validation and teardown. The capability block is reserved
+// for discovery and stats. Every feature uses private create/evaluate blocks.
+// A successful run includes feature, parameter and core cleanup.
 //
 // --tuning then measures, on the same feature, what the model does with its parameters, its motion vectors and its
 // control mask (Tuning, below: T0 to T8): that its six parameters act when written at every evaluation and not when
@@ -129,18 +119,39 @@ bool FileExists(const std::wstring& path)
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
-std::wstring ExeFolder()
+// NGX can also discover models in its cache. Refuse to attribute a result
+// to --model unless the module selected by the driver matches the request.
+bool ModelPath(std::wstring& path)
 {
-    wchar_t path[MAX_PATH];
-    const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    std::wstring folder(path, length);
-    return folder.substr(0, folder.find_last_of(L'\\'));
+    std::wstring full(32768, L'\0');
+    const DWORD n = GetFullPathNameW(path.c_str(), DWORD(full.size()), full.data(), nullptr);
+    if (!n || n >= full.size()) return false;
+    full.resize(n);
+    const auto slash = full.find_last_of(L'\\');
+    if (slash == std::wstring::npos || _wcsicmp(full.c_str() + slash + 1, L"nvngx_dlssnr.dll") != 0)
+        return false;
+    path = std::move(full);
+    return FileExists(path);
+}
+
+HMODULE LoadedModel(const std::wstring& expected)
+{
+    const HMODULE module = GetModuleHandleW(L"nvngx_dlssnr.dll");
+    std::wstring loaded(32768, L'\0');
+    const DWORD n = module ? GetModuleFileNameW(module, loaded.data(), DWORD(loaded.size())) : 0;
+    if (!n || n >= loaded.size()) return nullptr;
+    loaded.resize(n);
+    Say("NGX selected model: %s", Utf8(loaded).c_str());
+    if (!ModelPath(loaded) ||
+        CompareStringOrdinal(loaded.c_str(), -1, expected.c_str(), -1, TRUE) != CSTR_EQUAL)
+        return nullptr;
+    return module;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // NGX's own log lines, capped.
 
-unsigned g_ngxLines = 0;
+std::atomic<unsigned> g_ngxLines{};
 
 void NVSDK_CONV OnNgxLog(const char* message, NVSDK_NGX_Logging_Level level, NVSDK_NGX_Feature feature)
 {
@@ -298,36 +309,6 @@ void Barrier(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOU
     g.list->ResourceBarrier(1, &barrier);
 }
 
-// Records a copy of `rows` (rowBytes each, tightly packed) into a texture that is in COPY_DEST, leaving it in
-// `after`. The staging buffer is kept until the process ends.
-bool Upload(ID3D12Resource* texture, const void* rows, unsigned rowBytes, unsigned height, D3D12_RESOURCE_STATES after)
-{
-    const D3D12_RESOURCE_DESC desc = texture->GetDesc();
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
-    UINT64 total = 0;
-    g.device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &total);
-    ID3D12Resource* staging = MakeBuffer(D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_STATE_GENERIC_READ);
-    if (staging == nullptr)
-        return false;
-    uint8_t* mapped = nullptr;
-    if (FAILED(staging->Map(0, nullptr, reinterpret_cast<void**>(&mapped))))
-        return false;
-    for (unsigned y = 0; y < height; ++y)
-        std::memcpy(mapped + footprint.Offset + UINT64(y) * footprint.Footprint.RowPitch,
-                    static_cast<const uint8_t*>(rows) + size_t(y) * rowBytes, rowBytes);
-    staging->Unmap(0, nullptr);
-    D3D12_TEXTURE_COPY_LOCATION from = {};
-    from.pResource = staging;
-    from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    from.PlacedFootprint = footprint;
-    D3D12_TEXTURE_COPY_LOCATION to = {};
-    to.pResource = texture;
-    to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    g.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
-    Barrier(texture, D3D12_RESOURCE_STATE_COPY_DEST, after);
-    return true;
-}
-
 // Reads a texture back (it is in `state`, and is again on return). Rows of `rowPitch` bytes.
 bool Readback(ID3D12Resource* texture, D3D12_RESOURCE_STATES state, std::vector<uint8_t>* out, unsigned* rowPitch)
 {
@@ -335,7 +316,8 @@ bool Readback(ID3D12Resource* texture, D3D12_RESOURCE_STATES state, std::vector<
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
     UINT64 total = 0;
     g.device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &total);
-    ID3D12Resource* buffer = MakeBuffer(D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
+    Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+    buffer.Attach(MakeBuffer(D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST));
     if (buffer == nullptr)
         return false;
     Barrier(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -343,7 +325,7 @@ bool Readback(ID3D12Resource* texture, D3D12_RESOURCE_STATES state, std::vector<
     from.pResource = texture;
     from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     D3D12_TEXTURE_COPY_LOCATION to = {};
-    to.pResource = buffer;
+    to.pResource = buffer.Get();
     to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     to.PlacedFootprint = footprint;
     g.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
@@ -355,7 +337,6 @@ bool Readback(ID3D12Resource* texture, D3D12_RESOURCE_STATES state, std::vector<
         return false;
     out->assign(mapped + footprint.Offset, mapped + footprint.Offset + UINT64(footprint.Footprint.RowPitch) * desc.Height);
     buffer->Unmap(0, nullptr);
-    buffer->Release();
     *rowPitch = footprint.Footprint.RowPitch;
     return true;
 }
@@ -442,18 +423,6 @@ std::wstring FindCore()
 
 using CoreInitExt = NVSDK_NGX_Result(__cdecl*)(unsigned long long, const wchar_t*, ID3D12Device*, int,
                                                const NVSDK_NGX_FeatureCommonInfo*);
-using GetParams = NVSDK_NGX_Result(__cdecl*)(NVSDK_NGX_Parameter**);
-using Shutdown1 = NVSDK_NGX_Result(__cdecl*)(ID3D12Device*);
-
-using BzLoad = int(__cdecl*)(const wchar_t*);
-using BzInit = int(__cdecl*)(unsigned long long, const wchar_t*, void*, int, const void*);
-using BzPopulate = int(__cdecl*)(void*);
-using BzCreate = int(__cdecl*)(void*, int, void*, void**);
-using BzEvaluate = int(__cdecl*)(void*, const void*, void*, void*);
-using BzRelease = int(__cdecl*)(void*);
-using BzShutdown = int(__cdecl*)(void*);
-using BzBuild = const char*(__cdecl*)();
-
 // %LOCALAPPDATA%\Banana-Zero\ngx, created; empty if that cannot be.
 std::wstring OurDataPath()
 {
@@ -475,10 +444,6 @@ struct Options
     unsigned width = 1920;
     unsigned height = 1080;
     unsigned evaluates = 5;
-    int init = 0; // 0: the whole ladder
-    bool capability = false;
-    bool modelShutdown = true;
-    bool coreShutdown = true;
     bool nvapiFirst = false;
     bool tuning = false;
     bool subrects = false;
@@ -512,14 +477,13 @@ bool ParseOptions(int argc, wchar_t** argv, Options* options)
         }
         else if (arg == L"--evaluates" && hasValue)
             options->evaluates = unsigned(wcstoul(argv[++i], nullptr, 10));
-        else if (arg == L"--init" && hasValue)
-            options->init = int(wcstoul(argv[++i], nullptr, 10));
-        else if (arg == L"--capability")
-            options->capability = true;
-        else if (arg == L"--no-model-shutdown")
-            options->modelShutdown = false;
-        else if (arg == L"--no-core-shutdown")
-            options->coreShutdown = false;
+        else if (arg == L"--init" || arg == L"--capability" || arg == L"--no-model-shutdown" ||
+                 arg == L"--no-core-shutdown")
+        {
+            Say("%s is obsolete: the NGX core owns model init/shutdown and private parameters are required.",
+                Utf8(arg).c_str());
+            return false;
+        }
         else if (arg == L"--nvapi-first")
             options->nvapiFirst = true;
         else if (arg == L"--tuning")
@@ -627,14 +591,108 @@ ID3D12Resource* MakeOutput(unsigned width, unsigned height)
                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 }
 
-// The model's entry points through the bridge, and the core's AllocateParameters (nullptr with --capability).
+// All D3D12 entry points belong to the same driver core. Keep the owner on
+// the stack so early failures also unwind handles, blocks, then the core.
 struct Model
 {
-    BzPopulate populate = nullptr;
-    BzCreate create = nullptr;
-    BzEvaluate evaluate = nullptr;
-    BzRelease release = nullptr;
-    GetParams allocate = nullptr;
+    HMODULE core{};
+    CoreInitExt init{};
+    decltype(&NVSDK_NGX_D3D12_GetCapabilityParameters) getCaps{};
+    decltype(&NVSDK_NGX_D3D12_AllocateParameters) allocate{};
+    decltype(&NVSDK_NGX_D3D12_DestroyParameters) destroy{};
+    decltype(&NVSDK_NGX_D3D12_CreateFeature) createFeature{};
+    decltype(&NVSDK_NGX_D3D12_EvaluateFeature) evaluateFeature{};
+    decltype(&NVSDK_NGX_D3D12_ReleaseFeature) releaseFeature{};
+    decltype(&NVSDK_NGX_D3D12_Shutdown1) shutdown{};
+    NVSDK_NGX_Parameter* capability{};
+    mutable std::vector<NVSDK_NGX_Parameter*> blocks;
+    mutable std::vector<NVSDK_NGX_Handle*> features;
+    bool initialized{};
+    mutable bool failed{};
+
+    Model() = default;
+    Model(const Model&) = delete;
+    Model& operator=(const Model&) = delete;
+    ~Model() { close(); }
+
+    bool load(const std::wstring& path)
+    {
+        core = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!core) return false;
+        init = Proc<CoreInitExt>(core, "NVSDK_NGX_D3D12_Init_Ext");
+        getCaps = Proc<decltype(getCaps)>(core, "NVSDK_NGX_D3D12_GetCapabilityParameters");
+        allocate = Proc<decltype(allocate)>(core, "NVSDK_NGX_D3D12_AllocateParameters");
+        destroy = Proc<decltype(destroy)>(core, "NVSDK_NGX_D3D12_DestroyParameters");
+        createFeature = Proc<decltype(createFeature)>(core, "NVSDK_NGX_D3D12_CreateFeature");
+        evaluateFeature = Proc<decltype(evaluateFeature)>(core, "NVSDK_NGX_D3D12_EvaluateFeature");
+        releaseFeature = Proc<decltype(releaseFeature)>(core, "NVSDK_NGX_D3D12_ReleaseFeature");
+        shutdown = Proc<decltype(shutdown)>(core, "NVSDK_NGX_D3D12_Shutdown1");
+        return init && getCaps && allocate && destroy && createFeature && evaluateFeature && releaseFeature && shutdown;
+    }
+
+    NVSDK_NGX_Parameter* block() const
+    {
+        NVSDK_NGX_Parameter* p{};
+        const auto result = allocate(&p);
+        if (result != NVSDK_NGX_Result_Success || !p || p == capability ||
+            std::find(blocks.begin(), blocks.end(), p) != blocks.end())
+        {
+            Say("core AllocateParameters failed or returned a shared block: 0x%08X", unsigned(result));
+            return nullptr;
+        }
+        blocks.push_back(p);
+        return p;
+    }
+
+    NVSDK_NGX_Result create(NVSDK_NGX_Parameter* p, NVSDK_NGX_Handle** out) const
+    {
+        const auto result = createFeature(g.list, NVSDK_NGX_Feature(18), p, out);
+        if (result != NVSDK_NGX_Result_Success || !*out) return result;
+        if (std::find(features.begin(), features.end(), *out) != features.end())
+            return NVSDK_NGX_Result_FAIL_FeatureAlreadyExists;
+        features.push_back(*out);
+        return result;
+    }
+
+    NVSDK_NGX_Result evaluate(const void* handle, NVSDK_NGX_Parameter* p) const
+    {
+        return evaluateFeature(g.list, static_cast<const NVSDK_NGX_Handle*>(handle), p, nullptr);
+    }
+
+    NVSDK_NGX_Result release(void* handle) const
+    {
+        const auto it = std::find(features.begin(), features.end(), handle);
+        if (it == features.end()) return NVSDK_NGX_Result_FAIL_FeatureNotFound;
+        const auto result = releaseFeature(*it);
+        features.erase(it);
+        if (result != NVSDK_NGX_Result_Success) failed = true;
+        return result;
+    }
+
+    bool close()
+    {
+        if (!core) return !failed;
+        while (!features.empty()) release(features.back());
+        const auto dispose = [&](NVSDK_NGX_Parameter* p) {
+            const auto result = destroy(p);
+            if (result == NVSDK_NGX_Result_Success) return;
+            Say("core DestroyParameters(%s) -> 0x%08X %s", p == capability ? "capability" : "private",
+                unsigned(result), ResultName(int(result)));
+            failed = true;
+        };
+        for (auto it = blocks.rbegin(); it != blocks.rend(); ++it) dispose(*it);
+        if (capability) dispose(capability);
+        if (initialized)
+        {
+            Say("core DestroyParameters: %zu private, %u capability", blocks.size(), unsigned(capability != nullptr));
+            const auto result = shutdown(g.device);
+            Say("core Shutdown1 -> 0x%08X %s", unsigned(result), ResultName(int(result)));
+            if (result != NVSDK_NGX_Result_Success) failed = true;
+        }
+        FreeLibrary(core);
+        core = nullptr;
+        return !failed;
+    }
 };
 
 // Selected once before model creation; reused by every auxiliary feature and every evaluation.
@@ -712,27 +770,19 @@ void SetInputs(NVSDK_NGX_Parameter* p, const Inputs& in, unsigned reset)
         p->Set("DLSSNR.MaskBlendMode", ModelMaskBlendMode(g_modelCapabilities, g_requestedModel, ModelSkyMask {}));
 }
 
-// A feature of its own for a test, from a fresh pair of parameter blocks (left allocated, as dxgi.dll leaves its
-// own). `atCreate`, when given, is written into the creation block as well. nullptr on failure, said why.
+// A fresh feature and two private blocks. Optional tunables go into creation only.
 void* CreateOwn(const Model& m, unsigned width, unsigned height, const Tunables* atCreate,
                 NVSDK_NGX_Parameter** evalBlock)
 {
-    NVSDK_NGX_Parameter* create = nullptr;
-    NVSDK_NGX_Parameter* evaluate = nullptr;
-    if (m.allocate == nullptr || m.allocate(&create) != NVSDK_NGX_Result_Success ||
-        m.allocate(&evaluate) != NVSDK_NGX_Result_Success || create == nullptr || evaluate == nullptr)
-    {
-        Say("    no parameter blocks of our own for another feature");
-        return nullptr;
-    }
-    m.populate(create);
-    m.populate(evaluate);
+    auto* create = m.block();
+    auto* evaluate = create ? m.block() : nullptr;
+    if (!evaluate) return nullptr;
     ModelFillCreate(create, width, height, g_requestedModel);
     if (atCreate != nullptr)
         SetTunables(create, *atCreate);
-    void* handle = nullptr;
-    const int r = m.create(g.list, 18, create, &handle);
-    const double ms = Submit("create");
+    NVSDK_NGX_Handle* handle{};
+    const int r = m.create(create, &handle);
+    const double ms = r == NVSDK_NGX_Result_Success && handle ? Submit("create") : -1.0;
     if (r != NVSDK_NGX_Result_Success || handle == nullptr || ms < 0.0)
     {
         Say("    CreateFeature(%ux%u) -> 0x%08X %s", width, height, unsigned(r), ResultName(r));
@@ -745,7 +795,7 @@ void* CreateOwn(const Model& m, unsigned width, unsigned height, const Tunables*
 bool EvaluateOnce(const Model& m, void* handle, NVSDK_NGX_Parameter* p, const Inputs& in, unsigned reset)
 {
     SetInputs(p, in, reset);
-    const int r = m.evaluate(g.list, handle, p, nullptr);
+    const int r = m.evaluate(handle, p);
     const double ms = Submit("evaluate");
     if (r != NVSDK_NGX_Result_Success || ms < 0.0)
     {
@@ -1120,11 +1170,6 @@ void Tuning6(const Model& m, const std::wstring& folderGiven)
             return;
         }
         folder = std::wstring(local) + L"\\Banana-Zero\\dumps";
-    }
-    if (m.allocate == nullptr)
-    {
-        Note("T6 skipped: --capability has no parameter blocks of our own for more features");
-        return;
     }
     std::vector<std::wstring> files;
     WIN32_FIND_DATAW found;
@@ -1875,11 +1920,6 @@ void PresetTests12(const Model& m, void* handle, NVSDK_NGX_Parameter* p, const I
         Note("T12 skipped: this DLL has a single weight set");
         return;
     }
-    if (m.allocate == nullptr)
-    {
-        Note("T12 skipped: it needs parameter blocks of our own (not --capability)");
-        return;
-    }
     constexpr unsigned kFrames = 3;
     const Tunables defaults;
     std::vector<float> main, main2;
@@ -1965,7 +2005,7 @@ void Subrects9(const Model& m, void* handle, NVSDK_NGX_Parameter* evalBlock, con
         {
             SetTunables(evalBlock, defaults);
             SetInputs(evalBlock, in, i == 0 ? 1u : 0u);
-            const int r = m.evaluate(g.list, handle, evalBlock, nullptr);
+            const int r = m.evaluate(handle, evalBlock);
             const double ms = Submit("evaluate");
             if (r != NVSDK_NGX_Result_Success || ms < 0.0)
             {
@@ -2047,7 +2087,7 @@ void Subrects9(const Model& m, void* handle, NVSDK_NGX_Parameter* evalBlock, con
                 {
                     SetTunables(ownBlock, defaults);
                     SetInputs(ownBlock, mine, i == 0 ? 1u : 0u);
-                    const int r = m.evaluate(g.list, own, ownBlock, nullptr);
+                    const int r = m.evaluate(own, ownBlock);
                     const double ms = Submit("evaluate");
                     ownOk = r == NVSDK_NGX_Result_Success && ms >= 0.0;
                     if (ownOk && i >= kWarm)
@@ -2342,8 +2382,6 @@ void Tuning(const Model& m, void* handle, NVSDK_NGX_Parameter* evalBlock, const 
     NVSDK_NGX_Parameter* evalBlock2 = nullptr;
     if (!Run(m, handle, evalBlock, in, &atCreate, kFrames, &perFrame))
         Expect(false, "T2 the run with the values written at evaluation");
-    else if (m.allocate == nullptr)
-        Note("T2 skipped: --capability has no parameter blocks of our own for a second feature");
     else if (void* second = CreateOwn(m, w, h, &atCreate, &evalBlock2); second == nullptr)
         Expect(false, "T2 a second feature with the values in its creation block");
     else
@@ -2433,23 +2471,31 @@ void Tuning(const Model& m, void* handle, NVSDK_NGX_Parameter* evalBlock, const 
     Tuning7(m, handle, evalBlock, in);
     Tuning8(m, handle, evalBlock, in, base, same, differs);
 }
-} // namespace
 
-constexpr int kFaulted = -1;
-
-// Calls a shutdown function under a structured exception handler. Its own function because SEH cannot share a
-// frame with objects that need unwinding.
-template <typename Function, typename Argument> int Guarded(Function function, Argument argument)
+// Outlive the NGX session on all exit paths. Uploads and readbacks are
+// fenced by Submit, including the shared staging buffer used by the sweeps.
+struct ProbeGpu
 {
-    __try
+    Microsoft::WRL::ComPtr<ID3D12Resource> colour, depth, motion, output;
+    ~ProbeGpu()
     {
-        return int(function(argument));
+        Lab::Forget();
+        if (g_staging) g_staging->Release();
+        output.Reset();
+        motion.Reset();
+        depth.Reset();
+        colour.Reset();
+        if (g.event) CloseHandle(g.event);
+        if (g.fence) g.fence->Release();
+        if (g.list) g.list->Release();
+        if (g.allocator) g.allocator->Release();
+        if (g.queue) g.queue->Release();
+        if (g.device) g.device->Release();
+        if (g.adapter) g.adapter->Release();
+        if (g.factory) g.factory->Release();
     }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        return kFaulted;
-    }
-}
+};
+} // namespace
 
 // NvAPI as a game holds it: nvapi64.dll loaded and NvAPI_Initialize called by the exe itself, never unloaded.
 // nvapi_QueryInterface(0x0150E828) is NvAPI_Initialize; 0 is NVAPI_OK.
@@ -2475,8 +2521,7 @@ int wmain(int argc, wchar_t** argv)
 {
     Options options;
     if (!ParseOptions(argc, argv, &options))
-        return Fail("usage: nrprobe [--model <path>] [--size WxH] [--evaluates N] [--init N] [--capability]\n"
-                    "               [--no-model-shutdown] [--no-core-shutdown] [--nvapi-first] [--tuning]\n"
+        return Fail("usage: nrprobe [--model <path>] [--size WxH] [--evaluates N] [--nvapi-first] [--tuning]\n"
                     "               [--dumps <folder>] [--subrects] [--preset N] [--mask-blend 0..3] [--mask-tests]\n"
                     "               [--preset-tests] [--ui-tests] [--runtime-tests] [--response-dir <folder>]\n"
                     "               [--lab-dir <folder>] [--observe-allocations | --lab-workspace | --lab-readout]");
@@ -2493,8 +2538,8 @@ int wmain(int argc, wchar_t** argv)
             }
         }
     }
-    if (options.model.empty() || !FileExists(options.model))
-        return Fail("no model: give --model <path\\nvngx_dlssnr.dll>");
+    if (options.model.empty() || !ModelPath(options.model))
+        return Fail("give --model <path\\nvngx_dlssnr.dll> pointing to the original NVIDIA file");
     g_modelCapabilities = ModelInspectFile(options.model.c_str());
     g_requestedModel.preset = { true, options.preset };
     g_requestedModel.maskBlendMode = { true, options.maskBlendMode };
@@ -2506,143 +2551,56 @@ int wmain(int argc, wchar_t** argv)
         options.preset, g_modelCapabilities.ResolvePreset(options.preset),
         g_modelCapabilities.Known() ? "known version profile" : "unknown, DLL decides", options.maskBlendMode);
     Say("frame: %ux%u, %u evaluations", options.width, options.height, options.evaluates);
-    Say("teardown: model Shutdown1 %s, core Shutdown1 %s, NvAPI initialised by this exe first: %s",
-        options.modelShutdown ? "yes" : "no (--no-model-shutdown)",
-        options.coreShutdown ? "yes" : "no (--no-core-shutdown)", options.nvapiFirst ? "yes" : "no");
+    Say("teardown: NGX core owns feature lifetime, NvAPI first: %s", options.nvapiFirst ? "yes" : "no");
     if (options.nvapiFirst)
         InitialiseNvapiFirst();
 
-    // The device.
+    ProbeGpu gpu;
     if (!CreateGpu())
         return Fail("no D3D12 device on an NVIDIA adapter");
     Say("device: created");
 
-    // The driver's core, initialised as a game would, so that its AllocateParameters works.
     const std::wstring corePath = FindCore();
     if (corePath.empty())
         return Fail("the driver's _nvngx.dll was not found");
-    const HMODULE core = LoadLibraryW(corePath.c_str());
-    if (core == nullptr)
-        return Fail("%s did not load (%lu)", Utf8(corePath).c_str(), GetLastError());
+    const auto slash = options.model.find_last_of(L'\\');
+    const std::wstring modelDir = options.model.substr(0, slash == 2 ? 3 : slash);
+    const wchar_t* paths[] = { modelDir.c_str() };
+    NVSDK_NGX_FeatureCommonInfo info{};
+    info.PathListInfo = { paths, 1 };
+    info.LoggingInfo = { &OnNgxLog, NVSDK_NGX_LOGGING_LEVEL_ON, true };
+    std::wstring dataPath = OurDataPath();
+    if (dataPath.empty())
+    {
+        wchar_t temp[MAX_PATH]{};
+        const auto n = GetTempPathW(MAX_PATH, temp);
+        if (!n || n >= MAX_PATH) return Fail("no writable NGX data directory");
+        dataPath = temp;
+    }
+    Model model;
+    if (!model.load(corePath))
+        return Fail("cannot load all required D3D12 NGX exports from %s (%lu)", Utf8(corePath).c_str(), GetLastError());
     Say("core: %s", Utf8(corePath).c_str());
-    const auto coreInit = Proc<CoreInitExt>(core, "NVSDK_NGX_D3D12_Init_Ext");
-    const auto getCapability = Proc<GetParams>(core, "NVSDK_NGX_D3D12_GetCapabilityParameters");
-    const auto allocate = Proc<GetParams>(core, "NVSDK_NGX_D3D12_AllocateParameters");
-    const auto shutdown = Proc<Shutdown1>(core, "NVSDK_NGX_D3D12_Shutdown1");
-    if (coreInit == nullptr || getCapability == nullptr || allocate == nullptr)
-        return Fail("the core lacks Init_Ext, GetCapabilityParameters or AllocateParameters");
-    const std::wstring ourData = OurDataPath();
-    wchar_t temp[MAX_PATH] = L"";
-    GetTempPathW(MAX_PATH, temp);
-    const std::wstring coreData = !ourData.empty() ? ourData : std::wstring(temp);
-    static NVSDK_NGX_FeatureCommonInfo coreInfo = {};
-    coreInfo.LoggingInfo.LoggingCallback = &OnNgxLog;
-    coreInfo.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
-    coreInfo.LoggingInfo.DisableOtherLoggingSinks = true;
-    NVSDK_NGX_Result result = coreInit(0x42414E41ull, coreData.c_str(), g.device, NVSDK_NGX_Version_API, &coreInfo);
-    Say("core Init_Ext(app id 0x42414E41, %s) -> 0x%08X %s", Utf8(coreData).c_str(), unsigned(result),
-        ResultName(int(result)));
+    auto result = model.init(0x42414E41ull, dataPath.c_str(), g.device, NVSDK_NGX_Version_API, &info);
+    Say("core Init_Ext(PathListInfo=%s) -> 0x%08X %s", Utf8(modelDir).c_str(), unsigned(result), ResultName(int(result)));
     if (result != NVSDK_NGX_Result_Success)
         return Fail("the core would not initialise");
-    NVSDK_NGX_Parameter* capability = nullptr;
-    result = getCapability(&capability);
-    Say("core GetCapabilityParameters -> 0x%08X %s, block %p", unsigned(result), ResultName(int(result)),
-        static_cast<void*>(capability));
+    model.initialized = true;
+    result = model.getCaps(&model.capability);
+    Say("core GetCapabilityParameters -> 0x%08X %s", unsigned(result), ResultName(int(result)));
+    if (result != NVSDK_NGX_Result_Success || !model.capability)
+        return Fail("the core did not return capability parameters");
+    const auto caps = ReadNrCaps(model.capability);
+    if (options.runtimeTests) ReportRuntime("driver", caps);
+    if (caps.available == 0 || caps.update == 1)
+        return Fail("driver reports NR unavailable or requires an update (available=%d update=%d init=0x%08X)",
+                    caps.available, caps.update, caps.init);
 
-    // The bridge, from beside this exe, and the model through it.
-    const std::wstring bridgePath = ExeFolder() + L"\\banana.nvngx.dll";
-    const HMODULE bridge = LoadLibraryW(bridgePath.c_str());
-    if (bridge == nullptr)
-        return Fail("%s did not load (%lu); build the solution first", Utf8(bridgePath).c_str(), GetLastError());
-    const auto bzLoad = Proc<BzLoad>(bridge, "bz_load");
-    const auto bzInit = Proc<BzInit>(bridge, "bz_init");
-    const auto bzPopulate = Proc<BzPopulate>(bridge, "bz_populate");
-    const auto bzCreate = Proc<BzCreate>(bridge, "bz_create");
-    const auto bzEvaluate = Proc<BzEvaluate>(bridge, "bz_evaluate");
-    const auto bzRelease = Proc<BzRelease>(bridge, "bz_release");
-    const auto bzShutdown = Proc<BzShutdown>(bridge, "bz_shutdown");
-    const auto bzBuild = Proc<BzBuild>(bridge, "bz_build");
-    if (bzLoad == nullptr || bzInit == nullptr || bzPopulate == nullptr || bzCreate == nullptr ||
-        bzEvaluate == nullptr || bzRelease == nullptr || bzShutdown == nullptr || bzBuild == nullptr)
-        return Fail("%s lacks the bz_* exports", Utf8(bridgePath).c_str());
-    Say("bridge: %s, build %s", Utf8(bridgePath).c_str(), bzBuild());
-    const int found = bzLoad(options.model.c_str());
-    Say("bz_load(model) -> 0x%X%s", unsigned(found), found == 63 ? " (all six entry points)" : "");
-    if (found != 63)
-        return Fail("the model did not load through the bridge (%lu)", GetLastError());
+    auto* createBlock = model.block();
+    auto* evalBlock = createBlock ? model.block() : nullptr;
+    if (!evalBlock) return Fail("two private parameter blocks are required");
+    Say("parameter blocks: independent create/evaluate, capability reserved for diagnostics");
 
-    // The Init_Ext ladder, or one rung of it.
-    static NVSDK_NGX_FeatureCommonInfo withLog = {};
-    withLog.LoggingInfo.LoggingCallback = &OnNgxLog;
-    withLog.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
-    withLog.LoggingInfo.DisableOtherLoggingSinks = true;
-    static const NVSDK_NGX_FeatureCommonInfo zeroed = {};
-    struct Attempt
-    {
-        const char* name;
-        unsigned long long appId;
-        std::wstring dataPath;
-        const void* info;
-    };
-    const Attempt attempts[] = {
-        { "own app id, own data dir, zeroed info with our log callback", 0x42414E41ull, coreData, &withLog },
-        { "own app id, own data dir, zeroed info", 0x42414E41ull, coreData, &zeroed },
-        { "old app id, own data dir, zeroed info", 0x24480451ull, coreData, &zeroed },
-        { "old app id, %TEMP%, zeroed info", 0x24480451ull, temp, &zeroed },
-        { "old app id, %TEMP%, the capability block as the 5th argument", 0x24480451ull, temp, capability },
-    };
-    const char* accepted = nullptr;
-    for (int i = 0; i < 5; ++i)
-    {
-        if (options.init != 0 && options.init != i + 1)
-            continue;
-        const Attempt& a = attempts[i];
-        if (a.info == nullptr)
-            continue;
-        const int r = bzInit(a.appId, a.dataPath.c_str(), g.device, NVSDK_NGX_Version_API, a.info);
-        Say("model Init_Ext attempt %d (%s, app id 0x%llX, %s) -> 0x%08X %s", i + 1, a.name, a.appId,
-            Utf8(a.dataPath).c_str(), unsigned(r), ResultName(r));
-        if (r == NVSDK_NGX_Result_Success)
-        {
-            accepted = a.name;
-            break;
-        }
-    }
-    if (accepted == nullptr)
-        return Fail("the model refused Init_Ext");
-    Say("model initialised with: %s", accepted);
-
-    // Parameter blocks.
-    NVSDK_NGX_Parameter* createBlock = nullptr;
-    NVSDK_NGX_Parameter* evalBlock = nullptr;
-    bool own = false;
-    if (!options.capability)
-    {
-        result = allocate(&createBlock);
-        const NVSDK_NGX_Result second = result == NVSDK_NGX_Result_Success ? allocate(&evalBlock) : result;
-        Say("core AllocateParameters -> 0x%08X %s, 0x%08X %s", unsigned(result), ResultName(int(result)),
-            unsigned(second), ResultName(int(second)));
-        own = second == NVSDK_NGX_Result_Success && createBlock != nullptr && evalBlock != nullptr;
-    }
-    if (!own)
-    {
-        if (capability == nullptr)
-            return Fail("no parameter block at all");
-        createBlock = evalBlock = capability;
-    }
-    Say("parameter blocks: %s", own ? "two of our own" : "the core's capability block for both");
-    if (options.runtimeTests)
-        ReportRuntime("driver", ReadNrCaps(capability));
-    int populated = bzPopulate(createBlock);
-    Say("model PopulateParameters_Impl(create block) -> 0x%08X %s", unsigned(populated), ResultName(populated));
-    if (own)
-    {
-        populated = bzPopulate(evalBlock);
-        Say("model PopulateParameters_Impl(evaluate block) -> 0x%08X %s", unsigned(populated), ResultName(populated));
-    }
-
-    if (options.runtimeTests)
-        ReportRuntime("populated", ReadNrCaps(createBlock));
     // The synthetic frame: a gradient with fine detail in the middle, a depth ramp, no motion.
     const unsigned w = options.width, h = options.height;
     std::vector<uint16_t> colour(size_t(w) * h * 4);
@@ -2671,7 +2629,7 @@ int wmain(int argc, wchar_t** argv)
     }
     if (!options.labDir.empty() || options.observeAllocations)
     {
-        if (!own || !options.responseDir.empty() || options.tuning || options.maskTests || options.subrects ||
+        if (!options.responseDir.empty() || options.tuning || options.maskTests || options.subrects ||
             options.uiTests || options.runtimeTests || options.presetTests)
             return Fail("lab: use private blocks and a standalone invocation");
         std::fill(depth.begin(), depth.end(), 0.5f);
@@ -2688,64 +2646,44 @@ int wmain(int argc, wchar_t** argv)
         }
     }
     if(!options.responseDir.empty()) {
-        if(!own || (options.preset!=1 && options.preset!=2) ||
+        if((options.preset!=1 && options.preset!=2) ||
            g_modelCapabilities.ResolvePreset(options.preset)!=options.preset ||
            options.maskBlendMode!=0 || options.tuning || options.maskTests || options.subrects ||
            options.uiTests || options.runtimeTests || options.presetTests || !ResponseFrame(options.responseDir,w,h,colour))
             return Fail("response: expected standalone supported preset 1 or 2, mode 0 and exact RGBA16F input");
         std::fill(depth.begin(),depth.end(),.5f);
     }
-    ID3D12Resource* colourTexture = MakeTexture(DXGI_FORMAT_R16G16B16A16_FLOAT, w, h, D3D12_RESOURCE_FLAG_NONE,
-                                                D3D12_RESOURCE_STATE_COPY_DEST);
-    ID3D12Resource* depthTexture =
-        MakeTexture(DXGI_FORMAT_R32_FLOAT, w, h, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
-    ID3D12Resource* motionTexture =
-        MakeTexture(DXGI_FORMAT_R16G16_FLOAT, w, h, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
-    ID3D12Resource* outputTexture = MakeTexture(DXGI_FORMAT_R16G16B16A16_FLOAT, w, h,
-                                                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    if (colourTexture == nullptr || depthTexture == nullptr || motionTexture == nullptr || outputTexture == nullptr)
-        return Fail("could not create the textures");
-    if (!Upload(colourTexture, colour.data(), w * 8, h, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) ||
-        !Upload(depthTexture, depth.data(), w * 4, h, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) ||
-        !Upload(motionTexture, motion.data(), w * 4, h, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) ||
-        Submit("upload") < 0.0)
-        return Fail("could not upload the frame");
+    gpu.colour.Attach(MakeFilled(DXGI_FORMAT_R16G16B16A16_FLOAT, w, h, colour.data(), w * 8));
+    gpu.depth.Attach(MakeFilled(DXGI_FORMAT_R32_FLOAT, w, h, depth.data(), w * 4));
+    gpu.motion.Attach(MakeFilled(DXGI_FORMAT_R16G16_FLOAT, w, h, motion.data(), w * 4));
+    gpu.output.Attach(MakeOutput(w, h));
+    if (!gpu.colour || !gpu.depth || !gpu.motion || !gpu.output)
+        return Fail("could not create or upload the frame");
+    const Inputs basic{w, h, gpu.colour.Get(), gpu.depth.Get(), w, h, gpu.motion.Get(), w, h, 1.f, 1.f, 0,
+                       gpu.output.Get()};
     Say("frame uploaded: Color RGBA16F, Depth R32_FLOAT, MVec R16G16_FLOAT, Output RGBA16F (UAV)");
 
     // Create, on the command list, then run that list: the model records its set-up into it.
     ModelFillCreate(createBlock, w, h, g_requestedModel);
-    void* handle = nullptr;
-    int created = bzCreate(g.list, 18, createBlock, &handle);
-    Say("model CreateFeature(18, %ux%u, %s) -> 0x%08X %s, handle %p", w, h, own ? "own block" : "capability block",
-        unsigned(created), ResultName(created), handle);
-    if (created != NVSDK_NGX_Result_Success && own && capability != nullptr)
-    {
-        populated = bzPopulate(capability);
-        ModelFillCreate(capability, w, h, g_requestedModel);
-        handle = nullptr;
-        created = bzCreate(g.list, 18, capability, &handle);
-        Say("model CreateFeature(18, %ux%u, capability block after PopulateParameters_Impl -> 0x%08X) -> 0x%08X %s, "
-            "handle %p",
-            w, h, unsigned(populated), unsigned(created), ResultName(created), handle);
-        if (created == NVSDK_NGX_Result_Success)
-        {
-            createBlock = evalBlock = capability; // our two blocks stay allocated, as in dxgi.dll
-            own = false;
-        }
-    }
-    if (created != NVSDK_NGX_Result_Success || handle == nullptr)
-        return Fail("the model would not create its feature");
+    NVSDK_NGX_Handle* handle{};
+    const auto created = model.create(createBlock, &handle);
+    Say("core CreateFeature(18, %ux%u, private block) -> 0x%08X %s, handle %p", w, h, unsigned(created),
+        ResultName(int(created)), static_cast<void*>(handle));
+    if (created != NVSDK_NGX_Result_Success || !handle)
+        return Fail("the core would not create the NR feature");
+    const HMODULE module = LoadedModel(options.model);
+    if (!module)
+        return Fail("cannot verify that NGX selected the requested model: %s", Utf8(options.model).c_str());
+    const HMODULE statsOwner = g_modelCapabilities.Known() ? module : nullptr;
     const double createMs = Submit("create");
     if (createMs < 0.0)
         return Fail("the creation commands did not run");
     Say("creation commands ran on the GPU (%.1f ms including the wait)", createMs);
     if (options.runtimeTests)
     {
-        const HMODULE module = own && g_modelCapabilities.Known() ? GetModuleHandleW(options.model.c_str()) : nullptr;
-        const auto stats = ReadNrStats(createBlock, module);
+        const auto stats = ReadNrStats(model.capability, statsOwner);
         ReportRuntime("create", stats);
-        if (own && g_modelCapabilities.Known())
+        if (statsOwner)
             Expect(stats.statsKnown && stats.bytesKnown && stats.bytes > 0, "T14 model reports allocation");
     }
 
@@ -2753,36 +2691,9 @@ int wmain(int argc, wchar_t** argv)
     int failures = 0;
     for (unsigned i = 0; i < options.evaluates; ++i)
     {
-        NVSDK_NGX_Parameter* p = evalBlock;
-        p->Set("DLSSNR.Color", colourTexture);
-        p->Set("DLSSNR.Depth", depthTexture);
-        p->Set("DLSSNR.MVec", motionTexture);
-        p->Set("DLSSNR.Output", outputTexture);
-        p->Set("DLSSNR.Enabled", 1u);
-        p->Set("DLSSNR.Width", w);
-        p->Set("DLSSNR.Height", h);
-        p->Set("DLSSNR.DepthInverted", 0u);
-        p->Set("DLSSNR.Reset", i == 0 ? 1u : 0u);
-        p->Set("DLSSNR.ColorSubrectBaseX", 0u);
-        p->Set("DLSSNR.ColorSubrectBaseY", 0u);
-        p->Set("DLSSNR.ColorSubrectWidth", w);
-        p->Set("DLSSNR.ColorSubrectHeight", h);
-        p->Set("DLSSNR.OutputSubrectBaseX", 0u);
-        p->Set("DLSSNR.OutputSubrectBaseY", 0u);
-        p->Set("DLSSNR.OutputSubrectWidth", w);
-        p->Set("DLSSNR.OutputSubrectHeight", h);
-        p->Set("DLSSNR.DepthSubrectBaseX", 0u);
-        p->Set("DLSSNR.DepthSubrectBaseY", 0u);
-        p->Set("DLSSNR.DepthSubrectWidth", w);
-        p->Set("DLSSNR.DepthSubrectHeight", h);
-        p->Set("DLSSNR.MVecSubrectBaseX", 0u);
-        p->Set("DLSSNR.MVecSubrectBaseY", 0u);
-        p->Set("DLSSNR.MVecSubrectWidth", w);
-        p->Set("DLSSNR.MVecSubrectHeight", h);
-        p->Set("DLSSNR.MVecScaleX", 1.0f);
-        p->Set("DLSSNR.MVecScaleY", 1.0f);
-        ModelFillTunables(p, g_modelCapabilities, g_requestedModel, ModelSkyMask {});
-        const int evaluated = bzEvaluate(g.list, handle, p, nullptr);
+        SetInputs(evalBlock, basic, i == 0 ? 1u : 0u);
+        ModelFillTunables(evalBlock, g_modelCapabilities, g_requestedModel, ModelSkyMask {});
+        const int evaluated = model.evaluate(handle, evalBlock);
         const double ms = Submit("evaluate");
         Say("model EvaluateFeature %u -> 0x%08X %s%s%.1f ms", i + 1, unsigned(evaluated), ResultName(evaluated),
             ms < 0.0 ? "; GPU: failed, " : ", ", ms < 0.0 ? 0.0 : ms);
@@ -2793,8 +2704,8 @@ int wmain(int argc, wchar_t** argv)
     // What came out.
     std::vector<uint8_t> out, in;
     unsigned outPitch = 0, inPitch = 0;
-    if (Readback(outputTexture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &out, &outPitch) &&
-        Readback(colourTexture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &in, &inPitch))
+    if (Readback(basic.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &out, &outPitch) &&
+        Readback(basic.colour, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &in, &inPitch))
     {
         double sumOut = 0.0, sumIn = 0.0, sumDiff = 0.0, maxDiff = 0.0;
         unsigned long long changed = 0, bad = 0;
@@ -2844,22 +2755,9 @@ int wmain(int argc, wchar_t** argv)
     if (options.observeAllocations) Say("Lab NGX allocation callbacks = %u", Lab::allocations.load());
     if ((!options.labDir.empty() || !options.responseDir.empty() || options.tuning || options.subrects || options.maskTests || options.presetTests || options.uiTests || options.runtimeTests) && failures == 0)
     {
-        Model model;
-        model.populate = bzPopulate;
-        model.create = bzCreate;
-        model.evaluate = bzEvaluate;
-        model.release = bzRelease;
-        model.allocate = own ? allocate : nullptr;
-        Inputs basic; // the basic run's textures
-        basic.width = basic.depthWidth = basic.motionWidth = w;
-        basic.height = basic.depthHeight = basic.motionHeight = h;
-        basic.colour = colourTexture;
-        basic.depth = depthTexture;
-        basic.motion = motionTexture;
-        basic.output = outputTexture;
-        if (!options.labDir.empty() && (!own || !Lab::Sweep(model, handle, evalBlock, basic, options.labDir, options.gpuReadout)))
+        if (!options.labDir.empty() && !Lab::Sweep(model, handle, evalBlock, basic, options.labDir, options.gpuReadout))
             ++failures;
-        if(!options.responseDir.empty() && (!own || !ResponseSweep(model,handle,evalBlock,basic,options.responseDir)))
+        if (!options.responseDir.empty() && !ResponseSweep(model, handle, evalBlock, basic, options.responseDir))
             ++failures;
         if (options.tuning)
         {
@@ -2874,78 +2772,34 @@ int wmain(int argc, wchar_t** argv)
             NativeTests13(model, handle, evalBlock, basic);
         if (options.runtimeTests)
         {
-            ReportRuntime("evaluate", ReadNrStats(createBlock, own && g_modelCapabilities.Known() ?
-                          GetModuleHandleW(options.model.c_str()) : nullptr));
+            ReportRuntime("evaluate", ReadNrStats(model.capability, statsOwner));
             DistortionTests14(model, handle, evalBlock, basic);
             BorderTests14(model, handle, evalBlock, basic);
-            if (own && g_modelCapabilities.Known())
+            if (statsOwner)
             {
-                const auto module = GetModuleHandleW(options.model.c_str());
                 NVSDK_NGX_Parameter* another{};
                 void* h2 = CreateOwn(model, w, h, nullptr, &another);
                 if (h2 && h2 != handle)
                 {
-                    ReportRuntime("two-features", ReadNrStats(createBlock, module));
-                    ReportRuntime("second-block", ReadNrStats(another, module));
+                    ReportRuntime("two-features", ReadNrStats(model.capability, statsOwner));
                     Expect(model.release(h2) == NVSDK_NGX_Result_Success, "T14 release second feature");
-                    ReportRuntime("released", ReadNrStats(createBlock, module));
+                    ReportRuntime("released", ReadNrStats(model.capability, statsOwner));
                 }
                 else Note("T14 second feature unavailable");
             }
         }
         if (options.subrects)
         {
-            if (model.allocate == nullptr)
-                Say("subrects: skipped, they need parameter blocks of our own (not --capability)");
-            else
-            {
-                Subrects9(model, handle, evalBlock, basic);
-                Subrects10(model, handle, evalBlock, basic);
-            }
+            Subrects9(model, handle, evalBlock, basic);
+            Subrects10(model, handle, evalBlock, basic);
         }
     }
 
-    const int released = bzRelease(handle);
-    Say("model ReleaseFeature -> 0x%08X %s", unsigned(released), ResultName(released));
-    if (released != NVSDK_NGX_Result_Success)
-        ++failures;
-    // The verdict is about the model path: creation and evaluation. The teardown after it is dxgi.dll's when a game
-    // shuts NGX down (the model's own Shutdown1, then the core's), each step guarded and on its own line; our two
-    // parameter blocks stay allocated, as dxgi.dll leaves them (DestroyParameters before the core's Shutdown1 faults
-    // inside the core). Whether the process then exits cleanly shows in its exit code.
-    Lab::Forget();
-    if (failures == 0 && g_mustFail == 0)
-        Say("PASS");
-    else if (failures != 0)
-        Say("FAIL (%d evaluations failed)", failures);
-    else
-        Say("FAIL (%d tuning checks failed)", g_mustFail);
-    if (options.modelShutdown)
-    {
-        const int down = Guarded(bzShutdown, static_cast<void*>(g.device));
-        if (down != NVSDK_NGX_Result_Success)
-            ++failures;
-        if (down == kFaulted)
-            Say("model Shutdown1 faulted (an access violation inside the model)");
-        else
-            Say("model Shutdown1 -> 0x%08X %s", unsigned(down), ResultName(down));
-    }
-    else
-        Say("model Shutdown1 skipped (--no-model-shutdown): the model is left to its own DLL_PROCESS_DETACH");
-    if (!options.coreShutdown)
-        Say("core Shutdown1 skipped (--no-core-shutdown)");
-    else if (shutdown != nullptr)
-    {
-        const int down = Guarded(shutdown, g.device);
-        if (down != NVSDK_NGX_Result_Success)
-            ++failures;
-        if (down == kFaulted)
-            Say("core Shutdown1 faulted (an access violation inside the core)");
-        else
-            Say("core Shutdown1 -> 0x%08X %s%s", unsigned(down), ResultName(down),
-                own ? " (our two parameter blocks left allocated, as dxgi.dll does)" : "");
-    }
-    const int exitCode = failures == 0 && g_mustFail == 0 ? 0 : 1;
-    Say("exiting: the exit code is %d unless a DLL faults on the way out", exitCode);
-    return exitCode;
+    const auto released = model.release(handle);
+    Say("core ReleaseFeature -> 0x%08X %s", unsigned(released), ResultName(int(released)));
+    if (!model.close()) ++failures;
+    if (failures || g_mustFail)
+        return Fail("%d execution/cleanup failures, %d failed checks", failures, g_mustFail);
+    Say("PASS");
+    return 0;
 }

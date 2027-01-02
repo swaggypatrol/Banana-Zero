@@ -61,7 +61,6 @@
   <ItemGroup>
     <ClCompile Include="ngxtest.cpp" />
     <ClInclude Include="fakecore.h" />
-    <ClInclude Include="fakemodel.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

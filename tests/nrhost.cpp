@@ -988,7 +988,7 @@ int wmain(int argc, wchar_t** argv)
     }
 
     if (sdk.enabled) return sdk.stop() && failures==0 ? 0 : 1;
-    // As a game ends: the features released, then the core shut down (dxgi.dll shuts the model down first).
+    // The host owns shutdown. The plug-in releases its private features and parameters first.
     for (Sr& s : sr)
         if (Guarded(release, s.handle) != int(NVSDK_NGX_Result_Success))
             Say("SR ReleaseFeature failed");

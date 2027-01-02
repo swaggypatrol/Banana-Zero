@@ -3,10 +3,12 @@ import os, re, subprocess, sys
 from pathlib import Path
 import numpy as np
 root=Path.cwd().resolve()
-files={'dxgi.dll','banana.nvngx.dll','nrhost.exe','sl.interposer.dll','sl.common.dll',
+files={'dxgi.dll','nrhost.exe','sl.interposer.dll','sl.common.dll',
        'sl.dlss.dll','nvngx_dlss.dll','nvngx_dlssnr.dll'}
+if os.environ.get('BZ_LEGACY_BRIDGE') == '1':
+    files.add('banana.nvngx.dll')
 if root.name!='validation-live' or {x.name for x in root.iterdir()}!=files:
-    sys.exit('Use a fresh validation-live with the eight fixture files only')
+    sys.exit('Use a fresh validation-live with only: ' + ', '.join(sorted(files)))
 (root/'local').mkdir()
 env=dict(os.environ, BZ_REAL_SL='1',LOCALAPPDATA=str(root/'local'),OPENBLAS_NUM_THREADS='1',
          BZ_TEST_DISPLAY='hdr10',BZ_UI_TEST='r8')

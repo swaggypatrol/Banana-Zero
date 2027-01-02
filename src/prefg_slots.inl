@@ -19,6 +19,11 @@ struct FGPool
     D3D12_COMMAND_LIST_TYPE type{};
     bool recent{},failed{};
 } fg;
+
+// A game Evaluate can temporarily borrow a clean scene while g_lock is free.
+// Shutdown must let its matching NrAfterFG restore the game parameter first.
+CONDITION_VARIABLE fgReturned = CONDITION_VARIABLE_INIT;
+unsigned fgBorrowers{}; // under g_lock, separate from GPU completion stamps
 constexpr auto FGRead(D3D12_COMMAND_LIST_TYPE type)
 {
     return type==D3D12_COMMAND_LIST_TYPE_COMPUTE ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE :

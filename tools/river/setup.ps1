@@ -28,7 +28,7 @@ if($Portraits){ Copy-Item -LiteralPath $Portraits -Destination "$assets\portrait
 foreach($key in @('package.json','package-lock.json')){Copy-Item -LiteralPath "$PSScriptRoot\$key" -Destination $work}
 npm.cmd ci --prefix $work --ignore-scripts --no-audit --no-fund
 if ($LASTEXITCODE) {throw 'npm ci failed'}
-foreach($key in @('nrhost.exe','dxgi.dll','banana.nvngx.dll')){
+foreach($key in @('nrhost.exe','dxgi.dll')){
     Copy-Item -LiteralPath "$build\Release\$key" -Destination $runtime
 }
 foreach($key in @('sl.common.dll','sl.dlss.dll','sl.interposer.dll','nvngx_dlss.dll','nvngx_dlssnr.dll')){

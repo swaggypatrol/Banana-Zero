@@ -1,15 +1,15 @@
-"""The release package: the two DLLs of one build, the README and the licences, zipped, with a SHA-256 list.
+"""Package dxgi.dll and the listed reference files with a SHA-256 manifest.
 
     python tools/package_release.py <tag> [<build dir>]
         Checks that the repository is exactly at the annotated tag <tag> with a clean tree (`git describe`, the
-        command the build stamps the DLLs with, prints <tag> and nothing more) and that dxgi.dll and
-        banana.nvngx.dll in <build dir> (default build/Release) are 64-bit DLLs stamped <tag>. Then writes
+        command the build stamps the plug-in with, prints <tag> and nothing more) and that dxgi.dll in
+        <build dir> (default build/Release) is a 64-bit DLL stamped <tag>. Then writes
         dist/<tag>/Banana-Zero-<tag>.zip, a folder Banana-Zero-<tag>/ holding the files in CONTENTS, and
         dist/<tag>/SHA256SUMS.txt, every file of the zip in sha256sum's format, and verifies the result as below.
 
     python tools/package_release.py --verify <tag>
-        Checks dist/<tag>/: the zip holds exactly the files the list names, with those hashes, and both DLLs carry
-        the stamp. The release workflow (.github/workflows/release.yml) runs this before it publishes.
+        Checks the archive against the permitted files, repository text, manifest hashes and plug-in stamp.
+        The release workflow (.github/workflows/release.yml) runs this before it publishes.
 
 A tag is vX.Y.Z, or vX.Y.Z-rc.N for a release candidate, which the release workflow publishes as a pre-release.
 
@@ -32,9 +32,9 @@ import zlib
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-DLLS = ["dxgi.dll", "banana.nvngx.dll"]
+PLUGIN = "dxgi.dll"
 
-# Name in the zip -> file in the repository. The DLLs come from the build directory.
+# Name in the zip -> file in the repository. Only PLUGIN comes from the build directory.
 CONTENTS = {
     # The offline guide shares its banner with the repository homepage.
     "README.md": "GUIDE.md",
@@ -73,11 +73,11 @@ def zip_name(tag):
 
 
 def check_dll(name, data, tag):
-    """A 64-bit PE DLL whose build stamp (the BUILD_HASH string both DLLs carry) is exactly <tag>."""
+    """A 64-bit PE DLL whose BUILD_HASH string is exactly <tag>."""
     if data[:2] != b"MZ" or len(data) < 0x40:
         raise Failed(f"{name}: not a PE file")
     nt = struct.unpack_from("<I", data, 0x3C)[0]
-    if data[nt : nt + 4] != b"PE\0\0" or struct.unpack_from("<H", data, nt + 4)[0] != 0x8664:
+    if nt + 24 > len(data) or data[nt : nt + 4] != b"PE\0\0" or struct.unpack_from("<H", data, nt + 4)[0] != 0x8664:
         raise Failed(f"{name}: not a 64-bit PE file")
     if struct.unpack_from("<H", data, nt + 22)[0] & 0x2000 == 0:
         raise Failed(f"{name}: an executable, not a DLL")
@@ -133,6 +133,19 @@ def read_sums(path):
     return sums
 
 
+def reference_files(tag):
+    """Use the same repository files and offline link fixes on the build PC and in CI."""
+    for name, source in CONTENTS.items():
+        with open(os.path.join(ROOT, source), "rb") as f:
+            data = f.read()
+        if name == "README.md":
+            data = data.replace(b"](LICENSE)", b"](LICENSE.txt)")
+        elif name == "docs/Manual-Colour-zh.md":
+            url = f"https://github.com/swaggypatrol/Banana-Zero/blob/{tag}/tests/shadertest.cpp"
+            data = data.replace(b"](../tests/shadertest.cpp)", f"]({url})".encode("ascii"))
+        yield name, text_for_zip(data)
+
+
 def verify(tag):
     """Checks dist/<tag>/ as the docstring says. Returns the files of the zip as (name, bytes), in the list's order."""
     folder = package_dir(tag)
@@ -142,18 +155,23 @@ def verify(tag):
         if not os.path.isfile(path):
             raise Failed(f"{os.path.relpath(path, ROOT)} is missing")
     sums = read_sums(sums_path)
+    # The manifest arrives alongside the ZIP. It cannot authorize additional
+    # files such as a developer's local NVIDIA runtime or the legacy bridge.
+    allowed = set(CONTENTS) | {PLUGIN}
+    if set(sums) != allowed:
+        raise Failed(f"unexpected package manifest: extra {sorted(set(sums) - allowed)}, missing {sorted(allowed - set(sums))}")
     prefix = f"Banana-Zero-{tag}/"
     members = {}
     with zipfile.ZipFile(archive) as z:
-        bad = z.testzip()
-        if bad is not None:
-            raise Failed(f"{zip_name(tag)}: {bad} is damaged")
         for info in z.infolist():
-            if info.is_dir():
-                continue
-            if not info.filename.startswith(prefix):
-                raise Failed(f"{zip_name(tag)}: {info.filename} is outside {prefix}")
-            members[info.filename[len(prefix) :]] = z.read(info)
+            name = info.filename[len(prefix) :]
+            if info.orig_filename != prefix + name or name not in allowed:
+                raise Failed(f"{zip_name(tag)}: unexpected entry {info.orig_filename!r}")
+            if name in members:
+                raise Failed(f"{zip_name(tag)}: duplicate entry {name}")
+            if info.create_system == 3 and (info.external_attr >> 16) & 0o170000 not in (0, 0o100000):
+                raise Failed(f"{zip_name(tag)}: {name} is not a regular file")
+            members[name] = z.read(info)  # Also verifies each entry's CRC.
     if set(members) != set(sums):
         extra = sorted(set(members) - set(sums))
         missing = sorted(set(sums) - set(members))
@@ -161,10 +179,10 @@ def verify(tag):
     for name, digest in sums.items():
         if hashlib.sha256(members[name]).hexdigest() != digest:
             raise Failed(f"{name}: its SHA-256 is not the one SHA256SUMS.txt lists")
-    for name in DLLS:
-        if name not in members:
-            raise Failed(f"the zip has no {name}")
-        check_dll(name, members[name], tag)
+    check_dll(PLUGIN, members[PLUGIN], tag)
+    for name, data in reference_files(tag):
+        if members[name] != data:
+            raise Failed(f"{name}: differs from the repository copy")
     return [(name, members[name]) for name in sums]
 
 
@@ -175,22 +193,10 @@ def package(tag, build_dir):
     commit_time = int(git("log", "-1", "--format=%ct", f"{tag}^{{commit}}"))
     stamp = time.gmtime(commit_time)[:6]
 
-    files = []
-    for name in DLLS:
-        with open(os.path.join(build_dir, name), "rb") as f:
-            data = f.read()
-        check_dll(name, data, tag)
-        files.append((name, data))
-    for name, source in CONTENTS.items():
-        with open(os.path.join(ROOT, source), "rb") as f:
-            data = f.read()
-        # The archive renames the license and omits the source tree.
-        if name == "README.md":
-            data = data.replace(b"](LICENSE)", b"](LICENSE.txt)")
-        elif name == "docs/Manual-Colour-zh.md":
-            url = f"https://github.com/swaggypatrol/Banana-Zero/blob/{tag}/tests/shadertest.cpp"
-            data = data.replace(b"](../tests/shadertest.cpp)", f"]({url})".encode("ascii"))
-        files.append((name, text_for_zip(data)))
+    with open(os.path.join(build_dir, PLUGIN), "rb") as f:
+        data = f.read()
+    check_dll(PLUGIN, data, tag)
+    files = [(PLUGIN, data), *reference_files(tag)]
 
     folder = package_dir(tag)
     os.makedirs(folder, exist_ok=True)
@@ -231,7 +237,7 @@ def main(argv):
         print(f"package_release.py: {error}", file=sys.stderr)
         return 1
     folder = os.path.relpath(package_dir(tag), ROOT)
-    print(f"package_release.py: {folder} is good: {len(files)} files, both DLLs stamped {tag}", file=sys.stderr)
+    print(f"package_release.py: {folder} is good: {len(files)} files, {PLUGIN} stamped {tag}", file=sys.stderr)
     print(table(files))
     return 0
 

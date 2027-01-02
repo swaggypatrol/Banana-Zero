@@ -27,7 +27,7 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
     <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\'))</RepoRoot>
-    <!-- Beside banana.nvngx.dll, which it loads from its own directory as dxgi.dll does. -->
+    <!-- The probe resolves D3D12 NGX entry points directly from the driver. -->
     <OutDir>$(RepoRoot)build\$(Configuration)\</OutDir>
     <IntDir>$(RepoRoot)build\$(Configuration)\obj\nrprobe\</IntDir>
     <LinkIncremental>false</LinkIncremental>

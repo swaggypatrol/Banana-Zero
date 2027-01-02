@@ -1,5 +1,8 @@
 # DLSSNR 310.9 compatibility
 
+This report describes the builds tested at the time. The D3D12 bridge mentioned below
+belonged to those builds. The [current build](../GUIDE.md#building) ships only `dxgi.dll`.
+
 This adaptation keeps support for model 310.8.0.0 and adds a known-version profile for 310.9.16.0. It does not ship
 NVIDIA's model DLL, modify it, replace DLSS Super Resolution, or enable other GPU architectures.
 

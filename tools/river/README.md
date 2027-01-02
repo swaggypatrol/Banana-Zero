@@ -25,8 +25,16 @@ sheet is a 3:2 PNG. The test captures and the sheet stay local.
 
 The default working folder is build/river. An optional local build/river.path
 file can name a dedicated absolute directory for this worktree. Setup copies
-the current binaries into its runtime folder. Refresh those copies after a build.
+the current `dxgi.dll` and `nrhost.exe` into its runtime folder alongside the
+local NVIDIA libraries. Refresh those copies after a build.
 The package lock pins Three.js and Playwright Core. Only setup needs internet.
+
+For a two-DLL baseline only, pass `--legacy-bridge` to `pair_bench.py` and
+supply both matching files in the old build's `--runtime` directory. Current
+benchmarks ignore any leftover `banana.nvngx.dll` in that directory.
+The four standalone `tests/replay_*.py` fixtures take seven files by default.
+Set `BZ_LEGACY_BRIDGE=1` only when providing the eighth file for an old build.
+
 Every run prints its own capture directory. Open index.html in that directory.
 Run python tools/river/gallery.py PATH1 PATH2 ... to replace the local gallery
 with the chosen capture folders. No files are published.

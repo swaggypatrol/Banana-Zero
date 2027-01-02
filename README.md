@@ -1,14 +1,14 @@
 # ![Banana-Zero · DLSS Neural Rendering for DirectX 12](docs/banana-zero.svg)
 
-**[Download v1.0.1](https://github.com/swaggypatrol/Banana-Zero/releases/tag/v1.0.1)** · [Installation](GUIDE.md#installation) · [Tested games](GUIDE.md#tested-games) · [Troubleshooting](GUIDE.md#troubleshooting) · [中文调整指南](docs/Manual-Colour-zh.md)
+**[Download v1.0.1 (two-file plug-in)](https://github.com/swaggypatrol/Banana-Zero/releases/tag/v1.0.1)** · [Installation](GUIDE.md#installation) · [Tested games](GUIDE.md#tested-games) · [Troubleshooting](GUIDE.md#troubleshooting) · [中文调整指南](docs/Manual-Colour-zh.md)
 
 Banana-Zero runs NVIDIA **DLSS Neural Rendering** (NR) in DirectX 12 games that already use DLSS Super Resolution or Ray Reconstruction. Set a GPU time target, calibrate once on a scene you care about and keep the selected resolution as the workload changes.
 
-> **Requirements** · RTX 50 series, a compatible DX12 game and your own `nvngx_dlssnr.dll`. Use offline and avoid [anti-cheat environments](GUIDE.md#anti-cheat). The download contains the two Banana-Zero DLLs. NVIDIA supplies the model separately.
+> **Requirements** · RTX 50 series, a compatible DX12 game and an unmodified copy of NVIDIA's `nvngx_dlssnr.dll`, supplied separately. Use offline and avoid [anti-cheat environments](GUIDE.md#anti-cheat).
 
 ## First run
 
-1. **Install the pair.** Close the game. Place `dxgi.dll` and `banana.nvngx.dll` from the same release beside the [game executable](GUIDE.md#tested-games), together with your model. Keep `dlssnr.ini` on upgrades. Check for [other DXGI plugins](GUIDE.md#installation) first.
+1. **Install the plug-in.** Close the game and check for [other DXGI plug-ins](GUIDE.md#installation). This source tree builds a single game plug-in, `dxgi.dll`. Place it beside the [game executable](GUIDE.md#tested-games) with your own `nvngx_dlssnr.dll`. Keep `dlssnr.ini` and all NVIDIA files. When switching to this build, you can remove the old Banana-Zero bridge `banana.nvngx.dll`. If you downloaded v1.0.1, keep both plug-in DLLs from that ZIP together.
 2. **Enable DLSS in the game and press End.** Leave the pipeline on **Auto**. The green **NR** marker shows where processing actually ran. The text beside it explains any fallback.
 3. **Check the difference.** Use **A/B original** for a temporary comparison, **Split** for a side-by-side view or **NR on** to switch the effect off. Assign a comparison key in **Settings → Shortcuts**.
 
@@ -32,7 +32,7 @@ With **Pass 2**, the target covers both passes together. You choose the first mo
 
 ### What's smaller in v1.0.1
 
-The two DX12 DLLs together are **about 54% smaller** than v1.0.0. The build removes an unused startup shader and unused rendering paths, with no runtime unpacking. It also keeps decimal points consistent when saving settings and restores automatic HDR input statistics in `bzstats.py`. [Build details](docs/LEAN_BUILD.md) · [Version history](GUIDE.md#version-history)
+The two DX12 DLLs shipped in v1.0.1 were **about 54% smaller** together than in v1.0.0. That release removed an unused startup shader and unused rendering paths, with no runtime unpacking. It also kept decimal points consistent when saving settings and restored automatic HDR input statistics in `bzstats.py`. [Build details](docs/LEAN_BUILD.md) · [Version history](GUIDE.md#version-history)
 
 ---
 
@@ -64,7 +64,7 @@ We select one verified scene per frame, protect the interface, and adapt model c
 
 We identified candidate inputs in the file, then changed one input at a time on a real GPU to find out which ones affected the picture.
 
-The game calls NVIDIA NGX for DLSS Super Resolution (SR) or Ray Reconstruction (RR). Our `dxgi.dll` observes that work and assembles a separate NR evaluation. The companion `banana.nvngx.dll` forwards six D3D12 entry points. The user supplies the unmodified `nvngx_dlssnr.dll`.
+The game calls NVIDIA NGX for DLSS Super Resolution (SR) or Ray Reconstruction (RR). Our `dxgi.dll` observes that work and assembles a separate NR evaluation. In the v0.4.3 build measured here, the companion `banana.nvngx.dll` forwarded six D3D12 entry points. The user supplies the unmodified `nvngx_dlssnr.dll`.
 
 | Surface | What Banana-Zero uses | What it establishes |
 | --- | --- | --- |
@@ -305,7 +305,7 @@ The [calibration record](https://github.com/swaggypatrol/Banana-Zero/blob/v0.4.3
 
 The release build passed 823 shader, 562 menu and 100 model checks, plus DXGI and NGX tests. Real-runtime replays covered 19 UI cases, 12 display cases, 22 material cases, six dual-pass lens cases and a lamp sequence. We verified both downloaded DLLs against the Windows build. The replay tests use generated scenes and cannot certify every game.
 
-> **Scope.** DirectX 12 games with supported DLSS inputs on RTX 50 series hardware. Users supply NVIDIA’s unmodified model. Use the matching DLL pair and avoid anti-cheat environments.
+> **Scope.** These measurements used the matching v0.4.3 plug-in pair in DirectX 12 with supported DLSS inputs on RTX 50 series hardware. Users supply NVIDIA’s unmodified model. Avoid anti-cheat environments.
 
 **References** · [Release](https://github.com/swaggypatrol/Banana-Zero/releases/tag/v0.4.3) · [Version history](https://github.com/swaggypatrol/Banana-Zero/blob/v0.4.3/README.md) · [FP8 data](https://github.com/swaggypatrol/Banana-Zero/blob/v0.4.3/docs/cc-response.json) · [Publication check](https://github.com/swaggypatrol/Banana-Zero/actions/runs/53072497329)
 

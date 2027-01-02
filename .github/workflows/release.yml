@@ -1,5 +1,5 @@
-# Publishes a GitHub Release from a package that was built and tested on a Windows PC (README, "Releasing"). It
-# builds nothing.
+# Publishes a GitHub Release from a package built and tested on a Windows PC (GUIDE.md, "Releasing").
+# Only dxgi.dll and the reference files listed by tools/package_release.py belong in the archive.
 #
 # The PC pushes the branch release/<tag>: the annotated tag <tag>, which must be on main, plus one commit adding only
 # dist/<tag>/ (made by tools/package_release.py). This checks exactly that, checks the package again
@@ -41,8 +41,8 @@ jobs:
           if [ "$(git rev-parse HEAD~1)" != "$(git rev-parse "$tag^{commit}")" ]; then
             echo "::error::release/$tag must be the tag $tag plus one commit"; exit 1
           fi
-          extra="$(git diff --name-only "$tag" HEAD |
-            grep -v -x -E "dist/$tag/(Banana-Zero-$tag\.zip|SHA256SUMS\.txt)" || true)"
+          extra="$(git diff --no-renames --name-only "$tag" HEAD |
+            grep -Fvx -e "dist/$tag/Banana-Zero-$tag.zip" -e "dist/$tag/SHA256SUMS.txt" || true)"
           if [ -n "$extra" ]; then
             echo "::error::the package commit changes more than dist/$tag/:"; echo "$extra"; exit 1
           fi

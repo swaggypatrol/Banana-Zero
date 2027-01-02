@@ -1,7 +1,7 @@
 // Included beside Run. The second network owns its history; an inactive frame
 // breaks its chain without touching the first model or the exposure meter.
 struct SecondState {
-    void *handle{}, *other{};
+    NVSDK_NGX_Handle *handle{}, *other{};
     Texture scene{},output{},layers{},resized{};
     unsigned w{},h{},preset{},errors{};
     uint64_t calls{},last{};
@@ -140,9 +140,9 @@ bool EnsureSecond(ID3D12GraphicsCommandList* l, const Frame& f, const Settings& 
     ModelSettings cfg=s.model;
     cfg.preset={true,b.secondPreset?b.secondPreset:g_nr.createdPreset};
     ModelFillCreate(g_nr.createParams,a.w,a.h,cfg);
-    void* h{};
+    NVSDK_NGX_Handle* h{};
     ++g_nr.creates;
-    const int rc=g_nr.bridge.create(l,kFeatureNR,g_nr.createParams,&h);
+    const int rc=g_nr.core.create(l,kFeatureNR,g_nr.createParams,&h);
     g_bound={};
     if(rc!=NVSDK_NGX_Result_Success || !h || h==g_nr.handle || h==g_nr.otherPreset || h==a.other)
     {
@@ -214,7 +214,7 @@ bool SecondRun(ID3D12GraphicsCommandList* l, const Frame& f,const Settings& s, c
     p->Set("DLSSNR.Output",out.resource);
     p->Set("DLSSNR.Reset",unsigned(reset));
     ModelFillTunables(p,g_nr.model,cfg,mask);
-    const int rc=g_nr.bridge.evaluate(l,a.handle,p,nullptr);
+    const int rc=g_nr.core.evaluate(l,a.handle,p,nullptr);
     g_bound={};
     p->Set("DLSSNR.Color",proxy.resource);
     p->Set("DLSSNR.Output",first.resource);

@@ -9,10 +9,12 @@ import subprocess
 import numpy as np
 
 root = Path.cwd().resolve()
-expected = {'dxgi.dll', 'banana.nvngx.dll', 'nrhost.exe', 'sl.interposer.dll',
+expected = {'dxgi.dll', 'nrhost.exe', 'sl.interposer.dll',
             'sl.common.dll', 'sl.dlss.dll', 'nvngx_dlss.dll', 'nvngx_dlssnr.dll'}
+if os.environ.get('BZ_LEGACY_BRIDGE') == '1':
+    expected.add('banana.nvngx.dll')
 if root.name != 'validation-live' or {p.name for p in root.iterdir()} != expected:
-    raise SystemExit('Run in a fresh validation-live fixture only')
+    raise SystemExit('Use a fresh validation-live with only: ' + ', '.join(sorted(expected)))
 (root / 'local').mkdir()
 env = dict(os.environ, BZ_REAL_SL='1', LOCALAPPDATA=str(root / 'local'), OPENBLAS_NUM_THREADS='1')
 w, h = 1280, 720

@@ -149,8 +149,8 @@ choice varied. With both sliders at 1, a separate dusk check on the two mixed
 orders also favored shrinking the second input for fidelity. This small test
 does not establish motion quality or the best model for a game.
 
-To reproduce, build an isolated Release proxy with the compiler definition
-`BZ_PAIR_BENCH` and use the matching bridge, nrhost and NVIDIA DLLs in a private
+To reproduce, build an isolated Release `dxgi.dll` with the compiler definition
+`BZ_PAIR_BENCH`. Place it alongside the matching `nrhost.exe` and NVIDIA DLLs in a private
 runtime directory. Run `python tools/river/pair_bench.py SCENE.riv OUT --runtime RUNTIME`.
 The test host forces a specified pair, fixed layer factors and full visibility for
 48 frames. It verifies identical DLAA source hashes, collects 23 settled timing

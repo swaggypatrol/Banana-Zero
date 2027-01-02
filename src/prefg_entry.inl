@@ -50,6 +50,7 @@ NrFGToken NrBeforeFG(ID3D12GraphicsCommandList* list,NVSDK_NGX_Parameter* p)
                 if(NrNgx::Resource(p,"DLSSG.HUDLess")==slot.image.resource)
                 {
                     slot.busy=true;
+                    ++fgBorrowers;
                     token={scene,fg.head,slot.serial};
                 }
                 else p->Set("DLSSG.HUDLess",scene);
@@ -96,5 +97,7 @@ void NrAfterFG(ID3D12GraphicsCommandList* list,NVSDK_NGX_Parameter* p,NrFGToken 
             Log("PreFG disabled: evaluate=%u restored=%u marker=%u",unsigned(ok),unsigned(restored),unsigned(!slot.busy));
         }
     }
+    if (--fgBorrowers == 0 && g_nr.off.load(std::memory_order_relaxed))
+        WakeAllConditionVariable(&fgReturned);
     ReleaseSRWLockExclusive(&g_lock);
 }

@@ -7,6 +7,7 @@
 // themselves changes.
 
 #include <windows.h>
+#include "nvsdk_ngx.h"
 
 // From DllMain, once the exports are forwarded: watch for the core to load and patch it the moment it does, or now if
 // it is already loaded. Pins this DLL in the process, since the core's export table then leads into it. False if the
@@ -19,3 +20,13 @@ void NgxHookStop();
 // The core whose export table leads here, for its own exports (AllocateParameters, GetCapabilityParameters); nullptr
 // while none is patched.
 HMODULE NgxCoreModule();
+
+// The game's initialized core owns device state and model discovery. Calls through
+// these entries go directly to NGX, outside game feature tracking and native NR detection.
+struct NgxOriginals
+{
+    decltype(&NVSDK_NGX_D3D12_CreateFeature) create{};
+    decltype(&NVSDK_NGX_D3D12_EvaluateFeature) evaluate{};
+    decltype(&NVSDK_NGX_D3D12_ReleaseFeature) release{};
+};
+bool NgxGetOriginals(HMODULE core, NgxOriginals& api);

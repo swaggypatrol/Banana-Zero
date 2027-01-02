@@ -1,5 +1,5 @@
 """Native UICorrection replay on a real DXGI chain, Streamline, DLSS and NR.
-Use a dedicated fresh validation-live directory with the eight files in replay_late.py.
+Use a dedicated fresh validation-live directory with the files in replay_late.py.
 The three raw frames are the scene, game+HUD and final image, in actual display encoding.
 """
 from pathlib import Path
@@ -7,10 +7,12 @@ import os,sys,subprocess
 import numpy as np
 from wide_checks import check_wide
 root=Path.cwd().resolve()
-files={"dxgi.dll","banana.nvngx.dll","nrhost.exe","sl.interposer.dll","sl.common.dll",
+files={"dxgi.dll","nrhost.exe","sl.interposer.dll","sl.common.dll",
        "sl.dlss.dll","nvngx_dlss.dll","nvngx_dlssnr.dll"}
+if os.environ.get("BZ_LEGACY_BRIDGE") == "1":
+    files.add("banana.nvngx.dll")
 if root.name!="validation-live" or {x.name for x in root.iterdir()}!=files:
-    sys.exit("Run only from an empty validation-live with the eight fixture files")
+    sys.exit("Use a fresh validation-live with only: " + ", ".join(sorted(files)))
 (root/"local").mkdir()
 env=dict(os.environ, BZ_REAL_SL="1",LOCALAPPDATA=str(root/"local"),OPENBLAS_NUM_THREADS="1")
 w,h=1280,720

@@ -5,7 +5,7 @@
 // those names from then on -- the game's NGX library, Streamline's -- gets our function, which calls the core's own.
 // No code byte of the core changes. CreateFeature, EvaluateFeature and ReleaseFeature count and log; since M2, a
 // successful SR/RR evaluation is also followed by the Neural Rendering pass on the same command list (nr_dx12.cpp),
-// and Shutdown and Shutdown1 let that pass shut the model down before the game shuts the core down.
+// and Shutdown and Shutdown1 let that pass release its features before the game shuts the core down.
 
 #include "ngx_hook.h"
 
@@ -648,6 +648,8 @@ NVSDK_NGX_Result NVSDK_CONV HookEvaluateFeature(ID3D12GraphicsCommandList* list,
     if (tracked != nullptr && result == NVSDK_NGX_Result_Success)
     {
         const unsigned feature = tracked->feature.load(std::memory_order_relaxed);
+        if (feature == kFeatureNR)
+            NrNativeRendering();
         if (feature == kFeatureSR || feature == kFeatureRR)
         {
             const NrSource source = { feature,
@@ -684,9 +686,7 @@ NVSDK_NGX_Result NVSDK_CONV HookReleaseFeature(NVSDK_NGX_Handle* handle)
     return result;
 }
 
-// The game is shutting the core down (Streamline does at exit). The NR pass goes first, while the core, NvAPI and
-// the device are all still there: it releases the model's features and calls the model's own Shutdown1. Left to
-// its DLL_PROCESS_DETACH instead, the model's clean-up faults inside NvAPI.
+// Release private NGX objects while the host's core and device are still alive.
 void OnShutdown(const char* name, NVSDK_NGX_Result result, const void* caller)
 {
     char from[MAX_PATH * 3 + 32];
@@ -700,7 +700,7 @@ NVSDK_NGX_Result NVSDK_CONV HookShutdown1(ID3D12Device* device)
     if (real == nullptr)
         return NVSDK_NGX_Result_FAIL_NotInitialized;
     MenuBeforeCoreShutdown();
-    NrBeforeCoreShutdown();
+    NrBeforeCoreShutdown(device);
     const NVSDK_NGX_Result result = real(device);
     OnShutdown("Shutdown1", result, _ReturnAddress());
     return result;
@@ -1304,6 +1304,20 @@ bool NgxHookStart()
 HMODULE NgxCoreModule()
 {
     return reinterpret_cast<HMODULE>(const_cast<BYTE*>(g_coreModule.load(std::memory_order_acquire)));
+}
+
+bool NgxGetOriginals(HMODULE core, NgxOriginals& api)
+{
+    AcquireSRWLockShared(&g_patchLock);
+    const bool valid = core && core == NgxCoreModule();
+    if (valid)
+    {
+        api.create = reinterpret_cast<CreateFeature>(g_realCreate.load(std::memory_order_acquire));
+        api.evaluate = reinterpret_cast<EvaluateFeature>(g_realEvaluate.load(std::memory_order_acquire));
+        api.release = reinterpret_cast<ReleaseFeature>(g_realRelease.load(std::memory_order_acquire));
+    }
+    ReleaseSRWLockShared(&g_patchLock);
+    return valid && api.create && api.evaluate && api.release;
 }
 
 void NgxHookStop()
