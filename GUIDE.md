@@ -212,7 +212,12 @@ substantially. The game can still apply its own post-processing.
   The scene threshold stays within 1–2 working whites for HDR and 0.72–0.82 for SDR. If a frame
   has too few useful samples or too little contrast, the global fit is skipped and the local check
   uses 1.50 for HDR or 0.80 for SDR. Only excesses above this knee roll off. All channels scale
-  together before manual grading. The check cannot recover detail already clipped in the model.
+  together before manual grading.
+- In scene-linear HDR, very different intensities can encode to nearly the same white. If NR
+  reduces both the peak channel and luminance of a light above working white, the composite
+  adds back the missing light in the game's original colour. The effect fades in as more of
+  the source exceeds white. It leaves midtones, brighter NR reflections and the separate sky
+  calculation alone. This runs after metering, so the recovered light cannot drive exposure.
 - Set `MatchRange=0` to bypass input fitting, output matching and the peak guard together.
   This preserves Adaptive's regional and sky stabilization. No extra model pass is needed.
   The reference is the game's scene

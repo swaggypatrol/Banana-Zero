@@ -364,7 +364,7 @@ float3 MatchRange(float3 light, float3 source, float white, bool linearHdr)
 {
     if (!(g.reserved & NR_MATCH_RANGE) || any(light < 0.0) || any(source < 0.0)) return light;
     const float peak = Max3(light);
-    if (!(peak > 0.0) || !isfinite(peak)) return light;
+    if (!isfinite(peak)) return light;
     const uint4 stamp = gDump.Load4(NR_RANGE_OFFSET);
     float tail = linearHdr ? 1.50 : 0.80;
     float gain = 1.0;
@@ -378,9 +378,24 @@ float3 MatchRange(float3 light, float3 source, float white, bool linearHdr)
         tail = asfloat(stamp.z);
     }
     const float matched = peak * gain;
-    const float rolled = NrRangePeak(matched, Max3(source), tail * white);
+    const float original = Max3(source);
+    const float rolled = NrRangePeak(matched, original, tail * white);
     const float limited = min(rolled, linearHdr ? kMaxOutput : 1.0);
-    return light * (limited < matched ? limited / peak : gain);
+    float3 result = light * (limited < matched ? limited / max(peak, 1.0e-20) : gain);
+
+    // The inverse shoulder cannot distinguish a dimmed proxy from a bright
+    // emitter rounded down by one code. Return only the missing scene light
+    // in its original colour. Bound both luminance and peak, including when
+    // NR returned black. The fade depends on the source, never a model bin.
+    // Display HDR has its own protection in LateResult.
+    [branch] if (linearHdr && !(g.flags & NR_FLAG_LATE_HDR) && original > white && limited < original)
+    {
+        const float fraction = smoothstep(0.0, 1.0, (original - white) / original);
+        const float lostPeak = (original - limited) / original;
+        const float lostY = dot(source - result, kLuma) / dot(source, kLuma);
+        result += source * (fraction * saturate(min(lostPeak, lostY)));
+    }
+    return result;
 }
 
 // A bright light keeps its immediate response. Both lighting paths meet in linear light.

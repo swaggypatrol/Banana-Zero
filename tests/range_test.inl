@@ -91,6 +91,66 @@ void TestInputFit()
     Drop(s);
 }
 
+// Sparse lights deliberately leave too few samples for a global fit. The
+// scene still contains a radiance ramp even when the proxy rounds to white.
+void TestSceneEmission()
+{
+    constexpr UINT width = 32;
+    for (float white : {0.332f, 1.386f})
+    {
+        Scene s = MakeSceneOf(kHalf, width, 16, 4, [&](UINT x, UINT y) {
+            const float p = white * std::exp2(0.375f * x - 2.0f);
+            if (y == 0) return Pixel{p, p * .25f, p * .03125f, .75f};
+            if (y == 3 && !x) return Pixel{white * 8.f, 0, 0, .75f};
+            const float light = y < 3 ? white * 512.f : 0.f;
+            return Pixel{light, light, light, .75f};
+        });
+        Setup u;
+        u.outputMode = OutputMode::PurePlus;
+        u.whiteScale = white;
+        u.knobs.shoulder = white < 1 ? .68f : .72f;
+        const auto proxy = DecodeAll(kHalf, EncodeAndReadProxy(s, u));
+        auto model = MakeModel(proxy, [](ref::F3 p, size_t i) {
+            return i < width ? p * .86f : ref::F3{};
+        });
+        // The actual FP16 store may already be one code below 1.
+        const float lower = proxy[width].r - 1.f / 2048.f;
+        model[width] = Pixel{lower, lower, lower, 1};
+        model[width+1] = proxy[width+1];
+        // A lower peak with higher luminance is a colour change, not lost light.
+        model[3*width] = Pixel{0, ref::SrgbEncode1(ref::Shoulder(4.f, u.knobs.shoulder)), 0, 1};
+        const auto bytes = Encode(model);
+        const auto direct = RunComposite(s, u, bytes);
+        u.matchRange = true;
+        const auto safe = RunComposite(s, u, bytes);
+        const auto at = [&](const auto& image, UINT x, UINT y) {
+            const auto i = (s.baseY + y) * s.textureWidth + x + s.baseX;
+            return Decode(kHalf, image.data() + i * kHalf.bytes);
+        };
+        bool ramp = true;
+        for (UINT x = 0; x < width; ++x)
+        {
+            const Pixel a = s.Frame(x, 0), b = at(safe, x, 0);
+            ramp &= b.a == a.a && b.r <= a.r && b.r >= at(direct, x, 0).r;
+            if (x) ramp &= b.r >= at(safe, x-1, 0).r;
+            if (a.r <= white) ramp &= b.r == at(direct, x, 0).r;
+            if (a.r >= 16 * white)
+                ramp &= b.r >= .98f * a.r && std::abs(b.g/b.r-.25f) < .002f && std::abs(b.b/b.r-.03125f) < .001f;
+        }
+        Check(ramp && at(direct, 31, 0).r < 2 * white,
+              "emission: monotone orange ramp, scene white %.3f, peak %.4g -> %.4g (game %.4g)",
+              white, at(direct, 31, 0).r, at(safe, 31, 0).r, s.Frame(31, 0).r);
+        const float peak = s.Frame(0,1).r;
+        Check(at(direct, 0, 1).r < .25f * peak && at(safe, 0, 1).r >= .999f * peak &&
+              at(safe, 1, 1).r == peak && at(safe, 0, 2).r >= .999f * peak,
+              "emission: white %.6g, one-code drop %.6g -> %.6g, identity %.6g, black NR %.6g",
+              peak, at(direct, 0, 1).r, at(safe, 0, 1).r, at(safe, 1, 1).r, at(safe, 0, 2).r);
+        Check(at(safe, 0, 3).r == 0 && at(safe, 0, 3).g == at(direct, 0, 3).g && at(safe, 0, 3).g > 3 * white,
+              "emission: preserve a brighter NR colour at white %.3f", white);
+        Drop(s);
+    }
+}
+
 void TestMatchRange(const Format& format, bool linear)
 {
     if (!TypedLoad(format.dxgi)) return;

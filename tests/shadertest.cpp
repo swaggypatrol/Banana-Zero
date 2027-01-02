@@ -6049,6 +6049,7 @@ int main(int argc, char** argv)
     TestSplitLayers(47,29);
     TestSplitLayers(99,57);
     TestInputFit();
+    TestSceneEmission();
     TestMatchRange(kHalf, true);
     TestMatchRange(kUnorm, false);
     TestMatchRange(kHalf, false);
