@@ -1,38 +1,44 @@
 # ![Banana-Zero · DLSS Neural Rendering for DirectX 12](docs/banana-zero.svg)
 
-**[Download v1.0.1 (two-file plug-in)](https://github.com/swaggypatrol/Banana-Zero/releases/tag/v1.0.1)** · [Installation](GUIDE.md#installation) · [Tested games](GUIDE.md#tested-games) · [Troubleshooting](GUIDE.md#troubleshooting) · [中文调整指南](docs/Manual-Colour-zh.md)
+**[Download latest release](https://github.com/swaggypatrol/Banana-Zero/releases/latest)** · [Installation](GUIDE.md#installation) · [Tested games](GUIDE.md#tested-games) · [Troubleshooting](GUIDE.md#troubleshooting) · [中文调整指南](docs/Manual-Colour-zh.md)
 
-Banana-Zero runs NVIDIA **DLSS Neural Rendering** (NR) in DirectX 12 games that already use DLSS Super Resolution or Ray Reconstruction. Set a GPU time target, calibrate once on a scene you care about and keep the selected resolution as the workload changes.
+**One plug-in DLL. Under 900 KB unpacked.** No ReShade, bridge DLL, runtime unpacker or separate Visual C++ redistributable required.
 
-> **Requirements** · RTX 50 series, a compatible DX12 game and an unmodified copy of NVIDIA's `nvngx_dlssnr.dll`, supplied separately. Use offline and avoid [anti-cheat environments](GUIDE.md#anti-cheat).
+Banana-Zero runs NVIDIA’s **DLSS Neural Rendering (NR)** inside DirectX 12 games that already use DLSS Super Resolution (SR) or Ray Reconstruction (RR). Drop `dxgi.dll` beside the game executable, press **End** and see where NR runs in the frame. You can set a GPU time budget, calibrate once and keep the selected resolution as the scene changes.
 
-## First run
+> **Requirements** · GeForce RTX 50 series, a compatible DX12 game with DLSS SR or RR enabled, and your own unmodified NVIDIA `nvngx_dlssnr.dll`. The model is supplied separately. Use offline in single-player games and avoid [anti-cheat environments](GUIDE.md#anti-cheat).
 
-1. **Install the plug-in.** Close the game and check for [other DXGI plug-ins](GUIDE.md#installation). This source tree builds a single game plug-in, `dxgi.dll`. Place it beside the [game executable](GUIDE.md#tested-games) with your own `nvngx_dlssnr.dll`. Keep `dlssnr.ini` and all NVIDIA files. When switching to this build, you can remove the old Banana-Zero bridge `banana.nvngx.dll`. If you downloaded v1.0.1, keep both plug-in DLLs from that ZIP together.
-2. **Enable DLSS in the game and press End.** Leave the pipeline on **Auto**. The green **NR** marker shows where processing actually ran. The text beside it explains any fallback.
-3. **Check the difference.** Use **A/B original** for a temporary comparison, **Split** for a side-by-side view or **NR on** to switch the effect off. Assign a comparison key in **Settings → Shortcuts**.
+## 30-second setup
 
-## Tune the picture
+1. **Close the game.** Open the [folder containing the game executable](GUIDE.md#tested-games). Back up any existing `dxgi.dll` first. Banana-Zero [cannot share that filename with another DXGI plug-in](GUIDE.md#installation).
+2. **Copy only `dxgi.dll` from the ZIP.** Put your `nvngx_dlssnr.dll` beside it if missing. Keep the game’s NVIDIA files and `dlssnr.ini`. Upgrading from v1.0.0 or v1.0.1? Set the old `banana.nvngx.dll` aside with the matching old `dxgi.dll` for rollback.
+3. **Enable DLSS in the game and press End.** Leave the pipeline on **Auto**. The green **NR** marker shows the active stage. The adjacent text explains any fallback. Use **A/B original**, **Split** or **Freeze** to compare the same view. Bind comparison keys in **Settings → Shortcuts**.
 
-| Goal | In the menu |
+## Tune the picture in seconds
+
+| Goal | In the **End** menu |
 | --- | --- |
-| Switch models | **Model → Weights** selects HT or CC Small FP8 on 310.9.16. The DLL defaults to FP8. Version 310.8 offers HT only. |
-| Spend less GPU time | Enable **Model → NR time budget**, lower **Target cost** in milliseconds and leave **Auto calibrate** on. Full resolution is the default with budgeting off. |
-| Bring out texture without a second lighting change | Enable **Model → Pass 2**. Start at **Texture 1.00** and **Lighting 0.00**. Raise Lighting only if you want broader shading changes. |
-| Keep the game's brightness range | **Pure NR+ → Match game range** matches the original frame's brightness range and limits extreme highlights added by NR in HDR or SDR. |
-| Reduce lighting flicker | **Adaptive** tracks regional changes in NR lighting. With usable depth, sky and ground have separate histories. [Lighting controls](GUIDE.md#adaptive-lighting) |
+| Spend less GPU time | Turn on **Model → NR time budget** and leave **Auto calibrate** on. Aim at leaves, stone or lettering. Set **Target cost** in milliseconds, release the slider and wait for **Locked**. |
+| Switch models | **Model → Weights** switches between **CC Small FP8** (the 310.9.16 default) and **HT** without a restart. The older 310.8 model offers HT only. |
+| Bring out rock texture with minimal relighting | Enable **Model → Pass 2**. Start with **Texture 1.00** and **Lighting 0.00**. Raise Lighting for broader shading changes. |
+| Keep HDR highlights and steady skies | Leave **Pure NR+ → Match game range** and **Adaptive** on. The first matches the game’s brightness range in HDR or SDR. The second stabilizes NR lighting by region and separates sky from ground when depth is available. |
 
-### Calibrate once, then play
+**Calibration works like single-shot autofocus.** On supported 310.9.16 presets it measures one frozen view against full-resolution NR. It keeps the previous grid on screen until it picks a size, then holds that choice as load changes. A demanding scene can exceed the target. The budget covers NR GPU time, so game FPS can still vary. Choose **Recalibrate** to measure a different scene.
 
-Aim at a view with leaves, stone or fine lettering. Release **Target cost** and wait for **Locked**. Like single-shot autofocus, the search works on one view. On supported 310.9.16 presets it compares **2,304 patches** against full-resolution NR, measuring colour, edge detail and variation between repeated renders. The search keeps the live picture on its previous grid until it commits a choice.
+## What fits in one DLL
 
-With **Pass 2**, the target covers both passes together. You choose the first model. Calibration can select a different second model and a separate resolution for each pass. A heavier scene can run over budget without shifting the texture grid. Use **Recalibrate** to sample a new view. The target covers NR work only, so actual game FPS will vary.
+The **v1.0.2** ZIP is about **570 KiB** including the offline guide, reference data and licences. Only the **864 KiB** `dxgi.dll` goes into the game. [Removing the plug-in](GUIDE.md#upgrading-and-removing-banana-zero) leaves your settings and logs available.
 
-[How the search works](docs/NR_BUDGET.md) · [HUD protection and frame generation](GUIDE.md#display-stage-and-second-pass) · [Material masks](GUIDE.md#adaptive-material-mask) · [All controls](GUIDE.md#the-in-game-menu)
+| Feature | How it works |
+| --- | --- |
+| [Native NGX integration](docs/DLSSNR_COMPATIBILITY.md#using-the-hosts-d3d12-core) | Requests feature 18 through the game’s initialized `_nvngx.dll`. Preserves the game’s search order on split installs and yields to native game NR. |
+| [One-shot calibration](docs/NR_BUDGET.md) | Compares **2,304** image patches for colour, edge detail and repeatability. **58** measured rules cover **56** input sizes that benefit from a nearby alternative. |
+| [Two passes, one budget](docs/NR_BUDGET.md) | You choose the first model. When memory allows, calibration can try **HT → FP8** or **FP8 → HT** and select an independent resolution for each pass. [See the texture and lighting measurements.](#what-the-second-pass-changed) |
+| [HUD and frame generation](#automatic-frame-selection) | Auto tries **Native UI → Pre-UI pair → Pre-UI → After SR/RR**. It checks the display colour space and samples a 64 × 64 grid to validate UI data. Verified inputs can use `DLSSNR.UICorrection` and share a clean scene before frame generation. |
+| [HDR and stability](#hdr-and-sdr-range-matching) | Matches bright and dark regions to the game, protects wide-gamut highlights and tracks [sky lighting separately](#separate-cloud-lighting-from-the-foreground). [Material controls](#adaptive-material-controls) use the buffers the game supplies. |
+| [Verification](GUIDE.md#tests) | Over **1,600** automated menu, model and shader checks, plus NGX, DXGI and package tests. [Offscreen runs](https://github.com/swaggypatrol/Banana-Zero/pull/32) cover both model generations, split installs, two devices and Streamline. |
 
-### What's smaller in v1.0.1
-
-The two DX12 DLLs shipped in v1.0.1 were **about 54% smaller** together than in v1.0.0. That release removed an unused startup shader and unused rendering paths, with no runtime unpacking. It also kept decimal points consistent when saving settings and restored automatic HDR input statistics in `bzstats.py`. [Build details](docs/LEAN_BUILD.md) · [Version history](GUIDE.md#version-history)
+[GPU budget & calibration](docs/NR_BUDGET.md) · [Compatibility & ABI](docs/DLSSNR_COMPATIBILITY.md) · [Lean build](docs/LEAN_BUILD.md) · [All controls](GUIDE.md#the-in-game-menu) · [Version history](GUIDE.md#version-history)
 
 ---
 
