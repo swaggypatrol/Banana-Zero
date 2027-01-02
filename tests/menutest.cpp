@@ -1456,6 +1456,9 @@ void TestRangePanel()
           "panel: disable Adaptive while retaining the range preference");
     Check(!Centre("NRSky", &x, &y) && Centre("MatchRange", &x, &y) && Centre("Hue", &x, &y),
           "panel: sky controls follow Adaptive, grade remains independent");
+    Check(Click("MatchRange") && !SettingsCurrent().matchRange && !SettingsCurrent().adaptive &&
+          Click("MatchRange") && SettingsCurrent().matchRange && !SettingsCurrent().adaptive,
+          "panel: HDR light protection is controllable without Adaptive");
     Check(Click("ExposureStability", 0.5f, 1) && SettingsCurrent().adaptive && clean(),
           "panel: right click restores Adaptive");
     Check(Click("NRSky") && !SettingsCurrent().nrSky && !clean() && Click("NRSky", 0.5f, 1) &&

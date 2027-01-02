@@ -102,6 +102,8 @@ void TestSceneEmission()
             const float p = white * std::exp2(0.375f * x - 2.0f);
             if (y == 0) return Pixel{p, p * .25f, p * .03125f, .75f};
             if (y == 3 && !x) return Pixel{white * 8.f, 0, 0, .75f};
+            if (y == 4 && !x) return Pixel{white * 16.f, white, -.002f, .75f};
+            if (y == 5) return Pixel{white * 4.f, white * 4.f, white * 4.f, .75f};
             const float light = y < 3 ? white * 512.f : 0.f;
             return Pixel{light, light, light, .75f};
         });
@@ -117,8 +119,17 @@ void TestSceneEmission()
         const float lower = proxy[width].r - 1.f / 2048.f;
         model[width] = Pixel{lower, lower, lower, 1};
         model[width+1] = proxy[width+1];
+        model[width+2] = Pixel{proxy[width+2].r,0,0,1};
         // A lower peak with higher luminance is a colour change, not lost light.
         model[3*width] = Pixel{0, ref::SrgbEncode1(ref::Shoulder(4.f, u.knobs.shoulder)), 0, 1};
+        // Cross identity on a constant bright surface. The correction must
+        // not turn a soft deficit into a bright rim or boost positive detail.
+        for (UINT x = 0; x < width; ++x)
+        {
+            // Stay below the independent 1.35x over-bright roll-off.
+            const float code = ref::SrgbEncode1(ref::Shoulder(3.f + x * .0625f, u.knobs.shoulder));
+            model[5*width+x] = Pixel{code,code,code,1};
+        }
         const auto bytes = Encode(model);
         const auto direct = RunComposite(s, u, bytes);
         u.matchRange = true;
@@ -134,8 +145,8 @@ void TestSceneEmission()
             ramp &= b.a == a.a && b.r <= a.r && b.r >= at(direct, x, 0).r;
             if (x) ramp &= b.r >= at(safe, x-1, 0).r;
             if (a.r <= white) ramp &= b.r == at(direct, x, 0).r;
-            if (a.r >= 16 * white)
-                ramp &= b.r >= .98f * a.r && std::abs(b.g/b.r-.25f) < .002f && std::abs(b.b/b.r-.03125f) < .001f;
+            if (a.r >= 2 * white)
+                ramp &= b.r >= .998f * a.r && std::abs(b.g/b.r-.25f) < .002f && std::abs(b.b/b.r-.03125f) < .001f;
         }
         Check(ramp && at(direct, 31, 0).r < 2 * white,
               "emission: monotone orange ramp, scene white %.3f, peak %.4g -> %.4g (game %.4g)",
@@ -147,6 +158,90 @@ void TestSceneEmission()
               peak, at(direct, 0, 1).r, at(safe, 0, 1).r, at(safe, 1, 1).r, at(safe, 0, 2).r);
         Check(at(safe, 0, 3).r == 0 && at(safe, 0, 3).g == at(direct, 0, 3).g && at(safe, 0, 3).g > 3 * white,
               "emission: preserve a brighter NR colour at white %.3f", white);
+        Check(at(safe, 2, 1).r == peak && at(safe, 2, 1).g >= .999f * peak &&
+              at(safe, 0, 4).r >= .99f * s.Frame(0,4).r,
+              "emission: restore luminance at unchanged peak, handle negative input (W %.3f)", white);
+        const float base = s.Frame(0,5).r;
+        bool smooth = at(direct,0,5).r < base && at(direct,width-1,5).r > base;
+        for (UINT x = 0; x < width; ++x)
+        {
+            const float nr = at(direct,x,5).r, result = at(safe,x,5).r;
+            smooth &= result >= .999f * base && result <= std::max(nr,base) &&
+                      (!x || result >= at(safe,x-1,5).r) && (nr < base || result == nr);
+        }
+        Check(smooth, "emission: no bright rim, monotone at identity, positive detail unchanged (W %.3f)", white);
+        u.matchRange = false;
+        u.localHdr = true;
+        u.stability = ExposureStability::Off;
+        const auto local = RunComposite(s, u, bytes);
+        const auto probe = NrWhite::RangeProbe(Constants(s, u, NR_MODE_COMPOSITE));
+        Check(local == safe && !(probe.reserved & (NR_LOCAL_HDR | NR_MATCH_RANGE)),
+              "emission: same sparse lights without Adaptive or a history buffer (W %.3f)", white);
+        Drop(s);
+    }
+}
+
+// One reference white is 203 nits on both display paths. Use actual PQ
+// transfers on the neutral row. Saturated and signed samples use scRGB.
+void TestDisplayEmission()
+{
+    constexpr float white = 203.f / 80.f;
+    const auto pq = [](float nits) {
+        const double x = std::pow(nits / 10000., 2610. / 16384.);
+        return float(std::pow((.8359375 + 18.8515625*x) / (1. + 18.6875*x), 2523./32.));
+    };
+    for (unsigned transfer : {NR_FLAG_LATE_PQ, NR_FLAG_LATE_SCRGB})
+    {
+        const bool isPQ = transfer == NR_FLAG_LATE_PQ;
+        constexpr UINT w = 64;
+        auto s = MakeSceneOf(kHalf, w, 16, 4, [&](UINT x, UINT y) {
+            if (!isPQ && y == 1) return Pixel{.08f*white, .1f*white, 1.2f*white, .75f};
+            if (!isPQ && y == 2) return Pixel{1.2f*white, -.025f*white, .1f*white, .75f};
+            if (!isPQ && y == 3) return Pixel{1.2f*white, -.04f*white, .1f*white, .75f};
+            if (y != 0) return Pixel{0,0,0,.75f};
+            const float nits = x < 4 ? 45.f : 203.f + 4.f*(x-4);
+            const float code = isPQ ? pq(nits) : nits / 80.f;
+            return Pixel{code,code,code,.75f};
+        });
+        Setup u;
+        u.outputMode = OutputMode::PurePlus;
+        u.whiteScale = white;
+        u.transfer = transfer;
+        u.knobs.shoulder = .7f;
+        const auto proxy = DecodeAll(kHalf, EncodeAndReadProxy(s,u));
+        const auto dim = Encode(MakeModel(proxy, [](ref::F3 p, size_t){return p * .15f;}));
+        const auto direct = RunComposite(s,u,dim);
+        u.localHdr = true;
+        const auto local = RunComposite(s,u,dim);
+        u.localHdr = false;
+        u.matchRange = true;
+        const auto safe = RunComposite(s,u,dim);
+        const auto at = [&](const auto& bytes, UINT x, UINT y) {
+            return Decode(kHalf, bytes.data()+((s.baseY+y)*s.textureWidth+s.baseX+x)*kHalf.bytes);
+        };
+        bool good = local == safe && at(safe,0,0).r == at(direct,0,0).r;
+        for (UINT x = 4; x < w; ++x)
+        {
+            const auto a = s.Frame(x,0), b = at(safe,x,0);
+            const float floor = isPQ ? pq(.99f * (203.f + 4.f*(x-4))) : .998f*a.r;
+            good &= b.a == a.a && b.r >= floor && b.r <= a.r+.001f &&
+                    (x == 4 || b.r >= at(safe,x-1,0).r) && (x < 56 || a.r == b.r);
+        }
+        Check(good && at(direct,4,0).r < .85f*at(safe,4,0).r,
+              "emission: %s white, monotone shoulder, hot codes and alpha, midtones unchanged", isPQ?"PQ":"scRGB");
+        if (!isPQ)
+        {
+            const auto colour = at(safe,0,1), edge = at(safe,0,2), wide = at(safe,0,3);
+            // Partial coverage at 2.08% outside 709, exact protection for
+            // the flat light more than 2.5% outside it.
+            const auto y = [](Pixel p) { return .2126f*p.r + .7152f*p.g + .0722f*p.b; };
+            Check(colour.b >= .998f*s.Frame(0,1).b && colour.b <= s.Frame(0,1).b &&
+                  edge.g < 0 && edge.r <= s.Frame(0,2).r &&
+                  std::abs(y(edge)/y(s.Frame(0,2))-1.f) < .002f &&
+                  wide.g == s.Frame(0,3).g && wide.r == s.Frame(0,3).r,
+                  "emission: blue %.3f, signed shoulder %.3f %.3f, wide light %.3f %.3f",
+                  colour.b, edge.r, edge.g, wide.r, wide.g);
+        }
         Drop(s);
     }
 }

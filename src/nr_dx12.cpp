@@ -2795,6 +2795,8 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
             list->ResourceBarrier(1, barriers);
             constants.reserved |= NR_MATCH_RANGE;
         }
+        else if (linear && s.matchRange)
+            constants.reserved |= NR_LOCAL_HDR; // no reads of the range buffer on this path
         Dispatch(list, g_nr.pipeline, finalTable, constants, groupsX, groupsY);
         if (layered)
             LayerBarrier(list,second.layers.resource,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,

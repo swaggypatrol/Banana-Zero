@@ -213,11 +213,17 @@ substantially. The game can still apply its own post-processing.
   has too few useful samples or too little contrast, the global fit is skipped and the local check
   uses 1.50 for HDR or 0.80 for SDR. Only excesses above this knee roll off. All channels scale
   together before manual grading.
-- In scene-linear HDR, very different intensities can encode to nearly the same white. If NR
-  reduces both the peak channel and luminance of a light above working white, the composite
-  adds back the missing light in the game's original colour. The effect fades in as more of
-  the source exceeds white. It leaves midtones, brighter NR reflections and the separate sky
-  calculation alone. This runs after metering, so the recovered light cannot drive exposure.
+- In scene-linear HDR, bright lights can share a single white code in the model input.
+  If the result loses luminance above working white, only the channels that lost light
+  are restored, even when one channel stayed saturated. The correction fades in smoothly
+  from one to two working whites, after metering and before grading. It leaves the
+  separate sky history alone. Recovery uses the same pixel in the same frame. Each
+  channel stays within its two input values and a net gain needs no compensation.
+- On HDR10 and scRGB display frames the game has already mapped the light. A second check
+  uses the brightest channel to protect saturated lights with low luminance. It fades in
+  from 70% to 100% of diffuse white. Peaks at or above twice white keep the original code.
+- With **Adaptive** off, **Match game range** still protects HDR lights locally. No histogram,
+  motion vectors or depth buffer are needed for this part. SDR requires Adaptive for matching.
 - Set `MatchRange=0` to bypass input fitting, output matching and the peak guard together.
   This preserves Adaptive's regional and sky stabilization. No extra model pass is needed.
   The reference is the game's scene
@@ -421,7 +427,7 @@ writes it for you; this is for people who like to open the back panel.
 | Key | Values | Default | In the menu |
 |---|---|---|---|
 | `Enabled` | 1 / 0 | 1 | NR on |
-| `MatchRange` | 1 / 0 | 1 | Fit scene-linear HDR input, match the output and limit extreme highlights. Requires Adaptive. |
+| `MatchRange` | 1 / 0 | 1 | Protect HDR lights. Adaptive also enables input fitting, output matching and peak roll-off. |
 | `ExposureStability` | `scene` or `off` | `scene` | Adaptive. Legacy enabled values including `game` and `nr` map to `scene`. |
 | `NRSky` | 0 / 1 | 1 | Keep NR sky. Requires Adaptive and sky depth. |
 | `DetailStrength` | 0 to 2 | 1 | Legacy zero bypasses the pass. Any positive setting uses full strength. |

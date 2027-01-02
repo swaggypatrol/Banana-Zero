@@ -364,7 +364,7 @@ float3 MatchRange(float3 light, float3 source, float white, bool linearHdr)
 {
     if (!(g.reserved & NR_MATCH_RANGE) || any(light < 0.0) || any(source < 0.0)) return light;
     const float peak = Max3(light);
-    if (!isfinite(peak)) return light;
+    if (!(peak > 0.0) || !isfinite(peak)) return light;
     const uint4 stamp = gDump.Load4(NR_RANGE_OFFSET);
     float tail = linearHdr ? 1.50 : 0.80;
     float gain = 1.0;
@@ -378,24 +378,9 @@ float3 MatchRange(float3 light, float3 source, float white, bool linearHdr)
         tail = asfloat(stamp.z);
     }
     const float matched = peak * gain;
-    const float original = Max3(source);
-    const float rolled = NrRangePeak(matched, original, tail * white);
+    const float rolled = NrRangePeak(matched, Max3(source), tail * white);
     const float limited = min(rolled, linearHdr ? kMaxOutput : 1.0);
-    float3 result = light * (limited < matched ? limited / max(peak, 1.0e-20) : gain);
-
-    // The inverse shoulder cannot distinguish a dimmed proxy from a bright
-    // emitter rounded down by one code. Return only the missing scene light
-    // in its original colour. Bound both luminance and peak, including when
-    // NR returned black. The fade depends on the source, never a model bin.
-    // Display HDR has its own protection in LateResult.
-    [branch] if (linearHdr && !(g.flags & NR_FLAG_LATE_HDR) && original > white && limited < original)
-    {
-        const float fraction = smoothstep(0.0, 1.0, (original - white) / original);
-        const float lostPeak = (original - limited) / original;
-        const float lostY = dot(source - result, kLuma) / dot(source, kLuma);
-        result += source * (fraction * saturate(min(lostPeak, lostY)));
-    }
-    return result;
+    return light * (limited < matched ? limited / peak : gain);
 }
 
 // A bright light keeps its immediate response. Both lighting paths meet in linear light.
@@ -417,6 +402,8 @@ float3 ProtectOutput(float3 direct, float3 frame, float white, bool linearHdr, f
     }
     const float3 uncorrected = light;
     light = MatchRange(light, source, white, linearHdr);
+    if (linearHdr && !(g.flags & NR_FLAG_LATE_HDR) && (g.reserved & (NR_MATCH_RANGE | NR_LOCAL_HDR)) && sky < 1.0)
+        light = NrSceneEmission(source, light, white);
     if (sky == 0.0 && factor == 1.0 && all(light == uncorrected) &&
              (g.flags & (NR_FLAG_GRADE | NR_FLAG_BANDS)) == 0)
         return direct; // preserve even the SDR code values exactly

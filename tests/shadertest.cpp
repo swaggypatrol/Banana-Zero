@@ -1066,6 +1066,7 @@ struct Setup
     float nrContrast = 90.0f;
     bool nrSky = true;
     bool matchRange = false;
+    bool localHdr = false;
     UINT splitX = 0;
     UINT transfer = 0;
 };
@@ -1129,6 +1130,7 @@ NrConstants Constants(const Scene& s, const Setup& u, uint32_t mode)
     if (c.modelWidth != s.width || c.modelHeight != s.height)
         c.flags |= NR_FLAG_SCALED;
     c.splitX = u.splitX;
+    if (u.localHdr) c.reserved |= NR_LOCAL_HDR;
     if (c.castColour > 0.0f)
         c.flags |= NR_FLAG_CAST;
     return c;
@@ -6050,6 +6052,7 @@ int main(int argc, char** argv)
     TestSplitLayers(99,57);
     TestInputFit();
     TestSceneEmission();
+    TestDisplayEmission();
     TestMatchRange(kHalf, true);
     TestMatchRange(kUnorm, false);
     TestMatchRange(kHalf, false);

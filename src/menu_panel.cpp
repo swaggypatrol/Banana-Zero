@@ -906,7 +906,7 @@ void PurePage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
     ImGui::BeginDisabled(st.inputs.lightingFailed);
     commit |= Bool("ExposureStability", "Adaptive", &d.adaptive, def.adaptive);
     Explain("Reduce sudden NR brightness changes by region and depth.\n"
-            "Match game range also uses Adaptive. Filters work independently.");
+            "Enables full-frame range matching. HDR light protection also works on its own.");
     if (d.adaptive)
     {
         const bool status = live && have && st.haveFeature && !st.off;
@@ -926,11 +926,16 @@ void PurePage(MenuModel& m, const NrStatusState& st, bool have, bool& commit)
         }
     }
     ImGui::EndDisabled();
-    ImGui::BeginDisabled(!d.adaptive || st.inputs.lightingFailed || !have || st.Blocked());
+    const bool hdrLight = st.lateStage ? st.lateStage == 1 || st.lateStage == 2 : st.linear;
+    const bool fullRange = d.adaptive && !st.inputs.lightingFailed;
+    ImGui::BeginDisabled((!fullRange && !hdrLight) || !have || st.Blocked());
     commit |= Bool("MatchRange", "Match game range", &d.matchRange, def.matchRange);
-    Explain("Adaptive fits input white and shoulder on scene-linear HDR.\n"
-            "Match output shadows and highlights to the game and soften extreme NR peaks.\n"
-            "Depth-identified sky keeps its own lighting history.");
+    if (!fullRange && hdrLight)
+        Explain("Protect existing HDR lights locally. Enable Adaptive for full-scene matching.");
+    else
+        Explain("Adaptive fits input white and shoulder on scene-linear HDR.\n"
+                "Match shadows, preserve bright lights and soften extreme NR peaks.\n"
+                "Depth-identified sky keeps its own lighting history.");
     ImGui::EndDisabled();
     ImGui::Separator();
     commit |= Bool("GradeEnabled", "Filters", &d.grade.enabled, def.grade.enabled);

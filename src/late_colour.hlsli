@@ -1,6 +1,8 @@
 // Display-referred RGB only. Work in linear Rec.709, with 1 = 80 cd/m2.
 // PQ values MUST be decoded before the primaries change. Never put PQ codes
 // or negative scRGB values through the model's sRGB transfer function.
+#include "nr_highlights.hlsli"
+
 float3 LateDecode(float3 raw)
 {
     if (!(g.flags & NR_FLAG_LATE_PQ))
@@ -91,5 +93,7 @@ float3 LateResult(float3 raw, float3 source, float3 light, float white, uint2 p,
         if (wide==1 && delta==0) return raw;
         light=lerp(light,source*(1+delta),wide);
     }
+    if ((g.reserved & (NR_MATCH_RANGE | NR_LOCAL_HDR)) && surface > 0 && peak > 0.70 * white)
+        light = NrDisplayEmission(source, light, white, 0.0, surface);
     return LateEncode(lerp(source, light, confidence));
 }

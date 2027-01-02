@@ -10,7 +10,7 @@ inline NrConstants RangeProbe(NrConstants c)
 {
     c.mode = NR_MODE_RANGE_SAMPLE;
     c.flags &= ~(NR_FLAG_GRADE | NR_FLAG_BANDS | NR_FLAG_SHOW_SKY);
-    c.reserved &= ~(NR_SHARE_SCENE | NR_MATCH_RANGE);
+    c.reserved &= ~(NR_SHARE_SCENE | NR_MATCH_RANGE | NR_LOCAL_HDR);
     c.splitX = c.badgeSize = 0;
     return c;
 }

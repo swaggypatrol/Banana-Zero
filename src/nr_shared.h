@@ -63,6 +63,7 @@
 #define NR_INPUT_TEXELS 9       // 1/W, shoulder, EV, game exposure, scene white EV, mid, bright, frame, key
 #define NR_STATS_RANGE 11       // match game shadows, shoulder and bright tail
 #define NR_MATCH_RANGE 4u       // composite-only bit in reserved
+#define NR_LOCAL_HDR 16u        // HDR protection without a histogram or regional history
 #define NR_MODE_SKY 6         // the game's depth -> the control mask: the sky sliders on the sky, 1 elsewhere
 #define NR_MODE_UNCOVER 9 // restore scene RGB from UI-corrected pass one
 #define NR_MODE_LAYER_SAMPLE 16 // sparse calibration of the unweighted second pass
