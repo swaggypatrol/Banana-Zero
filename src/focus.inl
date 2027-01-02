@@ -21,7 +21,7 @@ struct FocusState
     bool automatic{},inFlight{},discard{},capturedNow{},dual{};
     Frame guides{}; // no borrowed resources
     ModelSettings first{},next{};
-    ModelSkyMask sky{};
+    ModelSkyMask sky{false,0.f,0.f}; // FocusCapture fills all fields before replay.
     float detail{},light{},timings[3+NrFocus::extra]{},encode[3]{},firstTime[3]{};
 } focus;
 

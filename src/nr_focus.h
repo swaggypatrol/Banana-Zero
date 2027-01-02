@@ -59,7 +59,7 @@ struct Search
     float target{},extras{};
     unsigned controls{},mixedStart{};
     bool allowMixed{};
-    float slope{},firstShare=.5f;
+    float slope{},firstShare{};
 
     // Only native sizes may be unaligned. Each model has its own measured
     // exclusions. At the minimum, a replacement may fall below half width
@@ -192,6 +192,7 @@ struct Search
     void Plan(const Profile& p,float request,bool dual=false,bool mixed=true)
     {
         *this={};
+        firstShare=.5f;
         target=request;
         const float nativeMs=p.nativeMs;
         const unsigned tier=p.Choose(request);

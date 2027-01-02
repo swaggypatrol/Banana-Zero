@@ -4,8 +4,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <string_view>
-#include <vector>
 
 #include "nvsdk_ngx_params.h"
 
@@ -64,12 +65,13 @@ ModelCapabilities ModelInspectFile(const wchar_t* path)
     const DWORD size = GetFileVersionInfoSizeW(path, &ignored);
     if (size == 0)
         return caps;
-    std::vector<unsigned char> bytes(size);
-    if (!GetFileVersionInfoW(path, 0, size, bytes.data()))
+    // Version information is optional. Keep the resource probe if allocation fails.
+    std::unique_ptr<unsigned char[]> bytes(new (std::nothrow) unsigned char[size]{});
+    if (!bytes || !GetFileVersionInfoW(path, 0, size, bytes.get()))
         return caps;
     VS_FIXEDFILEINFO* info = nullptr;
     UINT length = 0;
-    if (!VerQueryValueW(bytes.data(), L"\\", reinterpret_cast<void**>(&info), &length) ||
+    if (!VerQueryValueW(bytes.get(), L"\\", reinterpret_cast<void**>(&info), &length) ||
         info == nullptr || length < sizeof *info || info->dwSignature != 0xfeef04bd)
         return caps;
     caps.major = HIWORD(info->dwFileVersionMS);

@@ -2,8 +2,8 @@
 // and the frame dump in M4.
 //
 // Shape of a frame (all on the game's command list, right after its DLSS evaluation):
-//   1. Output UAV -> NPSR; the scene meter        5. model output UAV -> NPSR; the legacy composite
-//      (linear HDR only).                            alone requires the fit (nr_fit.hlsl).
+//   1. Output UAV -> NPSR; the scene meter        5. model output UAV -> NPSR, optional second pass.
+//      (linear HDR only).
 //   2. encode: Output -> proxy (RGBA16F), at the  6. Output NPSR -> UAV; composite: the model's change -> Output,
 //      frame's size or a smaller subrect.            in place, plus the badge and split divider.
 //   3. proxy UAV -> NPSR; typeless guides cloned. 7. every resource back to the state it arrived in.
@@ -51,7 +51,6 @@
 thread_local LateScope currentSL{};
 #include "log.h"
 #include "ngx_hook.h"
-#include "nr_fit_shader.h"
 #include "nr_warp_shader.h"
 #include "nr_frame.h"
 #include "nr_output.h"
@@ -347,7 +346,7 @@ struct FrameInfo
     unsigned flags = 0; // NrConstants.flags
     bool havePreExposure = false;
     float preExposure = 0.0f;
-    float whiteScale = 1.0f;
+    float whiteScale = 0.0f; // Info fills this before the sample is published.
     bool modelRan = false;
     unsigned generation = 0;
     InputType inputType = InputType::Auto;
@@ -357,8 +356,6 @@ struct FrameInfo
     float detail = 0.0f;
     float colour = 0.0f;
     float maxGain = 0.0f;
-    float globalColour = 0.0f;
-    bool colourCorrection = false;
 };
 
 // The statistics of one frame, handed from the render thread to the background thread that logs them.
@@ -425,8 +422,8 @@ struct Nr
     bool settingsLoaded = false;
     bool wasDisabled = false; // skipping the pass left the model's history stale: reset when NR is back
     bool ready = false;
-    wchar_t directory[MAX_PATH] = {}; // where dxgi.dll is, with the trailing backslash
-    wchar_t dataPath[MAX_PATH] = {};  // what the model's Init_Ext accepted
+    inline static wchar_t directory[MAX_PATH] = {}; // where dxgi.dll is, with the trailing backslash
+    inline static wchar_t dataPath[MAX_PATH] = {};  // what the model's Init_Ext accepted
     ID3D12Device* device = nullptr;
     Bridge bridge;
     ModelCapabilities model;
@@ -444,7 +441,7 @@ struct Nr
     ID3D12RootSignature* rootSignature = nullptr;
     ID3D12PipelineState* pipeline = nullptr;      // nr.hlsl
     ID3D12PipelineState* statsPipeline = nullptr; // nr_stats.hlsl
-    ID3D12PipelineState* fitPipeline = nullptr;   // nr_fit.hlsl
+
     ID3D12PipelineState* warpPipeline = nullptr;  // lazy, only for a verified distortion tag
     ID3D12DescriptorHeap* heap = nullptr;
     UINT descriptorSize = 0;
@@ -497,18 +494,12 @@ struct Nr
     uint64_t generation = 1;
 
     // ModelScale: the model's picture as last evaluated (the frame's size, or smaller; 0 before the feature's first
-    // evaluation), since which frame, and the size last logged. The fit's three textures (nr_fit.hlsl), at the
-    // frame's size so that the slider can move without making them again: made the first frame the model works on a
-    // smaller copy, kept until the frame's size changes. They rest in the UAV state.
+    // evaluation), since which frame, and the size last logged.
     unsigned modelWidth = 0;
     unsigned modelHeight = 0;
     uint64_t modelSizeFrame = 0;
     unsigned loggedModelWidth = 0;
     unsigned loggedModelHeight = 0;
-    Texture slope;
-    Texture value;
-    Texture raw;
-    bool fitFailed = false;
 
     // The pass's GPU time, for the menu: timestamps around the pass and around the model, resolved into a readback
     // ring. Shared with the optional budget controller.
@@ -1014,8 +1005,7 @@ bool MakePipeline()
         return false;
     }
     if (!MakePipelineState(nr_cso, sizeof nr_cso, &g_nr.pipeline, "nr.hlsl") ||
-        !MakePipelineState(nr_stats_cso, sizeof nr_stats_cso, &g_nr.statsPipeline, "nr_stats.hlsl") ||
-        !MakePipelineState(nr_fit_cso, sizeof nr_fit_cso, &g_nr.fitPipeline, "nr_fit.hlsl"))
+        !MakePipelineState(nr_stats_cso, sizeof nr_stats_cso, &g_nr.statsPipeline, "nr_stats.hlsl"))
         return false;
 
     D3D12_DESCRIPTOR_HEAP_DESC heap = {};
@@ -1291,18 +1281,6 @@ void Park(void* handle, ID3D12Resource* const* resources, unsigned count)
         g_nr.parked.push_back(p);
 }
 
-// The fit's textures, when the frame's size changes.
-void DropFit()
-{
-    if (g_nr.slope.resource == nullptr && g_nr.value.resource == nullptr && g_nr.raw.resource == nullptr)
-        return;
-    ID3D12Resource* const resources[3] = { g_nr.slope.resource, g_nr.value.resource, g_nr.raw.resource };
-    Park(nullptr, resources, 3);
-    g_nr.slope = {};
-    g_nr.value = {};
-    g_nr.raw = {};
-}
-
 void CancelFocus();
 // Both features and their shared textures, for a new frame size or an uncached rebuild.
 void ParkCurrent()
@@ -1319,7 +1297,6 @@ void ParkCurrent()
     g_nr.budgetRejected = 0;
     g_nr.modelWidth = 0;
     g_nr.modelHeight = 0;
-    DropFit();
 }
 
 void ReleaseParked()
@@ -1748,32 +1725,6 @@ void CollectDump()
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The budget can use a smaller NGX subrect. Only the legacy composite needs a separate fit.
-
-// The fit's three textures, one texel per model texel: made the first time the model works on a smaller copy, at the
-// model's size, kept for any model size they hold and parked for a bigger one, and until the frame's size changes
-// (ParkCurrent). Ones that cannot be made are not tried again, and the model then works on the whole frame.
-bool EnsureFit(unsigned width, unsigned height)
-{
-    if (g_nr.slope.resource != nullptr && g_nr.slope.width >= width && g_nr.slope.height >= height)
-        return true;
-    if (g_nr.fitFailed)
-        return false;
-    DropFit();
-    const D3D12_RESOURCE_FLAGS uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    if (MakeTexture(&g_nr.slope, DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, uav,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "fit slope") &&
-        MakeTexture(&g_nr.value, DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, uav,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "fit value") &&
-        MakeTexture(&g_nr.raw, DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, uav,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "fit change"))
-        return true;
-    DropFit();
-    g_nr.fitFailed = true;
-    Log("NR: ModelScale has no textures for its fit; the model works on the whole frame");
-    return false;
-}
-
 // A new model size restarts the model's history, which would otherwise blend pictures of two sizes. The size is
 // logged once it has held for kModelSizeSettle frames, so that a dragged slider leaves one line rather than one a
 // step; a frame at 100% only once a smaller size has been logged.
@@ -2286,8 +2237,6 @@ FrameInfo Info(const Frame& f, const Settings& s, WhiteSource source, const NrCo
     info.detail = c.detail;
     info.colour = c.colour;
     info.maxGain = c.maxGain;
-    info.globalColour = 1.0f - c.castColour;
-    info.colourCorrection = (c.flags & (NR_FLAG_GRADE | NR_FLAG_BANDS)) != 0;
     return info;
 }
 
@@ -2327,7 +2276,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     const unsigned meterTable = base + 4 * kTable;
     const unsigned dilateTable = base + 5 * kTable;
     const unsigned skyTable = base + 6 * kTable;
-    const unsigned fitTable = base + 7 * kTable;
+    // Slot 7 was the old fit table. Preserve the UI and replay table layout.
     const unsigned gainTable = base + 8 * kTable;
     const unsigned uiTable = base + 9 * kTable;
     const unsigned checkTable = base + 10 * kTable;
@@ -2505,25 +2454,6 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     WriteTable(encodeTable, { frameView, none, none, exposureV, none, none, none }, proxyV, statsBuffer);
     if (stats)
         WriteTable(gainTable, { none, modelV, proxyV, exposureV, none, none, none }, none, statsBuffer);
-    const bool needsFit = scaled && !(constants.flags & NR_FLAG_PURE) && EnsureFit(modelWidth, modelHeight);
-    if (needsFit)
-    {
-        const View slopeV = { g_nr.slope.resource, g_nr.slope.format };
-        const View valueV = { g_nr.value.resource, g_nr.value.format };
-        const View rawV = { g_nr.raw.resource, g_nr.raw.format };
-        WriteTable(compositeTable, { showSky ? depthV : none, modelV, proxyV, exposureV, slopeV, valueV, rawV },
-                   frameView, lightingBuffer);
-        // The fit's u1 is a texture, not the buffer.
-        for (unsigned i = 0; i < kSrvs; ++i)
-        {
-            const View v = i == 1 ? modelV : i == 2 ? proxyV : none;
-            WriteSrv(fitTable + i, v.resource, v.format);
-        }
-        WriteTextureUav(fitTable + kUav0, g_nr.slope.resource, g_nr.slope.format);
-        WriteTextureUav(fitTable + kUav1, g_nr.value.resource, g_nr.value.format);
-        WriteTextureUav(fitTable + kUav2, g_nr.raw.resource, g_nr.raw.format);
-    }
-    else
     {
         const View motionV = stableMotion ? View { f.motion, motionView, true } : none;
         const View shown = ui ? View{ui->original.resource,ui->original.format} : none;
@@ -2559,7 +2489,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
                    nullptr);
     const unsigned groupsX = Groups(f.width, 8);
     const unsigned groupsY = Groups(f.height, 8);
-    const unsigned modelX = Groups(modelWidth, 8); // the encode at the model's size, and the fit (8x8 texels a group)
+    const unsigned modelX = Groups(modelWidth, 8); // encode at the model's size
     const unsigned modelY = Groups(modelHeight, 8);
     const unsigned statsX = Groups(f.width, 32); // nr_stats.hlsl: 16x16 threads, 2x2 pixels each
     const unsigned statsY = Groups(f.height, 32);
@@ -2767,7 +2697,6 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     if (!delivered || !stabilize)
         g_nr.stability = false;
     const bool dump = dumpDue && delivered;
-    const bool fit = needsFit && delivered;
 
     // Recover the clean model image before it is sampled by P2, the
     // stability meters and the four reconstruction taps. Reuse the P1 UAV
@@ -2815,18 +2744,6 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     }
     if (delivered && focus.status.phase==NrBudget::Phase::Waiting)
         FocusCapture(list,base,f,s,constants,frameView,exposureV,depth,sky ? &control : nullptr,skyMask,layered);
-    if (fit)
-    {
-        Dispatch(list, g_nr.fitPipeline, fitTable, constants, modelX, modelY);
-        Transition(&barriers[0], g_nr.slope.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        Transition(&barriers[1], g_nr.value.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        Transition(&barriers[2], g_nr.raw.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        list->ResourceBarrier(3, barriers);
-    }
-
     // 6: the composite, only if the model delivered. The statistics of its change (over the model's picture) and the
     // dump's first half read the Output before it, while it is still in NPSR.
     if (delivered)
@@ -2837,11 +2754,6 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
             c.mode = NR_STATS_GAIN;
             c.width = modelWidth;
             c.height = modelHeight;
-            Dispatch(list, g_nr.statsPipeline, gainTable, c, Groups(modelWidth, 32), Groups(modelHeight, 32));
-            // The fit's spread around the means the gain pass just summed, for the log's white balance.
-            UavBarrier(&barriers[0], g_nr.stats.resource);
-            list->ResourceBarrier(1, barriers);
-            c.mode = NR_STATS_SPREAD;
             Dispatch(list, g_nr.statsPipeline, gainTable, c, Groups(modelWidth, 32), Groups(modelHeight, 32));
         }
         if (dump)
@@ -3071,15 +2983,6 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     if (sky)
         Transition(&barriers[count++], control.resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    if (fit)
-    {
-        Transition(&barriers[count++], g_nr.slope.resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        Transition(&barriers[count++], g_nr.value.resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        Transition(&barriers[count++], g_nr.raw.resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    }
     list->ResourceBarrier(count, barriers);
     if (timing)
     {
@@ -3206,7 +3109,6 @@ void LogSample(const Sample& sample)
     }
     add("; 0 in 8 bits %.2f%%, black %.2f%%, negative %.2f%%, not finite %u", Share(c[NR_C_DARK], pixels),
         Share(c[NR_C_BLACK], pixels), Share(c[NR_C_NEGATIVE], pixels), c[NR_C_NONFINITE]);
-    const bool pure = (info.flags & NR_FLAG_PURE) != 0;
     if ((info.flags & NR_FLAG_PROTECT) != 0)
     {
         add("; Pure NR+ (exposure stability %s%s%s, proxy gain for reference only)",
@@ -3249,69 +3151,6 @@ void LogSample(const Sample& sample)
     add("; settings #%u", info.generation);
     if ((info.flags & NR_FLAG_SCALED) != 0)
         add("; ModelScale: model input %ux%u", info.modelWidth, info.modelHeight);
-    if (info.modelRan && !pure)
-    {
-        // The frame as a whole (NR_S_GLOBAL): the model's white balance, fitted on the greyish parts of its picture as
-        // nr.hlsl's CastTint does (with the greyish pixels' mean tint beside it, which their changes of saturation pull
-        // away from it), and what it turns a grey into at DetailStrength x ColourStrength; its brightness change,
-        // weighted by luminance; then a prediction of a grey below the shoulder after the composite, from those
-        // numbers alone: no pixel of the result is looked at (tools/nrloop.py measures the result itself).
-        double global[NR_GLOBALS];
-        const double statsScale = NrStatsScale(info.modelWidth, info.modelHeight);
-        for (unsigned i = 0; i < NR_GLOBALS; ++i)
-            global[i] = double(int32_t(w[NR_S_GLOBAL + i])) / statsScale;
-        const double weight = global[NR_G_WEIGHT];
-        if (weight > 0.0 && global[NR_G_IN_G] > 0.0)
-        {
-            const double k = double(info.detail) * double(info.colour);
-            const double grey = global[NR_G_GREY];
-            const double meanR = grey > 0.0 ? global[NR_G_TINT_R] / grey : 0.0;
-            const double meanB = grey > 0.0 ? global[NR_G_TINT_B] / grey : 0.0;
-            // CastTint's white balance, before its shrink: the intercept, its slope's share weighed by how far the fit
-            // reaches to grey (d^2). With less grey than the sums' rounding uncertainty, both use the mean alone.
-            double tr = meanR, tb = meanB, reach = 0.0;
-            const double groups = double((info.modelWidth + 31) / 32) * double((info.modelHeight + 31) / 32);
-            if (grey * statsScale > 0.5 * groups)
-            {
-                const double cr = global[NR_G_CHROMA_R] / grey, cb = global[NR_G_CHROMA_B] / grey;
-                const double ridge = NR_GREY_SPREAD * NR_GREY_SPREAD + 0.5 * groups / (grey * statsScale);
-                const double rr = global[NR_G_RR] / grey + ridge, rb = global[NR_G_RB] / grey;
-                const double bb = global[NR_G_BB] / grey + ridge;
-                const double det = rr * bb - rb * rb;
-                if (det > 0.0)
-                {
-                    const double mr = (bb * cr - rb * cb) / det, mb = (rr * cb - rb * cr) / det;
-                    reach = std::max(mr * cr + mb * cb, 0.0);
-                    const double trust = NR_GREY_REACH / (NR_GREY_REACH + reach);
-                    tr -= trust * (mr * global[NR_G_R_TINT_R] / grey + mb * global[NR_G_B_TINT_R] / grey);
-                    tb -= trust * (mr * global[NR_G_R_TINT_B] / grey + mb * global[NR_G_B_TINT_B] / grey);
-                }
-            }
-            // What TakeCastOff divides out: 1 - GlobalColour of it, less where little grey was found (NR_GREY_PRIOR).
-            const double found = grey > 0.0 ? grey / (grey + NR_GREY_PRIOR * double(c[NR_C_GAIN_PIXELS])) : 0.0;
-            const double taken = (1.0 - double(info.globalColour)) * found;
-            // A grey under a share of the tint: its colour (2^tr, 1, 2^tb) over its luminance, then k of the change.
-            auto shown = [k](double share, double tR, double tB, double* rg, double* bg) {
-                const double r = std::exp2(share * tR), b = std::exp2(share * tB);
-                const double y = 0.2126 * r + 0.7152 + 0.0722 * b;
-                const double gr = 1.0 + k * (1.0 / y - 1.0);
-                *rg = (1.0 + k * (r / y - 1.0)) / gr;
-                *bg = (1.0 + k * (b / y - 1.0)) / gr;
-            };
-            double rg, bg, keptRg, keptBg;
-            shown(1.0, tr, tb, &rg, &bg);
-            shown(1.0 - taken, tr, tb, &keptRg, &keptBg);
-            const double brightness = double(info.detail) * global[NR_G_GAIN] / weight;
-            add("; frame: input R/G %.4f B/G %.4f; the model's cast at DetailStrength x ColourStrength %.2f: grey R/G "
-                "x%.4f B/G x%.4f (white balance R/G x%.4f B/G x%.4f, fitted on %.1f%% of its picture in greys, d^2 %.1f, "
-                "whose mean tint is R/G x%.4f B/G x%.4f); its mean brightness change %+.3f EV; predicted %s "
-                "(effective GlobalColour %.2f, %.0f%% of the white balance taken off): grey R/G x%.4f B/G x%.4f",
-                global[NR_G_IN_R] / global[NR_G_IN_G], global[NR_G_IN_B] / global[NR_G_IN_G], k, rg, bg, std::exp2(tr),
-                std::exp2(tb), Share(uint32_t(grey), c[NR_C_GAIN_PIXELS]), reach, std::exp2(meanR), std::exp2(meanB),
-                brightness, info.colourCorrection ? "before colour correction" : "after the composite",
-                double(info.globalColour), 100.0 * taken, keptRg, keptBg);
-        }
-    }
     Log("%s", line);
 }
 
@@ -4063,8 +3902,7 @@ unsigned ReleaseEverything()
     }
     g_nr.parked.clear();
     Texture* const textures[] = { &g_nr.proxy, &g_nr.modelOutput, &g_nr.depthClone, &g_nr.motionClone, &g_nr.preview,
-                                  &g_nr.scene, &g_nr.dilated,     &g_nr.mask,       &g_nr.slope,       &g_nr.value,
-                                  &g_nr.raw, &late.colour, &late.depth, &late.motion,
+                                  &g_nr.scene, &g_nr.dilated,     &g_nr.mask,       &late.colour, &late.depth, &late.motion,
                                   &late.alignedDepth, &late.alignedMotion, &late.alignedMask, &late.previousField,
                                   &uic.scene,&uic.depth,&uic.motion,&uic.work.original,&uic.work.coverage,
                                   &uic.work.packed,&uic.work.check };
@@ -4146,7 +3984,6 @@ void NrBeforeCoreShutdown()
     Drop(&g_nr.queries);
     Drop(&g_nr.pipeline);
     Drop(&g_nr.statsPipeline);
-    Drop(&g_nr.fitPipeline);
     Drop(&g_nr.warpPipeline);
     Drop(&g_nr.rootSignature);
     Drop(&g_nr.heap);

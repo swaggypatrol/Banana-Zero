@@ -30,6 +30,7 @@
     <!-- Beside dxgi.dll: the game directory holds the two together. The name must contain "nvngx.dll" and must
          not be exactly nvngx.dll. -->
     <OutDir>$(RepoRoot)build\$(Configuration)\</OutDir>
+    <GenerateManifest Condition="'$(Configuration)'=='Release'">false</GenerateManifest>
     <IntDir>$(RepoRoot)build\$(Configuration)\obj\bridge\</IntDir>
     <TargetName>banana.nvngx</TargetName>
     <LinkIncremental>false</LinkIncremental>

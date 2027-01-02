@@ -16,7 +16,9 @@ third_party/imgui/ is unmodified, not one byte changed: the core (imgui.cpp, img
 imgui_tables.cpp and the headers) and the backends imgui_impl_win32 and imgui_impl_dx12. The demo window, docs,
 examples and misc folders are left out. Configuration lives in src/dlssnr.vcxproj's preprocessor definitions
 (IMGUI_DISABLE_DEMO_WINDOWS, IMGUI_DISABLE_OBSOLETE_FUNCTIONS, IMGUI_IMPL_WIN32_DISABLE_GAMEPAD,
-plus IMGUI_DISABLE_DEBUG_TOOLS in Release), not in imconfig.h.
+IMGUI_DISABLE_DEFAULT_FONT_VECTOR, IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS, IMGUI_DISABLE_TIME_FUNCTIONS,
+plus IMGUI_DISABLE_DEBUG_TOOLS in Release). Project-local imgui_config.h removes unused Release error text.
+Debug assertions and the Release error recovery branches are retained.
 To upgrade, replace the whole folder and update the version and commit here.
 
 The MIT License (MIT)
@@ -45,8 +47,7 @@ Compiled in along with Dear ImGui:
 
 - imstb_rectpack.h, imstb_textedit.h, imstb_truetype.h: Sean Barrett's stb libraries (Copyright (c) 2017 Sean
   Barrett), MIT licence or public domain (Unlicense), your choice; the full text is at the end of each file.
-- The built-in fonts ProggyClean (MIT, Copyright (c) 2004, 2005 Tristan Grimmer) and ProggyForever (MIT, Copyright
-  (c) 2026 Disco Hello, Copyright (c) 2019,2023 Tristan Grimmer). The menu normally uses Segoe UI from Windows; the
+- The built-in font ProggyClean (MIT, Copyright (c) 2004, 2005 Tristan Grimmer). The menu uses Segoe UI from Windows. The
   built-in font is only the fallback when Segoe UI is missing.
 
 

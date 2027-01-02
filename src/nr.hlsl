@@ -2,17 +2,17 @@
 // model's input), the composite (the model's output -> the game's Output, in place, plus the badge, the split
 // screen's divider and the sky's stripes), the preview
 // picture, the frame dump, and what the game's depth adds to the model's inputs (motion vectors dilated by it, the
-// control mask that sets the sky apart). One shader; g.mode picks the pass. The statistics are in nr_stats.hlsl, the
-// fit that brings a smaller model's change back to the frame's size (ModelScale) in nr_fit.hlsl, the formulas they
-// share in nr_common.hlsli.
+// control mask that sets the sky apart). One shader; g.mode picks the pass. The statistics are in nr_stats.hlsl.
+// Only the reference tests use the older ModelScale fit in nr_fit.hlsl.
 //
 // Precompiled: the build turns this file into nr_shader.h (array nr_cso).
 
 #include "nr_common.hlsli"
 #include "late_colour.hlsli"
 
-Texture2D<float4> gSlope : register(t4); // ModelScale: the fit's three textures (nr_fit.hlsl), the model's picture
-                                         // at their top left
+// Live bindings include the Native UI agreement, backbuffer and coverage. The comparison
+// tests reuse these slots for the old ModelScale fit.
+Texture2D<float4> gSlope : register(t4);
 Texture2D<float4> gValue : register(t5);
 Texture2D<float4> gRaw : register(t6);
 RWTexture2D<float4> gTarget : register(u0); // encode: the proxy. composite: the game's Output. preview: the picture
@@ -797,11 +797,15 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         if(id.x<g.width && id.y<g.height) gTarget[id.xy]=0;
         return;
     }
-    if (g.mode == NR_MODE_RESIZE_PASS)
+    // Use a single area filter for scene, UI and P1 -> P2. Keep the original
+    // separate encode below in the comparison build to preserve its test DXIL.
+    const bool encodeHere = !kComparison && (g.mode == NR_MODE_ENCODE || g.mode == NR_MODE_UI_PACK) && Scaled();
+    if (g.mode == NR_MODE_RESIZE_PASS || encodeHere)
     {
         if (id.x>=g.modelWidth || id.y>=g.modelHeight) return;
         // P1 is already display encoded. Downsample its light, not its codes.
-        if (g.stepX>=1 && g.stepY>=1) gTarget[id.xy]=EncodeScaled(id.xy,false,false);
+        if (encodeHere || (g.stepX >= 1 && g.stepY >= 1))
+            gTarget[id.xy] = EncodeScaled(id.xy, encodeHere && linearHdr, encodeHere && g.mode == NR_MODE_UI_PACK);
         else
         {
             uint2 last=uint2(g.width,g.height)-1;
@@ -869,7 +873,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         return;
     }
     // Uniform branch, before all per-thread bounds checks, including the split divider.
-    if (g.mode == NR_MODE_COMPOSITE && (g.flags & NR_FLAG_GAME_LIGHT) != 0)
+    if (kComparison && g.mode == NR_MODE_COMPOSITE && (g.flags & NR_FLAG_GAME_LIGHT) != 0)
         LoadLighting(int2(id.xy - local.xy), lane);
 
     if (g.mode == NR_MODE_DILATE)
@@ -973,7 +977,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         return;
     }
 
-    if ((g.mode == NR_MODE_ENCODE || g.mode == NR_MODE_UI_PACK) && Scaled())
+    if (kComparison && (g.mode == NR_MODE_ENCODE || g.mode == NR_MODE_UI_PACK) && Scaled())
     {
         // The dispatch covers the model's picture.
         if (id.x >= g.modelWidth || id.y >= g.modelHeight)
@@ -1089,7 +1093,8 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
     // inputs still bypass the whole composite.
     const bool active = !left && g.detail != 0.0 && all(isfinite(frame.rgb));
     float wideSurface=0;
-    if (active && (g.flags & NR_FLAG_PURE) != 0)
+    // NrSetOutput fixes Pure and Protect for both the composite and RangeProbe.
+    if (active && (!kComparison || (g.flags & NR_FLAG_PURE) != 0))
     {
         float3 model, proxy;
         [branch] if (Scaled())
@@ -1111,11 +1116,11 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
             if (g.reserved & NR_COMBINE_LAYERS) model=ApplyLayers(id.xy,model,withUI);
         }
         const bool changed = any(model != proxy);
-        const bool protect = (g.flags & NR_FLAG_PROTECT) != 0;
+        const bool protect = !kComparison || (g.flags & NR_FLAG_PROTECT) != 0;
         const bool grade = (g.flags & (NR_FLAG_GRADE | NR_FLAG_BANDS)) != 0;
         const bool lateHdr = linearHdr && (g.flags & NR_FLAG_LATE_HDR) != 0;
         float exposure = 1.0;
-        const bool gameLight = (g.flags & NR_FLAG_GAME_LIGHT) != 0;
+        const bool gameLight = kComparison && (g.flags & NR_FLAG_GAME_LIGHT) != 0;
         float sky = 0.0, surfaceDepth = 0.0;
         if (protect && (g.flags & NR_FLAG_STABLE_DEPTH) && ((g.flags & NR_FLAG_STABLE_SCENE) || gameLight))
             sky = SkyCoverage(id.xy, surfaceDepth);

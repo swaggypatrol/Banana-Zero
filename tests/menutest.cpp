@@ -1054,7 +1054,7 @@ void TestPanel()
     io.DisplaySize = ImVec2(1920.0f, 1200.0f);
     io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures; // no renderer here: the atlas stays unbuilt, allowed
     io.IniFilename = nullptr;
-    io.Fonts->AddFontDefault();
+    io.Fonts->AddFontDefaultBitmap();
 
     g_fakeStatus = {};
     FullInputs();
@@ -1409,7 +1409,7 @@ void TestRangePanel()
     io.DisplaySize = ImVec2(1920.0f, 1080.0f);
     io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
     io.IniFilename = nullptr;
-    io.Fonts->AddFontDefault();
+    io.Fonts->AddFontDefaultBitmap();
     MenuSetOpen(true);
     Frame();
     Frame();
@@ -1461,7 +1461,7 @@ void TestModelPageFirstRun()
     io.DisplaySize = ImVec2(1920.0f, 1200.0f);
     io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
     io.IniFilename = nullptr;
-    io.Fonts->AddFontDefault();
+    io.Fonts->AddFontDefaultBitmap();
     MenuSetOpen(true);
     Frame();
     Frame();
@@ -1918,7 +1918,7 @@ void TestInputGame()
     io.DisplaySize = ImVec2(640.0f, 360.0f);
     io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures; // no renderer here: the atlas stays unbuilt, allowed
     io.IniFilename = nullptr;
-    io.Fonts->AddFontDefault();
+    io.Fonts->AddFontDefaultBitmap();
     ImGui_ImplWin32_Init(game.window);
 
     const RAWINPUTDEVICE gta[2] = { { 1, 2, 0, nullptr }, { 1, 6, 0, nullptr } };
@@ -2222,7 +2222,7 @@ void CreatePanel(MenuTheme theme, int height)
     wcscat_s(fontPath, MAX_PATH, L"\\Fonts\\segoeui.ttf");
     WideCharToMultiByte(CP_UTF8, 0, fontPath, -1, font, sizeof font, nullptr, nullptr);
     if (io.Fonts->AddFontFromFileTTF(font, 20.0f) == nullptr)
-        io.Fonts->AddFontDefault();
+        io.Fonts->AddFontDefaultBitmap();
     MenuStyleApply(theme, float(height) / 1080.0f);
     ImGui::GetStyle().AntiAliasedLinesUseTex = false; // lines drawn as triangles: the atlas's line texels need filtering
 

@@ -783,7 +783,7 @@ bool InitImGui(HWND window)
         g.systemFont = true;
     else
     {
-        io.Fonts->AddFontDefault();
+        io.Fonts->AddFontDefaultBitmap();
         Log("menu: segoeui.ttf not found, the built-in font instead");
     }
 
