@@ -29,19 +29,44 @@ inline NrRuntime ReadNrCaps(const NVSDK_NGX_Parameter* p)
     return r;
 }
 
+// Discover the owner without executing a callback. A capability can contain
+// a core trampoline, a data pointer or no callback at all.
+inline HMODULE NrStatsOwner(const NVSDK_NGX_Parameter* p, void*& address)
+{
+    address = nullptr;
+    if (!p || p->Get("DLSSNRGetStatsCallback", &address) != NVSDK_NGX_Result_Success || !address)
+        return nullptr;
+    MEMORY_BASIC_INFORMATION region{};
+    if (!VirtualQuery(address, &region, sizeof(region)) ||
+        region.State != MEM_COMMIT || region.Type != MEM_IMAGE ||
+        (region.Protect != PAGE_EXECUTE_READ && region.Protect != PAGE_EXECUTE))
+        return nullptr;
+    return static_cast<HMODULE>(region.AllocationBase);
+}
+
+inline bool NrModelIdentity(const wchar_t* name, const ModelCapabilities& caps, bool fromCallback)
+{
+    if (!name || !*name) return false;
+    if (_wcsicmp(name, L"nvngx_dlssnr.dll") == 0) return true;
+    // A versioned DLL needs evidence beyond the version number alone.
+    return fromCallback && (caps.weightsHt || caps.weightsCcSmall);
+}
+
+// A fresh capability must never alias an active block. The previous one
+// remains owned until its replacement has succeeded.
+inline bool NrFreshCaps(NVSDK_NGX_Parameter* candidate, NVSDK_NGX_Parameter* previous,
+                        NVSDK_NGX_Parameter* create, NVSDK_NGX_Parameter* evaluate)
+{
+    return candidate && candidate != previous && candidate != create && candidate != evaluate;
+}
+
 // Only on an owned block populated by a known model. Validate the origin of
 // the callback, independently from the overloaded NGX value type.
 inline NrRuntime ReadNrStats(NVSDK_NGX_Parameter* p, HMODULE owner)
 {
     NrRuntime r = ReadNrCaps(p);
-    void* address = nullptr;
-    if (!owner || !p || p->Get("DLSSNRGetStatsCallback", &address) != NVSDK_NGX_Result_Success || !address)
-        return r;
-    MEMORY_BASIC_INFORMATION region{};
-    if (!VirtualQuery(address, &region, sizeof(region)) || region.AllocationBase != owner ||
-        region.State != MEM_COMMIT || region.Type != MEM_IMAGE ||
-        (region.Protect != PAGE_EXECUTE_READ && region.Protect != PAGE_EXECUTE))
-        return r;
+    void* address{};
+    if (!owner || NrStatsOwner(p, address) != owner) return r;
     using Callback = NVSDK_NGX_Result (__cdecl*)(NVSDK_NGX_Parameter*);
     r.stats = unsigned(reinterpret_cast<Callback>(address)(p));
     r.statsKnown = true;

@@ -165,6 +165,41 @@ Shared blocks and unknown versions skip this query. A failed query leaves render
 The snapshot may include all features and cached allocations. A release did not immediately lower
 the reported value in the probe. Use a GPU profiler for physical residency and frame costs.
 
+### Using the host's D3D12 core
+
+The Windows x64 SDK wrapper for `Shutdown1(device)` passes **two** arguments to the underlying
+`_nvngx.dll` export. The second is a pointer to a 32-bit output which the wrapper checks after
+the call. A direct caller must supply storage. The adapter forwards the caller's original pointer.
+This distinction matters even when NR is disabled. In a local test a one-argument declaration
+sometimes completed and sometimes faulted inside shutdown when the wrapper code changed.
+The corrected call completed with normal feature release and `DestroyParameters` still enabled.
+The test core verifies the exact output pointer, a nonzero write and both adjacent words.
+
+The plug-in holds a module reference while its NGX objects are alive. A host operation includes
+restoring an FG parameter before shutdown can proceed. Private NGX calls exclude the host
+entry points the adapter observes. The adapter cannot synchronize operations it never sees.
+Scene reuse and disposal require a completed producer, a returned CPU borrow and, if borrowed,
+the current consumer stamp. A delayed compute-list test checks these conditions independently.
+
+Extended search paths have per-initialization storage until successful shutdown of the device.
+Only common-info layouts `0x12` through `0x15` are extended. The first successful NR creation
+gets one more capability query if the original block did not identify the stats owner. For a
+renamed model, both a callback in the loaded image and a recognized weight resource are required.
+These checks identify capabilities. File selection and trust remain with NGX.
+
+RTX 5090, driver 621.47, windowless 1280×720 HDR, separate application and plug-in folders.
+Each row ran through both `Init_Ext` and `Init_ProjectID`. Counts are per invocation.
+
+| Signed NVIDIA model | Host frames | NR frames | Second passes | Evaluation errors | Shutdown1 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 310.8.0.0 | 144 | 142 | 48 | 0 | Success |
+| 310.9.16.0 | 128 | 125 | 32 | 0 | Success |
+
+The 310.8 run switched the second pass on and off with default weights. The 310.9 run also
+switched FP8 to HT. Initial list tracking and feature creation account for the skipped frames.
+This checks these signed files on one driver. It does not establish a minimum driver or cover
+modified models, in-game streaming load, or the game's own frame-generation scheduling.
+
 ## Lens alignment
 
 The [Streamline DLSS-G guide](https://github.com/NVIDIAGameWorks/Streamline/blob/main/docs/ProgrammingGuideDLSS_G.md#54-bidirectional-distortion-field-buffer-generation-code-sample)

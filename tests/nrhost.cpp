@@ -50,6 +50,7 @@
 #include <vector>
 
 #include "nvsdk_ngx.h"
+#include "../src/ngx_lifetime.h"
 #include <sl.h>
 #include <sl_dlss.h>
 #include <d3dcompiler.h>
@@ -510,7 +511,7 @@ using CreateFeature = NVSDK_NGX_Result(__cdecl*)(ID3D12GraphicsCommandList*, NVS
 using EvaluateFeature = NVSDK_NGX_Result(__cdecl*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*,
                                                    NVSDK_NGX_Parameter*, PFN_NVSDK_NGX_ProgressCallback);
 using ReleaseFeature = NVSDK_NGX_Result(__cdecl*)(NVSDK_NGX_Handle*);
-using Shutdown1 = NVSDK_NGX_Result(__cdecl*)(ID3D12Device*);
+using Shutdown1 = NgxLife::CoreShutdown1;
 
 unsigned g_ngxLines = 0;
 
@@ -665,15 +666,40 @@ std::set<unsigned> Captures(const std::string& spec, const std::vector<unsigned>
 
 constexpr int kFaulted = -1;
 
+// Only the disposable test host catches shutdown faults. Keep their location
+// even if the vendor runtime unloads itself before the test returns.
+int ShutdownFault(const EXCEPTION_POINTERS* fault)
+{
+    const auto* record = fault->ExceptionRecord;
+    const auto report = [](const void* pc) {
+        MEMORY_BASIC_INFORMATION mem{};
+        wchar_t path[MAX_PATH]{};
+        if (VirtualQuery(pc, &mem, sizeof(mem)) && mem.Type == MEM_IMAGE &&
+            GetModuleFileNameW(static_cast<HMODULE>(mem.AllocationBase), path, MAX_PATH) < MAX_PATH && path[0])
+        {
+            const auto* slash = wcsrchr(path, L'\\');
+            std::fprintf(stderr, "  %ls+0x%llX\n", slash ? slash + 1 : path,
+                         static_cast<unsigned long long>(uintptr_t(pc) - uintptr_t(mem.AllocationBase)));
+        }
+    };
+    std::fprintf(stderr, "NGX teardown exception 0x%08lX on thread %lu at\n",
+                 record->ExceptionCode, GetCurrentThreadId());
+    report(record->ExceptionAddress);
+    void* stack[24]{};
+    const auto count = CaptureStackBackTrace(1, 24, stack, nullptr);
+    for (unsigned i = 0; i < count; ++i) report(stack[i]);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 // A shutdown call under a structured exception handler (its own function: SEH cannot share a frame with objects
 // that need unwinding).
-template <typename Function, typename Argument> int Guarded(Function function, Argument argument)
+template <typename Function, typename... Args> int Guarded(Function function, Args... args)
 {
     __try
     {
-        return int(function(argument));
+        return int(function(args...));
     }
-    __except (EXCEPTION_EXECUTE_HANDLER)
+    __except (ShutdownFault(GetExceptionInformation()))
     {
         return kFaulted;
     }
@@ -886,7 +912,7 @@ int wmain(int argc, wchar_t** argv)
     ID3D12QueryHeap* timer = nullptr;
     ID3D12Resource* stamps = nullptr;
     UINT64 hz = 0;
-    std::vector<double> timings;
+    std::vector<double> timings, recording;
     if (o.gpuTime)
     {
         D3D12_QUERY_HEAP_DESC desc = {};
@@ -986,16 +1012,24 @@ int wmain(int argc, wchar_t** argv)
                 p->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, o.preExposure);
             if (exposure != nullptr)
                 p->Set(NVSDK_NGX_Parameter_ExposureTexture, gap ? nullptr : exposure);
+            LARGE_INTEGER cpuStart{};
             if (timer && &s == &sr[0])
+            {
                 g.list->EndQuery(timer, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                QueryPerformanceCounter(&cpuStart);
+            }
             if (testLate.active && &s == &sr[0])
                 result = testLate.sr(frame, evaluate, s.handle, p);
             else
                 result = evaluate(g.list, s.handle, p, nullptr);
             if (timer && &s == &sr[0])
             {
+                LARGE_INTEGER cpuEnd;
+                QueryPerformanceCounter(&cpuEnd);
                 g.list->EndQuery(timer, D3D12_QUERY_TYPE_TIMESTAMP, 1);
                 g.list->ResolveQueryData(timer, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, stamps, 0);
+                if (frame >= 32)
+                    recording.push_back(1.0e6 * double(cpuEnd.QuadPart - cpuStart.QuadPart) / double(frequency.QuadPart));
             }
             if (result != NVSDK_NGX_Result_Success)
             {
@@ -1073,6 +1107,12 @@ int wmain(int argc, wchar_t** argv)
                 sum += ms;
             Say("GPU SR+NR ms (%zu frames, 32 warmup): mean %.4f p50 %.4f p95 %.4f p99 %.4f max %.4f", n,
                 sum / double(n), timings[n / 2], timings[n * 95 / 100], timings[n * 99 / 100], timings.back());
+            if (recording.size() == n)
+            {
+                std::sort(recording.begin(), recording.end());
+                Say("CPU SR+NR recording us (%zu frames, 32 warmup): p50 %.2f p95 %.2f p99 %.2f", n,
+                    recording[n / 2], recording[n * 95 / 100], recording[n * 99 / 100]);
+            }
         }
     }
 
@@ -1096,7 +1136,9 @@ int wmain(int argc, wchar_t** argv)
             ++failures;
         }
     }
-    const int down = Guarded(shutdown, g.device);
+    unsigned remaining{};
+    const int down = Guarded(shutdown, g.device, &remaining);
+    Say("core Shutdown1 output: %u", remaining);
     sample("shutdown", total);
     Say("core Shutdown1 -> %s", down == kFaulted ? "faulted" : down == int(NVSDK_NGX_Result_Success) ? "ok" : "failed");
     return !failures && measured && down == int(NVSDK_NGX_Result_Success) ? 0 : 1;

@@ -307,9 +307,14 @@ bool MenuIsOpen()
     return open;
 }
 
-void MenuBeforeCoreShutdown()
+void MenuBeforeCoreShutdown(ID3D12Device* device)
 {
     AcquireSRWLockExclusive(&g_lock);
+    if (device && device != OverlayDevice())
+    {
+        ReleaseSRWLockExclusive(&g_lock);
+        return; // e.g. a temporary NGX capabilities device
+    }
     OverlayRelease();
     if (g_inited)
     {

@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "nvsdk_ngx.h"
+#include "../src/ngx_lifetime.h"
 #include "../src/native_ui.h"
 #include "../src/nr_runtime.h"
 #include "model_config.h"
@@ -603,7 +604,7 @@ struct Model
     decltype(&NVSDK_NGX_D3D12_CreateFeature) createFeature{};
     decltype(&NVSDK_NGX_D3D12_EvaluateFeature) evaluateFeature{};
     decltype(&NVSDK_NGX_D3D12_ReleaseFeature) releaseFeature{};
-    decltype(&NVSDK_NGX_D3D12_Shutdown1) shutdown{};
+    NgxLife::CoreShutdown1 shutdown{};
     NVSDK_NGX_Parameter* capability{};
     mutable std::vector<NVSDK_NGX_Parameter*> blocks;
     mutable std::vector<NVSDK_NGX_Handle*> features;
@@ -685,7 +686,8 @@ struct Model
         if (initialized)
         {
             Say("core DestroyParameters: %zu private, %u capability", blocks.size(), unsigned(capability != nullptr));
-            const auto result = shutdown(g.device);
+            unsigned remaining{};
+            const auto result = shutdown(g.device, &remaining);
             Say("core Shutdown1 -> 0x%08X %s", unsigned(result), ResultName(int(result)));
             if (result != NVSDK_NGX_Result_Success) failed = true;
         }

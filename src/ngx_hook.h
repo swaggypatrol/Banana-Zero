@@ -8,6 +8,7 @@
 
 #include <windows.h>
 #include "nvsdk_ngx.h"
+#include "ngx_lifetime.h"
 
 // From DllMain, once the exports are forwarded: watch for the core to load and patch it the moment it does, or now if
 // it is already loaded. Pins this DLL in the process, since the core's export table then leads into it. False if the
@@ -30,3 +31,13 @@ struct NgxOriginals
     decltype(&NVSDK_NGX_D3D12_ReleaseFeature) release{};
 };
 bool NgxGetOriginals(HMODULE core, NgxOriginals& api);
+
+// Only observe exceptions leaving an NGX call on this thread. Never install
+// process-wide handlers, swallow the fault or change the game's recovery.
+int NgxFault(const char* operation, const EXCEPTION_POINTERS* fault);
+template<bool owned, class F>
+NVSDK_NGX_Result NgxInvoke(const char* operation, const F& fn)
+{
+    __try { return NgxLife::Driver<owned>(fn); }
+    __except (NgxFault(operation, GetExceptionInformation())) { return NVSDK_NGX_Result_Fail; }
+}

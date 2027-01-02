@@ -49,6 +49,7 @@
 #include <vector>
 
 #include "list_state.h"
+#include "nr_fg_lifetime.h"
 #include "nr_fit_ref_shader.h"
 #include "nr_ref_shader.h"
 #include "nr_stats_ref_shader.h"
@@ -672,6 +673,64 @@ ID3D12Resource* MakeBuffer(UINT64 bytes, D3D12_HEAP_TYPE type)
     Must(g.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&resource)),
          "CreateCommittedResource(buffer)");
     return resource;
+}
+
+// A real cross-queue FG handoff, without requiring DLSS-G. Deliberately
+// leave the compute list unsubmitted until the producer has finished.
+void TestFGCompletion()
+{
+    D3D12_FEATURE_DATA_D3D12_OPTIONS3 options{};
+    constexpr auto queues = D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT | D3D12_COMMAND_LIST_SUPPORT_FLAG_COMPUTE;
+    if (FAILED(g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &options, sizeof(options))) ||
+        (options.WriteBufferImmediateSupportFlags & queues) != queues)
+    {
+        Say("skip  Pre-FG: both queues must support immediate writes");
+        return;
+    }
+    ID3D12GraphicsCommandList2 *producer{}, *consumer{};
+    ID3D12CommandQueue* queue{};
+    ID3D12CommandAllocator* allocator{};
+    D3D12_COMMAND_QUEUE_DESC desc{};
+    desc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    Must(g.device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)), "FG queue");
+    Must(g.device->CreateCommandAllocator(desc.Type, IID_PPV_ARGS(&allocator)), "FG allocator");
+    Must(g.device->CreateCommandList(0, desc.Type, allocator, nullptr, IID_PPV_ARGS(&consumer)), "FG list");
+    Must(g.list->QueryInterface(IID_PPV_ARGS(&producer)), "FG producer");
+    auto* marks = MakeBuffer(8, D3D12_HEAP_TYPE_READBACK);
+    void* data{};
+    Must(marks->Map(0, nullptr, &data), "FG readback");
+    auto* words = static_cast<uint32_t*>(data);
+    const auto landed = [&](uint64_t writer) { return *static_cast<volatile uint32_t*>(data) == writer; };
+    const auto write = [&](ID3D12GraphicsCommandList2* list, unsigned index, unsigned value) {
+        const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p{marks->GetGPUVirtualAddress() + index * 4, value};
+        const auto mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+        list->WriteBufferImmediate(1, &p, &mode);
+    };
+    write(producer, 0, 0);
+    write(producer, 1, 1);
+    Submit();
+    NrFGUse use{42, 2, true, false};
+    write(producer, 0, 42);
+    write(consumer, 1, 2);
+    Must(consumer->Close(), "FG close");
+    Check(!use.Returned(words + 1, landed), "Pre-FG: unsubmitted producer retained");
+    Submit();
+    Check(landed(42) && !use.Returned(words + 1, landed), "Pre-FG: old consumer stamp cannot retire this borrow");
+    ID3D12CommandList* lists[]{consumer};
+    queue->ExecuteCommandLists(1, lists);
+    Must(queue->Signal(g.fence, ++g.fenceValue), "FG completion");
+    Must(g.fence->SetEventOnCompletion(g.fenceValue, nullptr), "FG wait");
+    use.busy = true;
+    Check(!use.Returned(words + 1, landed), "Pre-FG: CPU still owns the parameter");
+    use.busy = false;
+    Check(!use.Returned(nullptr, landed) && use.Returned(words + 1, landed),
+          "Pre-FG: resource retires only after both actual GPU stamps and CPU return");
+    marks->Unmap(0, nullptr);
+    marks->Release();
+    producer->Release();
+    consumer->Release();
+    allocator->Release();
+    queue->Release();
 }
 
 void Barrier(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
@@ -5984,6 +6043,7 @@ int main(int argc, char** argv)
     if (argc != 1 && !software)
         return 1;
     Init(software);
+    TestFGCompletion();
     TestAdaptive();
     TestMaterial();
     TestSplitLayers(47,29);

@@ -538,9 +538,11 @@ file next to the game (that one is not picked up then, and the menu's next save 
 - `dxgi.dll` forwards every export of the real `System32\dxgi.dll` (generated stubs, see `tools/gen_dxgi_exports.py`),
   with observers on the three factory calls. The game receives the original objects. Native swap-chain
   creation and successful SetColorSpace1 calls provide presentation evidence. No colour setting is changed.
-- When the game loads the driver's NGX runtime (`_nvngx.dll`), Banana-Zero patches five of its exports: Create,
-  Evaluate, Release, Shutdown and Shutdown1. The game's own DLSS calls go through unchanged, byte for byte, return
-  values included.
+- Banana-Zero observes Create, Evaluate, Release, Shutdown and Shutdown1 on the game's NGX core (`_nvngx.dll`).
+  Private NR calls run separately from the host calls visible to the plug-in. If NGX calls back into shutdown
+  on a thread already inside NGX, that nested request returns `FAIL_Denied` to avoid waiting on itself.
+- If a local model is present, the two supported initialization entry points can append a fallback directory.
+  The game directories stay first. The log reports `unsupported SDK layout` if the plug-in cannot extend the list safely.
 - After an SR or RR evaluation, Auto either reserves a verified late input for that frame or runs NR
   on the upscaler output. Only one route can write. Higher priority candidates continue to be checked.
 - Pure NR+ decodes the full-resolution output, optionally applies the Adaptive corrections,
@@ -561,7 +563,12 @@ file next to the game (that one is not picked up then, and the menu's next save 
 - Banana-Zero asks the game's initialized NGX runtime for feature 18. The driver chooses the model.
   If creation fails, the game keeps its original rendering. Check `dlssnr.log` for the model path,
   `CreateFeature(18, ...)` result and successful NR frame count. A successful native game NR call takes priority.
-- On shutdown, the plug-in releases its own features and parameters before the game closes NGX.
+- On shutdown, the plug-in releases its own features and parameters before the game closes NGX. Closing a
+  separate device leaves the active overlay alone. A scene lent to frame generation stays alive until both
+  GPU queues report completion. If a list never runs, its pending scene can remain allocated until process exit.
+- Look for `NGX exception` in `dlssnr.log` or `dlssnr.prev.log` after a failure. It identifies the operation,
+  thread and fault location for selected exceptions that reach the plug-in's NGX call site. The game keeps
+  its own exception handlers. An exit elsewhere, including a forced termination, may leave no such line.
 - Ray tracing, path tracing, sharpening, frame generation and Reflex settings stay under game control.
 
 ## Building
@@ -621,6 +628,8 @@ the settings worker, so exclude those pauses from performance measurements. Chec
 for the actual presets, second-pass totals, successful NR frames and private feature releases.
 The host can finish successfully with NR bypassed. Memory samples report process-local GPU usage,
 the adapter budget and private CPU bytes. They include the test host and driver allocations.
+For direct NGX runs, `--gpu-time` also reports CPU time spent recording the first SR evaluation including
+NR. Both timing series skip the first 32 frames. Run at constant settings when comparing performance.
 For an engine that initializes NGX from a separate plug-in directory, see the two
 initialization variants in [the test caller](tests/ngx_caller.cpp).
 

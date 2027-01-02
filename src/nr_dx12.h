@@ -39,12 +39,20 @@ void NrAfterEvaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* param
 // A DLSS handle was released: if NR followed it, the next SR/RR handle takes over.
 void NrSourceReleased(unsigned id);
 // A nonempty token borrows one prepared clean frame strictly for the duration of a DLSS-G evaluation.
-struct NrFGToken { ID3D12Resource* original{}; unsigned slot{}; uint64_t serial{}; };
+struct NrFGToken
+{
+    ID3D12Resource* original{};
+    unsigned slot{};
+    uint64_t serial{};
+    ID3D12GraphicsCommandList2* completion{};
+};
 NrFGToken NrBeforeFG(ID3D12GraphicsCommandList*, NVSDK_NGX_Parameter*);
-void NrAfterFG(ID3D12GraphicsCommandList*, NVSDK_NGX_Parameter*, NrFGToken, bool ok);
+void NrAfterFG(NVSDK_NGX_Parameter*, NrFGToken, bool ok);
+void NrCollectRetiredFG();
 
 // Release our features and parameter blocks before the host shuts down the matching device.
-void NrBeforeCoreShutdown(ID3D12Device* device = nullptr);
+// Transfer the module reference to the caller through the real Shutdown.
+HMODULE NrBeforeCoreShutdown(ID3D12Device* device = nullptr);
 
 // The core is unloading. Our parameter blocks and the model's feature go with it; NR stays off afterwards.
 void NrCoreGone();

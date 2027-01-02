@@ -22,7 +22,7 @@ void CloseComparisons()
 {
     if (proof.pristine.resource) proof.pristine.resource->Release();
     if(proof.ht.resource)proof.ht.resource->Release();
-    if(proof.handle)g_nr.core.release(proof.handle);
+    if(proof.handle)PrivateCall("comparison release", g_nr.core.release, proof.handle);
     DropBuffer(&proof.lighting);
     DropBuffer(&proof.read);
     proof={};
@@ -54,7 +54,7 @@ bool WantPair(ID3D12GraphicsCommandList* list,const Frame& f, uint64_t index,con
             ModelFillCreate(g_nr.createParams,f.width,f.height,cfg);
             NVSDK_NGX_Handle* handle{};
             ++g_nr.creates;
-            const int rc=g_nr.core.create(list,kFeatureNR,g_nr.createParams,&handle);
+            const int rc=PrivateCall("comparison create", g_nr.core.create, list,kFeatureNR,g_nr.createParams,&handle);
             g_bound={};
             if(rc!=NVSDK_NGX_Result_Success || !handle || handle==g_nr.handle || handle==g_nr.otherPreset || handle==second.handle)
             {v.failed=true;Log("Review: no independent HT history 0x%08X",unsigned(rc));return false;}

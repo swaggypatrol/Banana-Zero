@@ -96,7 +96,9 @@ void FullInputs()
 }
 bool OverlayOpen(ID3D12GraphicsCommandList*) { return true; }
 void OverlayClose() {}
-void OverlayRelease() {}
+static unsigned overlayReleases{};
+ID3D12Device* OverlayDevice() { return reinterpret_cast<ID3D12Device*>(&overlayReleases); }
+void OverlayRelease() { ++overlayReleases; }
 ImTextureID OverlayPreviewTexture(ID3D12Resource*, unsigned, DXGI_FORMAT) { return ImTextureID(0); }
 bool OverlayFrameSize(unsigned* width, unsigned* height)
 {
@@ -921,6 +923,15 @@ void TestEvaluateCommit()
 // Stop the writer after it has taken a snapshot but before it touches the file.
 void TestShutdownSave()
 {
+    const unsigned before = overlayReleases;
+    MenuSetOpen(true);
+    MenuBeforeCoreShutdown(reinterpret_cast<ID3D12Device*>(&g_fakeStatus));
+    MenuLock();
+    const bool stillOpen = MenuModelLocked().open;
+    MenuUnlock();
+    Check(stillOpen && overlayReleases == before, "shutdown: a probe device leaves the main menu open");
+    MenuBeforeCoreShutdown(OverlayDevice());
+    Check(overlayReleases == before + 1, "shutdown: the owning device drains the overlay");
     MenuBeforeCoreShutdown(); // drain any save from the preceding test
     for (const bool editAgain : { false, true })
     {

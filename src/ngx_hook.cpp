@@ -357,6 +357,7 @@ DWORD WINAPI Report(void*)
         if (reports >= kReportsBeforeBackoff && interval < kReportMaxMilliseconds)
             interval = interval * 2 < kReportMaxMilliseconds ? interval * 2 : kReportMaxMilliseconds;
         Sleep(interval);
+        NrCollectRetiredFG();
         const double now = LogClock();
         const double seconds = now - then;
         then = now;
@@ -434,7 +435,7 @@ std::atomic<void*> g_realShutdown { nullptr };
 using CreateFeature = decltype(&NVSDK_NGX_D3D12_CreateFeature);
 using EvaluateFeature = decltype(&NVSDK_NGX_D3D12_EvaluateFeature);
 using ReleaseFeature = decltype(&NVSDK_NGX_D3D12_ReleaseFeature);
-using CoreShutdown1 = decltype(&NVSDK_NGX_D3D12_Shutdown1);
+using NgxLife::CoreShutdown1;
 using CoreShutdown = NVSDK_NGX_Result(NVSDK_CONV*)(); // the SDK declares it only under NGX_ENABLE_DEPRECATED_SHUTDOWN
 
 // The SR/RR creation parameters the NR pass depends on. Only read; the game's parameters stay as they are.
@@ -615,35 +616,46 @@ void OnRelease(const NVSDK_NGX_Handle* handle, bool known, const TrackedCopy& co
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Our five functions. The core's export table leads here (through a trampoline); each calls the core's own function
-// with exactly what it was given and returns exactly what that returned.
+// The session includes pre/post-processing. The much shorter driver section
+// has to end before we take any recorder locks or run our own features.
 
 NVSDK_NGX_Result NVSDK_CONV HookCreateFeature(ID3D12GraphicsCommandList* list, NVSDK_NGX_Feature feature,
                                               NVSDK_NGX_Parameter* params, NVSDK_NGX_Handle** handle)
 {
-    const auto real = reinterpret_cast<CreateFeature>(g_realCreate.load(std::memory_order_acquire));
-    if (real == nullptr) // the core has been unloaded and this address was kept: the call could only have crashed
-        return NVSDK_NGX_Result_FAIL_NotInitialized;
-    const NVSDK_NGX_Result result = real(list, feature, params, handle);
-    OnCreate(unsigned(feature), params, NVSDK_NGX_SUCCEED(result) && handle != nullptr ? *handle : nullptr, result,
-             _ReturnAddress());
-    return result;
+    const auto caller = _ReturnAddress();
+    return NgxLife::Session([&] {
+        const auto real = reinterpret_cast<CreateFeature>(g_realCreate.load(std::memory_order_acquire));
+        if (!real) return NVSDK_NGX_Result_FAIL_NotInitialized;
+        if (NgxLife::inDriver) return real(list, feature, params, handle);
+        const auto result = NgxInvoke<false>("host create", [&] { return real(list, feature, params, handle); });
+        OnCreate(unsigned(feature), params, NVSDK_NGX_SUCCEED(result) && handle ? *handle : nullptr, result, caller);
+        return result;
+    });
 }
 
 void ObserveUpscale(unsigned n, void* list);
 
-NVSDK_NGX_Result NVSDK_CONV HookEvaluateFeature(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
-                                                NVSDK_NGX_Parameter* params, PFN_NVSDK_NGX_ProgressCallback callback)
+NVSDK_NGX_Result EvaluateHost(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
+                              NVSDK_NGX_Parameter* params, PFN_NVSDK_NGX_ProgressCallback callback, const void* caller)
 {
     const auto real = reinterpret_cast<EvaluateFeature>(g_realEvaluate.load(std::memory_order_acquire));
     if (real == nullptr)
         return NVSDK_NGX_Result_FAIL_NotInitialized;
+    if (NgxLife::inDriver) return real(list, handle, params, callback);
     const auto* slot = Find(handle);
-    const NrFGToken pending = slot && slot->feature.load(std::memory_order_relaxed)==kFeatureFG
-        ? NrBeforeFG(list,params) : NrFGToken{};
-    const NVSDK_NGX_Result result = real(list, handle, params, callback);
-    if (pending.original) NrAfterFG(list,params,pending,result==NVSDK_NGX_Result_Success);
-    const Tracked* tracked = OnEvaluate(handle, result, _ReturnAddress());
+    const bool fg = slot && slot->feature.load(std::memory_order_relaxed) == kFeatureFG;
+    const NrFGToken pending = fg ? NrBeforeFG(list, params) : NrFGToken{};
+    auto result = NVSDK_NGX_Result_Fail;
+    __try
+    {
+        result = NgxInvoke<false>(fg ? "FG evaluate" : "host evaluate",
+                                  [&] { return real(list, handle, params, callback); });
+    }
+    __finally
+    {
+        if (pending.original) NrAfterFG(params, pending, result == NVSDK_NGX_Result_Success);
+    }
+    const Tracked* tracked = OnEvaluate(handle, result, caller);
     // The NR pass: only after the core succeeded, only for the upscalers, on the same command list.
     // Whatever it does, the game gets the core's own result.
     if (tracked != nullptr && result == NVSDK_NGX_Result_Success)
@@ -674,17 +686,27 @@ NVSDK_NGX_Result NVSDK_CONV HookEvaluateFeature(ID3D12GraphicsCommandList* list,
     return result;
 }
 
+NVSDK_NGX_Result NVSDK_CONV HookEvaluateFeature(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
+                                                NVSDK_NGX_Parameter* params, PFN_NVSDK_NGX_ProgressCallback callback)
+{
+    const auto caller = _ReturnAddress();
+    return NgxLife::Session([&] { return EvaluateHost(list, handle, params, callback, caller); });
+}
+
 NVSDK_NGX_Result NVSDK_CONV HookReleaseFeature(NVSDK_NGX_Handle* handle)
 {
-    const auto real = reinterpret_cast<ReleaseFeature>(g_realRelease.load(std::memory_order_acquire));
-    if (real == nullptr)
-        return NVSDK_NGX_Result_FAIL_NotInitialized;
-    // Out of the table first: once the core has released it, it may hand the same handle to the next Create.
-    TrackedCopy copy = {};
-    const bool known = Untrack(handle, &copy);
-    const NVSDK_NGX_Result result = real(handle);
-    OnRelease(handle, known, copy, result, _ReturnAddress());
-    return result;
+    const auto caller = _ReturnAddress();
+    return NgxLife::Session([&] {
+        const auto real = reinterpret_cast<ReleaseFeature>(g_realRelease.load(std::memory_order_acquire));
+        if (!real) return NVSDK_NGX_Result_FAIL_NotInitialized;
+        if (NgxLife::inDriver) return real(handle);
+        // Out of the table first: the next Create may reuse the handle.
+        TrackedCopy copy = {};
+        const bool known = Untrack(handle, &copy);
+        const auto result = NgxInvoke<false>("host release", [&] { return real(handle); });
+        OnRelease(handle, known, copy, result, caller);
+        return result;
+    });
 }
 
 // Release private NGX objects while the host's core and device are still alive.
@@ -695,28 +717,37 @@ void OnShutdown(const char* name, NVSDK_NGX_Result result, const void* caller)
     Log("core %s -> 0x%08X, from %s", name, unsigned(result), from);
 }
 
-NVSDK_NGX_Result NVSDK_CONV HookShutdown1(ID3D12Device* device)
+NgxPathStore initPaths;
+
+template<class F, class... Args>
+NVSDK_NGX_Result ShutdownHost(const std::atomic<void*>& entry, ID3D12Device* device, const char* name,
+                              const void* caller, Args... args)
 {
-    const auto real = reinterpret_cast<CoreShutdown1>(g_realShutdown1.load(std::memory_order_acquire));
-    if (real == nullptr)
-        return NVSDK_NGX_Result_FAIL_NotInitialized;
-    MenuBeforeCoreShutdown();
-    NrBeforeCoreShutdown(device);
-    const NVSDK_NGX_Result result = real(device);
-    OnShutdown("Shutdown1", result, _ReturnAddress());
+    HMODULE owner{};
+    const auto result = NgxLife::Session<true>([&] {
+        const auto real = reinterpret_cast<F>(entry.load(std::memory_order_acquire));
+        if (!real) return NVSDK_NGX_Result_FAIL_NotInitialized;
+        MenuBeforeCoreShutdown(device);
+        owner = NrBeforeCoreShutdown(device);
+        const auto rc = NgxInvoke<false>(name, [&] { return real(args...); });
+        if (NVSDK_NGX_SUCCEED(rc)) initPaths.Close(device);
+        return rc;
+    });
+    // Outside recorder/session locks and AFTER the last call into the core.
+    if (owner) FreeLibrary(owner);
+    NrCollectRetiredFG();
+    OnShutdown(name, result, caller);
     return result;
+}
+
+NVSDK_NGX_Result NVSDK_CONV HookShutdown1(ID3D12Device* device, unsigned* remaining)
+{
+    return ShutdownHost<CoreShutdown1>(g_realShutdown1, device, "Shutdown1", _ReturnAddress(), device, remaining);
 }
 
 NVSDK_NGX_Result NVSDK_CONV HookShutdown()
 {
-    const auto real = reinterpret_cast<CoreShutdown>(g_realShutdown.load(std::memory_order_acquire));
-    if (real == nullptr)
-        return NVSDK_NGX_Result_FAIL_NotInitialized;
-    MenuBeforeCoreShutdown();
-    NrBeforeCoreShutdown();
-    const NVSDK_NGX_Result result = real();
-    OnShutdown("Shutdown", result, _ReturnAddress());
-    return result;
+    return ShutdownHost<CoreShutdown>(g_realShutdown, nullptr, "Shutdown", _ReturnAddress());
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -754,8 +785,10 @@ struct InitPaths
 {
     NgxSearch search;
     wchar_t caller[MAX_PATH]{};
+    NgxPathStore::Entry* stored{};
 
-    const NVSDK_NGX_FeatureCommonInfo* Get(const void* from, int version, const NVSDK_NGX_FeatureCommonInfo* input)
+    const NVSDK_NGX_FeatureCommonInfo* Get(const void* from, int version, const NVSDK_NGX_FeatureCommonInfo* input,
+                                          ID3D12Device* device)
     {
         HMODULE module = nullptr;
         if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -767,9 +800,11 @@ struct InitPaths
             else caller[0] = 0;
         }
         const auto* result = search.Extend(input, unsigned(version), caller, g_modelFolder);
+        if (result != input) stored = NgxPathStore::Copy(search, device);
         Log("NR search: SDK 0x%X, caller %ls, local %ls, %s", unsigned(version), caller, g_modelFolder,
-            result == input ? "unchanged" : "extended");
-        return result;
+            !NgxSearch::Supported(unsigned(version)) ? "unsupported SDK layout, unchanged" :
+            result == input ? "unchanged" : stored ? "extended" : "allocation failed, unchanged");
+        return stored ? &stored->search.info : input;
     }
 };
 
@@ -777,20 +812,36 @@ struct InitPaths
 NVSDK_NGX_Result NVSDK_CONV HookInitExt(unsigned long long app, const wchar_t* data, ID3D12Device* device,
                                         int version, const NVSDK_NGX_FeatureCommonInfo* info)
 {
-    const auto init = reinterpret_cast<decltype(&HookInitExt)>(g_realInitExt.load(std::memory_order_acquire));
-    if (!init) return NVSDK_NGX_Result_FAIL_NotInitialized;
-    InitPaths paths;
-    return init(app, data, device, version, paths.Get(_ReturnAddress(), version, info));
+    const auto from = _ReturnAddress();
+    return NgxLife::Session([&] {
+        const auto init = reinterpret_cast<decltype(&HookInitExt)>(g_realInitExt.load(std::memory_order_acquire));
+        if (!init) return NVSDK_NGX_Result_FAIL_NotInitialized;
+        if (NgxLife::inDriver) return init(app, data, device, version, info);
+        InitPaths paths;
+        const auto common = paths.Get(from, version, info, device);
+        const auto rc = NgxInvoke<false>("Init_Ext", [&] { return init(app, data, device, version, common); });
+        initPaths.Commit(paths.stored, NVSDK_NGX_SUCCEED(rc));
+        return rc;
+    });
 }
 
 NVSDK_NGX_Result NVSDK_CONV HookInitProject(const char* project, int engine, const char* engineVersion,
                                             const wchar_t* data, ID3D12Device* device, int version,
                                             const NVSDK_NGX_FeatureCommonInfo* info)
 {
-    const auto init = reinterpret_cast<decltype(&HookInitProject)>(g_realInitProject.load(std::memory_order_acquire));
-    if (!init) return NVSDK_NGX_Result_FAIL_NotInitialized;
-    InitPaths paths;
-    return init(project, engine, engineVersion, data, device, version, paths.Get(_ReturnAddress(), version, info));
+    const auto from = _ReturnAddress();
+    return NgxLife::Session([&] {
+        const auto init = reinterpret_cast<decltype(&HookInitProject)>(g_realInitProject.load(std::memory_order_acquire));
+        if (!init) return NVSDK_NGX_Result_FAIL_NotInitialized;
+        if (NgxLife::inDriver) return init(project, engine, engineVersion, data, device, version, info);
+        InitPaths paths;
+        const auto common = paths.Get(from, version, info, device);
+        const auto rc = NgxInvoke<false>("Init_ProjectID", [&] {
+            return init(project, engine, engineVersion, data, device, version, common);
+        });
+        initPaths.Commit(paths.stored, NVSDK_NGX_SUCCEED(rc));
+        return rc;
+    });
 }
 
 // The same graphics adapter handles only Streamline's public render notifications.
@@ -1375,6 +1426,22 @@ bool NgxHookStart(HMODULE plugin)
         PatchCore(reinterpret_cast<BYTE*>(core), path8);
     }
     return true;
+}
+
+int NgxFault(const char* operation, const EXCEPTION_POINTERS* fault)
+{
+    const auto& record = *fault->ExceptionRecord;
+    if (record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION || record.ExceptionCode == EXCEPTION_IN_PAGE_ERROR ||
+        record.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION)
+    {
+        const DWORD saved = GetLastError();
+        char location[MAX_PATH * 3 + 32];
+        DescribeAddress(record.ExceptionAddress, location, sizeof(location));
+        LogAtExit("NGX exception: %s code=0x%08lX at %s thread=%lu; passed to host",
+                  operation, record.ExceptionCode, location, GetCurrentThreadId());
+        SetLastError(saved);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 HMODULE NgxCoreModule()

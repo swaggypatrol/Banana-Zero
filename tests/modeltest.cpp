@@ -1,5 +1,7 @@
 // No GPU/model execution: parameter types, retained defaults, version profiles and feature rebuild decisions.
 #include <cstdio>
+#include <atomic>
+#include <thread>
 #include <cwchar>
 #include <initializer_list>
 #include <string>
@@ -13,6 +15,7 @@
 #include "nr_runtime.h"
 #include "nvsdk_ngx_params.h"
 #include "ngx_search.h"
+#include "ngx_lifetime.h"
 
 namespace
 {
@@ -132,6 +135,91 @@ void SearchTests()
     Check(limit && limit->PathListInfo.Length == 66 && limit->PathListInfo.Path &&
           !std::wcscmp(limit->PathListInfo.Path[64], L"D:\\Game") &&
           !std::wcscmp(limit->PathListInfo.Path[65], L"D:\\NR"), "NGX search: room for both folders at the limit");
+
+    NgxPathStore store;
+    wchar_t host[] = L"A:\\Host", caller[] = L"A:\\Caller", local[] = L"A:\\Local";
+    const wchar_t* array[]{host, nullptr};
+    game.PathListInfo = {array, 2};
+    s.Extend(&game, api, caller, local);
+    auto* first = store.Copy(s, &game);
+    store.Commit(first, true);
+    host[0] = caller[0] = local[0] = L'B';
+    array[0] = nullptr;
+    s.Extend(nullptr, api, caller, local);
+    auto* second = store.Copy(s, &bad);
+    store.Commit(second, true);
+    store.Commit(store.Copy(s, &game), false);
+    const auto* p = first ? first->search.info.PathListInfo.Path : nullptr;
+    Check(p && first->search.info.PathListInfo.Length == 4 && p[0] && !p[1] && p[2] && p[3] &&
+          !wcscmp(p[0], L"A:\\Host") && !wcscmp(p[2], L"A:\\Caller") && !wcscmp(p[3], L"A:\\Local") &&
+          first->search.info.LoggingInfo.LoggingCallback == &SearchLog && store.first == second,
+          "NGX search: retained strings, array, null entries and logger survive caller reuse and a failed Init");
+    store.Close(&game);
+    Check(second && store.first == second && !second->next &&
+          matches(&second->search.info, {L"B:\\Caller", L"B:\\Local"}),
+          "NGX search: closing a device preserves another device's Init");
+    store.Close(nullptr);
+    Check(!store.first && !NgxSearch::Supported(0x11) && !NgxSearch::Supported(0x16),
+          "NGX search: global shutdown drains paths, no assumed future layout");
+}
+
+void ConcurrencyTests()
+{
+    using namespace NgxLife;
+    // First hold a real host read in another thread. Verify the two separate
+    // locks at each boundary without relying on a scheduler delay.
+    std::atomic<int> step{};
+    const auto advance = [&](int k) { step.store(k); step.notify_all(); };
+    const auto wait = [&](int k) { while (step.load() < k) step.wait(k - 1); };
+    std::thread host([&] {
+        Session([&] {
+            Driver<false>([&] {
+                advance(1);
+                wait(2);
+                return NVSDK_NGX_Result_Success;
+            });
+            advance(3); // core has returned, but the borrowed parameter has not
+            wait(4);
+            return NVSDK_NGX_Result_Success;
+        });
+    });
+    const auto available = [](SRWLOCK& lock) {
+        if (!TryAcquireSRWLockExclusive(&lock)) return false;
+        ReleaseSRWLockExclusive(&lock);
+        return true;
+    };
+    wait(1);
+    Check(!available(driver) && !available(sessions), "NGX: active host call excludes private work and shutdown");
+    advance(2);
+    wait(3);
+    Check(available(driver) && !available(sessions), "NGX: restoration drops driver lock but still excludes shutdown");
+    advance(4);
+    host.join();
+    const auto ok = [] { return NVSDK_NGX_Result_Success; };
+    Check(Session<true>(ok) == NVSDK_NGX_Result_Success &&
+          Driver<true>([&] { return Session<true>(ok); }) == NVSDK_NGX_Result_FAIL_Denied &&
+          available(sessions) && available(driver), "NGX: shutdown after drain works, never waits on its own call");
+
+    std::atomic<int> active{};
+    std::atomic<unsigned> overlaps{};
+    const auto render = [&] {
+        for (int i = 0; i < 2000; ++i)
+            Session([&] { return Driver<false>([&] {
+                if (active.fetch_add(1) < 0) ++overlaps;
+                if (active.fetch_sub(1) <= 0) ++overlaps;
+                return NVSDK_NGX_Result_Success;
+            }); });
+    };
+    std::thread a(render), b(render);
+    for (int i = 0; i < 2000; ++i)
+        Driver<true>([&] {
+            if (active.exchange(-1) != 0) ++overlaps;
+            if (active.exchange(0) != -1) ++overlaps;
+            return NVSDK_NGX_Result_Success;
+        });
+    a.join();
+    b.join();
+    Check(!overlaps && !active, "NGX: 4000 host and 2000 private calls never overlap across the boundary");
 }
 
 void RuntimeTests()
@@ -155,9 +243,23 @@ void RuntimeTests()
     const auto bad = ReadNrCaps(&p);
     Check(bad.available < 0 && bad.update < 0 && !bad.HasMinimum(), "runtime: invalid values ignored");
     const auto owner = GetModuleHandleW(nullptr);
+    ModelCapabilities cc{310, 9, 16, 0};
+    Check(!NrModelIdentity(L"arbitrary.dll", cc, true), "runtime: a version alone does not identify a snippet");
+    cc.weightsCcSmall = true;
+    Check(NrModelIdentity(L"nvngx_dlssnr_310.9.16.dll", cc, true) &&
+          !NrModelIdentity(L"nvngx_dlssnr_310.9.16.dll", cc, false) &&
+          NrModelIdentity(L"NVNGX_DLSSNR.DLL", {}, false), "runtime: versioned owner requires callback and weights");
+    Parameters old, create, evaluate;
+    void* addr{};
+    Check(!NrStatsOwner(&old, addr) && !NrFreshCaps(nullptr, &old, &create, &evaluate) &&
+          !NrFreshCaps(&create, &old, &create, &evaluate) && !NrFreshCaps(&evaluate, &old, &create, &evaluate) &&
+          !NrFreshCaps(&old, &old, &create, &evaluate) && NrFreshCaps(&p, &old, &create, &evaluate),
+          "runtime: lazy capability refresh cannot alias create, evaluate or the previous snapshot");
     p.callback = &p;
     Check(!ReadNrStats(&p, owner).statsKnown, "runtime: never call a data address");
     p.callback = reinterpret_cast<void*>(&FakeStats);
+    Check(NrStatsOwner(&p, addr) == owner && callbacks == 0,
+          "runtime: inspect a newly published callback without calling it");
     Check(!ReadNrStats(&p, nullptr).statsKnown && !ReadNrStats(&p, GetModuleHandleW(L"kernel32.dll")).statsKnown &&
           callbacks == 0, "runtime: unknown or wrong module cannot be called");
     const auto measured = ReadNrStats(&p, owner);
@@ -504,6 +606,7 @@ void BudgetTests()
 int wmain(int argc, wchar_t** argv)
 {
     SearchTests();
+    ConcurrencyTests();
     RuntimeTests();
     BudgetTests();
     FocusTests();

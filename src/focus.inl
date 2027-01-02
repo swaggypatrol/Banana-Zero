@@ -142,7 +142,7 @@ FocusPhase PrepareFocus(ID3D12GraphicsCommandList* l,const Frame& f,const Settin
         ModelFillCreate(g_nr.createParams,f.width,f.height,cfg);
         NVSDK_NGX_Handle* h{};
         ++g_nr.creates;
-        const int rc=g_nr.core.create(l,kFeatureNR,g_nr.createParams,&h);
+        const int rc=PrivateCall("focus create", g_nr.core.create, l,kFeatureNR,g_nr.createParams,&h);
         g_bound={};
         if(rc!=NVSDK_NGX_Result_Success || !h || h==g_nr.handle || h==g_nr.otherPreset ||
            h==second.handle || h==second.other || h==a.handles[0] || h==a.handles[1])
@@ -385,7 +385,7 @@ void FocusReplay(ID3D12GraphicsCommandList* l,unsigned base)
         p->Set("DLSSNR.Color",i?(split?resized.resource:first.resource):proxy.resource);
         p->Set("DLSSNR.Output",result);
         ModelFillTunables(p,g_nr.model,i?r.next:r.first,r.sky);
-        const int rc=g_nr.core.evaluate(l,a.handles[i && other?2:i],p,nullptr);
+        const int rc=PrivateCall("focus evaluate", g_nr.core.evaluate, l,a.handles[i && other?2:i],p,nullptr);
         g_bound={};
         if(rc!=NVSDK_NGX_Result_Success) {
             Log("NR focus: independent %ux%u P%u failed 0x%08X",size.w,size.h,i+1,unsigned(rc));

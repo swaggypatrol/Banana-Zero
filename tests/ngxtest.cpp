@@ -28,6 +28,7 @@
 
 #include "fakecore.h"
 #include "nvsdk_ngx.h"
+#include "../src/ngx_lifetime.h"
 
 namespace
 {
@@ -213,7 +214,7 @@ struct TestParameters : NVSDK_NGX_Parameter
 using CreateFeature = decltype(&NVSDK_NGX_D3D12_CreateFeature);
 using EvaluateFeature = decltype(&NVSDK_NGX_D3D12_EvaluateFeature);
 using ReleaseFeature = decltype(&NVSDK_NGX_D3D12_ReleaseFeature);
-using Shutdown1 = decltype(&NVSDK_NGX_D3D12_Shutdown1);
+using Shutdown1 = NgxLife::CoreShutdown1;
 
 template <typename Function> Function Proc(HMODULE module, const char* name)
 {
@@ -260,6 +261,18 @@ const void* const kCallbackArgument = reinterpret_cast<const void*>(0x3333); // 
 constexpr NVSDK_NGX_Result kInvalid = NVSDK_NGX_Result_FAIL_InvalidParameter;
 
 const void* Feature(int feature) { return reinterpret_cast<const void*>(static_cast<intptr_t>(feature)); }
+
+// Deliberately raised and caught in the test process, not a real invalid
+// access. The plug-in may record it, but the host must get to handle it.
+bool HostReceivesException(EvaluateFeature evaluate, NVSDK_NGX_Handle* fg)
+{
+    __try { evaluate(kList, fg, nullptr, nullptr); }
+    __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH)
+    {
+        return true;
+    }
+    return false;
+}
 
 int Early(const std::wstring& folder)
 {
@@ -311,8 +324,19 @@ int Early(const std::wstring& folder)
     result = core.create(kList, NVSDK_NGX_Feature_FrameGeneration, nullptr, &fg);
     Check(result == NVSDK_NGX_Result_Success && fg != nullptr, "CreateFeature(FG) -> 0x%08X", unsigned(result));
     same = true;
-    for (int i = 0; i < 2; ++i)
-        same = same && core.evaluate(kList, fg, nullptr, nullptr) == NVSDK_NGX_Result_Success;
+    const auto during = Proc<FakeSetDuringEvaluate>(module, "FakeCore_SetDuringEvaluate");
+    static Shutdown1 closing;
+    static NVSDK_NGX_Result nested;
+    closing = core.shutdown1;
+    during([] { unsigned n{}; nested = closing(nullptr, &n); });
+    same = core.evaluate(kList, fg, nullptr, nullptr) == NVSDK_NGX_Result_Success;
+    during(nullptr);
+    Check(nested == NVSDK_NGX_Result_FAIL_Denied && Is(core.Last(), "EvaluateFeature", kList, fg, nullptr, nullptr),
+          "a reentrant Shutdown1 cannot drain the FG evaluation on its own thread");
+    during([] { RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr); });
+    Check(HostReceivesException(core.evaluate, fg), "FG exception reaches the caller's own handler");
+    during(nullptr);
+    same = same && core.evaluate(kList, fg, nullptr, nullptr) == NVSDK_NGX_Result_Success;
     Check(same, "2 EvaluateFeature(FG) -> 1");
 
     auto* const untouched = reinterpret_cast<NVSDK_NGX_Handle*>(0x5555);
@@ -334,10 +358,11 @@ int Early(const std::wstring& folder)
     result = core.release(fg);
     Check(result == NVSDK_NGX_Result_Success, "ReleaseFeature(FG) -> 0x%08X", unsigned(result));
     auto* const device = reinterpret_cast<ID3D12Device*>(0x3333);
-    result = core.shutdown1(device);
-    Check(result == NVSDK_NGX_Result_Success && Is(core.Last(), "Shutdown1", device, nullptr, nullptr, nullptr) &&
-              ourImage.Holds(core.Last().caller),
-          "Shutdown1(device) -> 0x%08X, through dxgi.dll", unsigned(result));
+    unsigned output[]{11, 0, 22};
+    result = core.shutdown1(device, &output[1]);
+    Check(result == NVSDK_NGX_Result_Success && Is(core.Last(), "Shutdown1", device, &output[1], nullptr, nullptr) &&
+              ourImage.Holds(core.Last().caller) && output[0] == 11 && output[1] == 0xabcd2027u && output[2] == 22,
+          "raw Shutdown1(device, output) forwards the exact pointer and writes only its 32-bit word");
 
     std::puts("A snippet with the same export names");
     const HMODULE snippet = LoadLibraryW((folder + kSnippet).c_str());
@@ -347,7 +372,11 @@ int Early(const std::wstring& folder)
           "fakecore\\nvngx_dlss.dll is left alone: its CreateFeature is its own");
 
     std::puts("Unload the core and load it again");
+    const auto retained = NgxLife::Retain(module);
     FreeLibrary(module);
+    Check(retained == module && GetModuleHandleW(L"_nvngx.dll") == module &&
+          core.Last().calls != 0, "a retained core survives the host releasing its reference");
+    if (retained) FreeLibrary(retained);
     Check(GetModuleHandleW(L"_nvngx.dll") == nullptr, "the core is unloaded");
     module = LoadLibraryW((folder + kCore).c_str());
     Check(module != nullptr, "and loaded again");
@@ -512,7 +541,12 @@ bool RunScenario(const std::wstring& folder, const wchar_t* name)
         Check(false, "could not start the %ls scenario (%lu)", name, GetLastError());
         return false;
     }
-    WaitForSingleObject(process.hProcess, INFINITE);
+    if (WaitForSingleObject(process.hProcess, 60000) != WAIT_OBJECT_0)
+    {
+        Check(false, "the isolated %ls scenario stalled", name);
+        TerminateProcess(process.hProcess, 1);
+        WaitForSingleObject(process.hProcess, INFINITE);
+    }
     DWORD exitCode = 0;
     GetExitCodeProcess(process.hProcess, &exitCode);
     CloseHandle(process.hThread);
@@ -564,6 +598,7 @@ int wmain(int argc, wchar_t** argv)
         CheckLog(lines, "ReleaseFeature(SR 1 #100) -> 0x00000001 after 6 evaluations, 2 failed");
         CheckLog(lines, "ReleaseFeature(FG 11 #101) -> 0x00000001 after 2 evaluations, 0 failed");
         CheckLog(lines, "core Shutdown1 -> 0x00000001, from ngxtest.exe+");
+        CheckLog(lines, "NGX exception: FG evaluate code=0xC0000005 at ");
         // The NR pass saw the SR evaluations, read the parameters and stood down before touching anything.
         CheckLog(lines, "settings: ");
         CheckLog(lines, "NR skipped for SR 1 #100: no Output in the parameters (1 for this reason so far)");

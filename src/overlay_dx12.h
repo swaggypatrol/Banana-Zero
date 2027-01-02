@@ -18,6 +18,8 @@ bool OverlayOpen(ID3D12GraphicsCommandList* list);
 // and the GPU objects stay for the next open.
 void OverlayClose();
 
+// Borrowed, read only under the menu lock.
+ID3D12Device* OverlayDevice();
 // Everything goes: the game is shutting the NGX core down.
 void OverlayRelease();
 

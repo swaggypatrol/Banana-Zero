@@ -39,6 +39,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -52,6 +53,7 @@ thread_local LateScope currentSL{};
 #include "ngx_hook.h"
 #include "nr_warp_shader.h"
 #include "nr_frame.h"
+#include "nr_fg_lifetime.h"
 #include "nr_output.h"
 #include "nr_white.h"
 #include "nr_layer_calibration.h"
@@ -393,6 +395,9 @@ struct Nr
     bool ready = false;
     ID3D12Device* device = nullptr;
     NgxOriginals core;
+    HMODULE coreOwner{};
+    GetCapabilityParameters getCaps{};
+    bool checkedAfterCreate{};
     decltype(&NVSDK_NGX_D3D12_DestroyParameters) destroy{};
     ModelCapabilities model;
     HMODULE modelOwner{};  // borrowed from the already loaded model
@@ -710,30 +715,70 @@ bool LocalFolder(const wchar_t* name, wchar_t* out, size_t size)
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
-// Inspect the model selected by the host. A title may put its snippets in a
-// separate plug-in directory or use an updated model from the driver.
-void InspectModel()
+// The reference protects every parameter vtable and direct feature entry
+// point through the last private release, including parked and probe handles.
+template<class F, class... Args>
+NVSDK_NGX_Result PrivateCall(const char* operation, F fn, Args... args)
 {
-    if (g_nr.modelOwner) return;
-    HMODULE module = nullptr;
-    void* callback = nullptr;
-    if (g_nr.capability &&
-        g_nr.capability->Get("DLSSNRGetStatsCallback", &callback) == NVSDK_NGX_Result_Success && callback)
+    if (!fn || !g_nr.coreOwner || g_nr.coreGone.load(std::memory_order_acquire) ||
+        g_nr.coreOwner != NgxCoreModule()) return NVSDK_NGX_Result_FAIL_NotInitialized;
+    const auto result = NgxInvoke<true>(operation, [&] { return fn(args...); });
+    if (NVSDK_NGX_FAILED(result) && g_nr.device)
     {
-        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCWSTR>(callback), &module);
+        const auto removed = g_nr.device->GetDeviceRemovedReason();
+        if (FAILED(removed))
+            Log("NR: %s failed 0x%08X, device removed 0x%08lX", operation, unsigned(result), DWORD(removed));
     }
-    if (!module || module == NgxCoreModule()) module = GetModuleHandleW(L"nvngx_dlssnr.dll");
-    wchar_t path[MAX_PATH];
-    const DWORD size = module ? GetModuleFileNameW(module, path, MAX_PATH) : 0;
-    if (!size || size >= MAX_PATH) return;
+    return result;
+}
+
+// Only inspect already loaded images. The callback owner wins over a
+// same-named local copy, including when the driver uses a versioned filename.
+bool InspectImage(HMODULE module, bool fromCallback)
+{
+    if (module == g_nr.modelOwner) return true;
+    wchar_t shortPath[MAX_PATH];
+    wchar_t* path = shortPath;
+    DWORD size = GetModuleFileNameW(module, path, MAX_PATH);
+    std::unique_ptr<wchar_t[]> longPath;
+    if (size == MAX_PATH)
+    {
+        longPath.reset(new (std::nothrow) wchar_t[32768]);
+        if (!longPath) return false;
+        path = longPath.get();
+        size = GetModuleFileNameW(module, path, 32768);
+    }
+    if (!size || size >= 32768) return false;
     const wchar_t* name = wcsrchr(path, L'\\');
-    if (!name || _wcsicmp(name + 1, L"nvngx_dlssnr.dll") != 0) return;
+    const auto caps = ModelInspectFile(path);
+    if (!name || !NrModelIdentity(name + 1, caps, fromCallback)) return false;
     g_nr.modelOwner = module;
-    g_nr.model = ModelInspectFile(path);
-    const auto& caps = g_nr.model;
+    g_nr.model = caps;
     Log("NR: model %ls, version %u.%u.%u.%u, host NGX, multi=%d blend=%d", path,
         caps.major, caps.minor, caps.build, caps.revision, int(caps.MultiPreset()), int(caps.MaskBlend()));
+    return true;
+}
+
+bool InspectModel()
+{
+    void* address{};
+    const auto owner = NrStatsOwner(g_nr.capability, address);
+    if (owner && owner != g_nr.coreOwner && owner != GetModuleHandleW(nullptr))
+    {
+        if (auto module = NgxLife::Retain(owner))
+        {
+            const bool valid = InspectImage(module, true);
+            FreeLibrary(module);
+            if (valid) return true;
+        }
+    }
+    HMODULE module{};
+    if (!g_nr.modelOwner && GetModuleHandleExW(0, L"nvngx_dlssnr.dll", &module))
+    {
+        InspectImage(module, false);
+        FreeLibrary(module);
+    }
+    return false;
 }
 
 // Allocate and GetCapabilityParameters each return an owned block. None is
@@ -745,7 +790,7 @@ void DropBlocks()
     {
         if (*slot && g_nr.destroy && !g_nr.coreGone.load(std::memory_order_acquire))
         {
-            const auto rc = g_nr.destroy(*slot);
+            const auto rc = PrivateCall("NR destroy", g_nr.destroy, *slot);
             if (rc != NVSDK_NGX_Result_Success)
                 Log("NR: DestroyParameters failed 0x%08X", unsigned(rc));
         }
@@ -762,14 +807,14 @@ bool MakeBlocks(HMODULE core)
         Log("NR: missing D3D12 NGX feature or parameter entry points");
         return false;
     }
-    const auto caps = Proc<GetCapabilityParameters>(core, "NVSDK_NGX_D3D12_GetCapabilityParameters");
-    if (caps && caps(&g_nr.capability) != NVSDK_NGX_Result_Success)
+    g_nr.getCaps = Proc<GetCapabilityParameters>(core, "NVSDK_NGX_D3D12_GetCapabilityParameters");
+    if (PrivateCall("NR getCaps", g_nr.getCaps, &g_nr.capability) != NVSDK_NGX_Result_Success)
         g_nr.capability = nullptr;
     InspectModel();
     for (auto** slot : { &g_nr.createParams, &g_nr.evalParams })
     {
         NVSDK_NGX_Parameter* block = nullptr;
-        const auto rc = allocate(&block);
+        const auto rc = PrivateCall("NR allocate", allocate, &block);
         if (rc != NVSDK_NGX_Result_Success || !block || block == g_nr.capability || block == g_nr.createParams)
         {
             Log("NR: no independent NGX parameter block (0x%08X)", unsigned(rc));
@@ -786,9 +831,29 @@ bool MakeBlocks(HMODULE core)
 void SnapshotModelStats(const char* reason)
 {
     g_nr.modelStats = {};
-    InspectModel();
-    if (!g_nr.modelOwner || !g_nr.model.Known() || !g_nr.capability) return;
-    const auto r = ReadNrStats(g_nr.capability, g_nr.modelOwner);
+    bool verified = InspectModel();
+    if (!std::exchange(g_nr.checkedAfterCreate, true) && !verified)
+    {
+        // Some cores discover the snippet only during CreateFeature(18).
+        NVSDK_NGX_Parameter* fresh{};
+        const auto rc = PrivateCall("NR getCaps", g_nr.getCaps, &fresh);
+        if (rc == NVSDK_NGX_Result_Success &&
+            NrFreshCaps(fresh, g_nr.capability, g_nr.createParams, g_nr.evalParams))
+        {
+            auto* old = std::exchange(g_nr.capability, fresh);
+            g_nr.driverCaps = ReadNrCaps(fresh);
+            verified = InspectModel();
+            if (old && PrivateCall("NR destroy", g_nr.destroy, old) != NVSDK_NGX_Result_Success)
+                Log("NR: previous capability block could not be released");
+        }
+        Log("NR: post-create capabilities 0x%08X, verified stats owner=%d", unsigned(rc), int(verified));
+    }
+    if (!verified || !g_nr.model.Known()) return;
+    const auto model = NgxLife::Retain(g_nr.modelOwner);
+    if (!model) return;
+    NrRuntime r{};
+    NgxInvoke<true>("NR stats", [&] { r = ReadNrStats(g_nr.capability, model); return NVSDK_NGX_Result_Success; });
+    FreeLibrary(model);
     g_nr.modelStats = r;
     Log("NR runtime: %s statsKnown=%d result=0x%08X bytesKnown=%d bytes=%llu opt=%d dev=%d",
         reason, int(r.statsKnown), r.stats, int(r.bytesKnown), r.bytes, r.opt, r.dev);
@@ -888,8 +953,8 @@ bool Initialise(ID3D12GraphicsCommandList* list)
         Log("NR: the command list has no device");
         return false;
     }
-    const HMODULE core = NgxCoreModule();
-    if (core == nullptr)
+    const auto core = g_nr.coreOwner = NgxLife::Retain(NgxCoreModule());
+    if (!core || core != NgxCoreModule())
     {
         Log("NR: no patched core");
         return false;
@@ -1066,7 +1131,7 @@ void Unpark(Parked* p)
 {
     if (p->handle != nullptr)
     {
-        const int result = g_nr.core.release(p->handle);
+        const int result = PrivateCall("retired release", g_nr.core.release, p->handle);
         Log("NR: released a retired feature -> 0x%08X %s", unsigned(result), ResultName(result));
     }
     for (ID3D12Resource* r : p->resources)
@@ -1272,7 +1337,7 @@ bool CreateFeature(ID3D12GraphicsCommandList* list, const Frame& f, const ModelS
     ++g_nr.creates;
     ModelFillCreate(g_nr.createParams, f.width, f.height, model);
     NVSDK_NGX_Handle* handle = nullptr;
-    const int result = g_nr.core.create(list, kFeatureNR, g_nr.createParams, &handle);
+    const int result = PrivateCall("NR create", g_nr.core.create, list, kFeatureNR, g_nr.createParams, &handle);
     Log("NR: CreateFeature(18, %ux%u, own block) -> 0x%08X %s, handle %p, creation %u", f.width, f.height,
         unsigned(result), ResultName(result), handle, g_nr.creates);
     if (result != NVSDK_NGX_Result_Success || handle == nullptr)
@@ -2494,7 +2559,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
     }
     if (timing)
         list->EndQuery(g_nr.queries, D3D12_QUERY_TYPE_TIMESTAMP, timingSlot * kTimestamps + 1);
-    const int result = g_nr.core.evaluate(list, g_nr.handle, g_nr.evalParams, nullptr);
+    const int result = PrivateCall("NR evaluate", g_nr.core.evaluate, list, g_nr.handle, g_nr.evalParams, nullptr);
 #ifdef BZ_CAPTURE
     if(matchHT && result==NVSDK_NGX_Result_Success)
     {
@@ -2506,7 +2571,7 @@ void Run(ID3D12GraphicsCommandList* list, const Frame& f, const Settings& s, uns
             FillMask(ep,&adaptiveState.legacy);
             ModelFillTunables(ep,g_nr.model,s.model,{true,s.skyStructure});
         }
-        const int htResult=g_nr.core.evaluate(list,proof.handle,ep,nullptr);
+        const int htResult=PrivateCall("comparison evaluate", g_nr.core.evaluate, list,proof.handle,ep,nullptr);
         if(!proof.control)LegacyView(list,false);
         ep->Set("DLSSNR.Output",g_nr.modelOutput.resource);
         FillMask(ep,&g_nr.mask);
@@ -3710,8 +3775,8 @@ void NrSourceReleased(unsigned id)
 
 namespace
 {
-// Every feature, live and parked, and every texture. For the game's shutdown of the core: by then it has idled its
-// GPU for its own features, and nothing of ours is in flight either, since our commands ride its command lists.
+// The host owns the lifetime of its own NGX recording queue. Independently
+// retire the clean scenes lent to potentially asynchronous FG consumers.
 unsigned ReleaseEverything()
 {
     observers.Clear();
@@ -3726,7 +3791,7 @@ unsigned ReleaseEverything()
     {
         if (feature != nullptr)
         {
-            g_nr.core.release(feature);
+            PrivateCall("NR release", g_nr.core.release, feature);
             ++released;
         }
     }
@@ -3776,7 +3841,7 @@ void ReleaseBuffers()
     UIShutdown();
     pair={};
     LatePair::Begin();
-    DropBuffer(&g_nr.markers);
+    if (!fgRetiring.load(std::memory_order_relaxed)) DropBuffer(&g_nr.markers);
     g_nr.statsPending = false;
     int state = kDumpReady;
     g_nr.dumpState.compare_exchange_strong(state, kDumpIdle);
@@ -3797,24 +3862,31 @@ template <typename Object> void Drop(Object** object)
 }
 } // namespace
 
-void NrBeforeCoreShutdown(ID3D12Device* device)
+// Called after Shutdown and by the existing report worker. Never wait for a
+// GPU queue that may not submit its last command list until Shutdown returns.
+void NrCollectRetiredFG()
+{
+    if (!fgRetiring.load(std::memory_order_acquire) || !TryAcquireSRWLockExclusive(&g_lock)) return;
+    if (fgRetiring.load(std::memory_order_relaxed) && !CollectFG())
+    {
+        DropBuffer(&g_nr.markers);
+        fgRetiring.store(false, std::memory_order_release);
+        Log("PreFG: all outstanding images retired");
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+HMODULE NrBeforeCoreShutdown(ID3D12Device* device)
 {
     AcquireSRWLockExclusive(&g_lock);
     if (!g_nr.device || (device && device != g_nr.device) || g_nr.coreGone.load())
     {
         ReleaseSRWLockExclusive(&g_lock);
-        return;
+        return nullptr;
     }
-    // Stop new recordings before dropping g_lock to drain in-flight FG calls.
+    // The exclusive host session already drained all CPU borrowers.
     if (!g_nr.off.load(std::memory_order_relaxed))
         Off("the game shut the NGX core down");
-    while (fgBorrowers)
-        SleepConditionVariableSRW(&fgReturned, &g_lock, INFINITE, 0);
-    if (!g_nr.device || g_nr.coreGone.load())
-    {
-        ReleaseSRWLockExclusive(&g_lock);
-        return;
-    }
     // A freeze while bypassed can own copies and markers before the first model evaluation.
     const unsigned released = ReleaseEverything();
     DropBlocks();
@@ -3828,7 +3900,13 @@ void NrBeforeCoreShutdown(ID3D12Device* device)
     Drop(&g_nr.heap);
     Drop(&g_nr.device);
     g_nr.ready = false;
+    g_nr.core = {};
+    g_nr.getCaps = nullptr;
+    g_nr.destroy = nullptr;
+    g_nr.modelOwner = nullptr;
+    const auto owner = std::exchange(g_nr.coreOwner, nullptr);
     ReleaseSRWLockExclusive(&g_lock);
+    return owner;
 }
 
 void NrRetire(ID3D12Resource* const* resources, unsigned count) { Park(nullptr, resources, count); }
@@ -3836,8 +3914,9 @@ void NrRetire(ID3D12Resource* const* resources, unsigned count) { Park(nullptr, 
 void NrCoreGone()
 {
     // Under the loader lock, so nothing here waits on g_lock or calls the model; the flags are read on the next frame.
+    if (!g_nr.attempted.load(std::memory_order_acquire)) return;
     g_nr.coreGone.store(true, std::memory_order_release);
-    if (g_nr.attempted.load(std::memory_order_relaxed) && !g_nr.off.load(std::memory_order_relaxed))
+    if (!g_nr.off.load(std::memory_order_relaxed))
         Off("the NGX core was unloaded; its parameter blocks went with it");
 }
 
