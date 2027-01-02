@@ -213,19 +213,23 @@ substantially. The game can still apply its own post-processing.
   has too few useful samples or too little contrast, the global fit is skipped and the local check
   uses 1.50 for HDR or 0.80 for SDR. Only excesses above this knee roll off. All channels scale
   together before manual grading.
-- In scene-linear HDR, bright lights can share a single white code in the model input.
-  If the result loses luminance above working white, only the channels that lost light
-  are restored, even when one channel stayed saturated. The correction fades in smoothly
-  from one to two working whites, after metering and before grading. It leaves the
-  separate sky history alone. Recovery uses the same pixel in the same frame. Each
-  channel stays within its two input values and a net gain needs no compensation.
-- On HDR10 and scRGB display frames the game has already mapped the light. A second check
-  uses the brightest channel to protect saturated lights with low luminance. It fades in
-  from 70% to 100% of diffuse white. Peaks at or above twice white keep the original code.
+- In HDR, the game's current frame sets the brightness of bright clouds, fire and reflections.
+  The transition starts at 60% of working white and reaches full weight at white, using the
+  brightest linear component. Scene-linear input uses the scene's working white. HDR10 and
+  scRGB display input use 203 nits. Neither path needs a sky label to protect a bright region.
+- To keep texture, the shader compares the model output with its input across a small
+  neighbourhood in the same frame. It removes the broad lighting change and carries both
+  brighter ridges and darker grooves onto the original light. It rejects isolated spikes
+  and tapers changes near hard edges and saturated colours. The detail term is smoothly
+  bounded to ±10% before grading. A featureless area can stay unchanged.
+- Above 406 nits, scene detail still passes through on the HDR display paths. Manual
+  grading fades out between 203 and 406 nits to keep white light sources neutral.
+  Covered HUD pixels retain their separate protection.
 - With **Adaptive** off, **Match game range** still protects HDR lights locally. No histogram,
   motion vectors or depth buffer are needed for this part. SDR requires Adaptive for matching.
-- Set `MatchRange=0` to bypass input fitting, output matching and the peak guard together.
-  This preserves Adaptive's regional and sky stabilization. No extra model pass is needed.
+- Set `MatchRange=0` to bypass input fitting and game range matching. The independent HDR
+  display shoulder still mixes in local texture between one and two diffuse whites.
+  Adaptive's regional and sky stabilization stays active. No extra model pass is needed.
   The reference is the game's scene
   at the NR stage. Display-encoded SDR is decoded to linear light for the comparison and encoded
   again for output. When a game presenting SDR supplies a linear HDR scene to DLSS before tone
@@ -346,7 +350,7 @@ to pin the early path, or **HDR10**, **scRGB** or **SDR** to supply a known tran
 These overrides still require valid guides and a verified target. Right-click the selector to reset it.
 
 On the late HDR10 and scRGB paths, textured colours beyond Rec.709 can retain NR luminance detail
-on the original colour. Flat patches and protected highlights stay with the game. This uses the
+on the original colour. Flat wide-gamut patches keep the original colour. This uses the
 existing model input. It adds no automatic white balance and no additional model pass.
 
 If a write point disappears after SR/RR, that frame can pass through unchanged. The next evaluation

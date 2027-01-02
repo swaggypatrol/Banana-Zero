@@ -10,7 +10,7 @@ struct UITrial {
     unsigned seq{},frame{},role{},mask{},format{},count{},known{};
     unsigned generation{};
     UIShape shape{};
-    bool waiting{},complete{},wrote{};
+    bool waiting{},complete{},wrote{},diagnostic{};
 };
 struct UIFlow {
     UITrial test;
@@ -100,7 +100,8 @@ void UICollect()
     if(!t.waiting || !Landed(t.marker))return;
     t.waiting=false;
     if(!t.complete || t.generation!=uic.generation)return;
-    const auto k=UiPixels::Measure(t.read.mapped,DXGI_FORMAT(t.format),DXGI_FORMAT(t.mask),t.role==69,t.wrote);
+    const auto k=UiPixels::Measure(t.read.mapped,DXGI_FORMAT(t.format),DXGI_FORMAT(t.mask),t.role==69,
+                                   t.wrote,false,t.diagnostic);
     ++t.count;
     if(t.count<=10 || t.wrote || t.count%20==0 || k.alphaError || k.solidErrors || k.peakErrors)
     Log("UI pixels: serial=%u frame=%u test=%u known=%u shape=%u/%u role=%u span=%u-%u clear=%u match=%u tiles=%u translucent=%u diff=%u opaque=%u diff=%u bad=%u mean=%.6f/%.6f applied=%u changed=%u alphaErr=%u uiErr=%u midChange=%u bright=%u brightErr=%u nearOpaque=%u solidErr=%u",
@@ -422,7 +423,12 @@ void UIEndCandidate(ID3D12GraphicsCommandList* l,ID3D12Resource* image,D3D12_RES
     if(ok)
     {
         UICopy(l,image,before,u.scene,uav,true);
-        if(u.sample){UITiles(l,image,before,3);u.test.wrote=true;u.test.complete=!u.invalid;}
+        if(u.sample){
+            UITiles(l,image,before,3);
+            u.test.diagnostic=settings.compare || settings.showSky || LogClock()<g_nr.badgeUntil;
+            u.test.wrote=true;
+            u.test.complete=!u.invalid;
+        }
         u.eval.lateStage=u.mode;u.eval.uiRole=u.role;
         u.previous=true;
         ++u.applied;

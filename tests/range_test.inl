@@ -120,7 +120,7 @@ void TestSceneEmission()
         model[width] = Pixel{lower, lower, lower, 1};
         model[width+1] = proxy[width+1];
         model[width+2] = Pixel{proxy[width+2].r,0,0,1};
-        // A lower peak with higher luminance is a colour change, not lost light.
+        // An isolated saturated model colour has no neighbouring support.
         model[3*width] = Pixel{0, ref::SrgbEncode1(ref::Shoulder(4.f, u.knobs.shoulder)), 0, 1};
         // Cross identity on a constant bright surface. The correction must
         // not turn a soft deficit into a bright rim or boost positive detail.
@@ -144,7 +144,7 @@ void TestSceneEmission()
             const Pixel a = s.Frame(x, 0), b = at(safe, x, 0);
             ramp &= b.a == a.a && b.r <= a.r && b.r >= at(direct, x, 0).r;
             if (x) ramp &= b.r >= at(safe, x-1, 0).r;
-            if (a.r <= white) ramp &= b.r == at(direct, x, 0).r;
+            if (a.r <= .60f*white) ramp &= b.r == at(direct, x, 0).r;
             if (a.r >= 2 * white)
                 ramp &= b.r >= .998f * a.r && std::abs(b.g/b.r-.25f) < .002f && std::abs(b.b/b.r-.03125f) < .001f;
         }
@@ -156,8 +156,8 @@ void TestSceneEmission()
               at(safe, 1, 1).r == peak && at(safe, 0, 2).r >= .999f * peak,
               "emission: white %.6g, one-code drop %.6g -> %.6g, identity %.6g, black NR %.6g",
               peak, at(direct, 0, 1).r, at(safe, 0, 1).r, at(safe, 1, 1).r, at(safe, 0, 2).r);
-        Check(at(safe, 0, 3).r == 0 && at(safe, 0, 3).g == at(direct, 0, 3).g && at(safe, 0, 3).g > 3 * white,
-              "emission: preserve a brighter NR colour at white %.3f", white);
+        Check(at(direct,0,3).g > 3*white && at(safe,0,3).r == s.Frame(0,3).r && at(safe,0,3).g == 0,
+              "emission: reject a single unsupported green spike on a red emitter (W %.3f)", white);
         Check(at(safe, 2, 1).r == peak && at(safe, 2, 1).g >= .999f * peak &&
               at(safe, 0, 4).r >= .99f * s.Frame(0,4).r,
               "emission: restore luminance at unchanged peak, handle negative input (W %.3f)", white);
@@ -165,11 +165,10 @@ void TestSceneEmission()
         bool smooth = at(direct,0,5).r < base && at(direct,width-1,5).r > base;
         for (UINT x = 0; x < width; ++x)
         {
-            const float nr = at(direct,x,5).r, result = at(safe,x,5).r;
-            smooth &= result >= .999f * base && result <= std::max(nr,base) &&
-                      (!x || result >= at(safe,x-1,5).r) && (nr < base || result == nr);
+            const float result = at(safe,x,5).r;
+            smooth &= std::abs(result/base-1.f) < .001f;
         }
-        Check(smooth, "emission: no bright rim, monotone at identity, positive detail unchanged (W %.3f)", white);
+        Check(smooth, "emission: no bright or dark rim as a smooth NR bias crosses identity (W %.3f)", white);
         u.matchRange = false;
         u.localHdr = true;
         u.stability = ExposureStability::Off;
@@ -242,6 +241,96 @@ void TestDisplayEmission()
                   "emission: blue %.3f, signed shoulder %.3f %.3f, wide light %.3f %.3f",
                   colour.b, edge.r, edge.g, wide.r, wide.g);
         }
+        Drop(s);
+    }
+}
+
+// A broad change in model lighting must cancel, but a signed detail signal
+// must survive on either side of 406 cd/m2. Measure in *decoded* light.
+void TestBrightTexture()
+{
+    constexpr UINT w=128, h=64;
+    constexpr float white = 203.f / 80.f;
+    constexpr unsigned scene=0;
+    for (unsigned transfer : {scene, unsigned(NR_FLAG_LATE_PQ), unsigned(NR_FLAG_LATE_SCRGB)})
+    {
+        const bool pq = transfer==NR_FLAG_LATE_PQ;
+        auto encode = [&](float value) {
+            if (!pq) return value;
+            double u=std::pow(value/125.,2610./16384.);
+            return float(std::pow((.8359375+18.8515625*u)/(1.+18.6875*u),2523./32.));
+        };
+        auto decode = [&](float v) {
+            if (!pq) return v;
+            double t=std::pow(v,32./2523.);
+            return float(125.*std::pow(std::max(t-.8359375,0.)/(18.8515625-18.6875*t),16384./2610.));
+        };
+        Scene s=MakeSceneOf(kHalf,w,h,4,[&](UINT,UINT y) {
+            const float scale = y<16 ? 4.f : y>=48 ? 3.f : 2.f + (float(y)-31.5f)/32.f;
+            const float v=encode(scale*white);
+            return Pixel{v,v,v,.75f};
+        });
+        Setup u;
+        u.outputMode=OutputMode::PurePlus;
+        u.transfer=transfer;
+        u.whiteScale=white;
+        u.knobs.shoulder=.7f;
+        u.localHdr=true;
+        const auto proxy=DecodeAll(kHalf,EncodeAndReadProxy(s,u));
+        auto pattern=[](UINT x) { return std::cos(float(x%8)*.7853981634f); };
+        auto render=[&](float scale) {
+            return RunComposite(s,u,Encode(MakeModel(proxy,[&](ref::F3 p,size_t i){
+                const UINT x=UINT(i%w), y=UINT(i/w);
+                if(y<48) return p * (scale*(1.f+.035f*pattern(x)));
+                // An outlier and two opposing near-clipped patches. Flat
+                // parts of either patch must remain flat, including seams.
+                if((x==31 || x==81) && y==56)
+                    return p * (x==31?.93f:.85f);
+                if(x<48 || x>=80) return p * .89f;
+                const float value=(x<64)==(scale<.8f) ? 1.f : 1.f-1.f/2048.f;
+                return ref::F3{value,value,value};
+            })));
+        };
+        const auto dark=render(.73f), light=render(.90f);
+        const auto at=[&](const auto& result,UINT x,UINT y){
+            const size_t i=(s.baseY+y)*s.textureWidth+s.baseX+x;
+            return Decode(kHalf,result.data()+i*kHalf.bytes);
+        };
+        float peakBias=0, trough=1, crest=-1, error=0, seam=0, noise=0;
+        bool alpha=true;
+        for(UINT y=4;y<44;++y)
+        {
+            float sum=0, low=1, high=-1;
+            for(UINT x=8;x<w-8;++x)
+            {
+                const auto a=at(dark,x,y), b=at(light,x,y);
+                alpha &= a.a==.75f && b.a==.75f;
+                const float src=decode(s.Frame(x,y).r);
+                const float d=decode(a.r)/src-1.f, e=decode(b.r)/src-1.f;
+                sum+=d;
+                if(x%8==4) low=std::min(low,d);
+                if(x%8==0) high=std::max(high,d);
+                error=std::max(error,std::abs(d-e));
+                if(y==32)
+                    seam=std::max(seam,std::abs(d-(decode(at(dark,x,31).r)/decode(s.Frame(x,31).r)-1.f)));
+            }
+            if(y==4){trough=low;crest=high;}
+            else{trough=std::max(trough,low);crest=std::min(crest,high);}
+            peakBias=std::max(peakBias,std::abs(sum/(w-16)));
+        }
+        for(UINT y=52;y<61;++y) for(UINT x=4;x<w-4;++x)
+        {
+            const float src=decode(s.Frame(x,y).r);
+            const float localNoise=std::max(std::abs(decode(at(dark,x,y).r)/src-1.f),
+                                            std::abs(decode(at(light,x,y).r)/src-1.f));
+            if(localNoise>noise && localNoise>.001f) Say("bright impulse %u,%u %.5f",x,y,localNoise);
+            noise=std::max(noise,localNoise);
+        }
+        const char* name=pq?"PQ":transfer?"scRGB":"scene";
+        Check(alpha && peakBias<.006f && trough<-.014f && crest>.014f && error<.012f && seam<.009f,
+              "bright texture: %s worst bias %.5f signed detail %.5f..%.5f bias change %.5f seam %.5f",
+              name,peakBias,trough,crest,error,seam);
+        Check(noise<(pq?.006f:.0011f),"bright texture: %s isolated bright/dark impulse and moving saturation seam %.5f",name,noise);
         Drop(s);
     }
 }

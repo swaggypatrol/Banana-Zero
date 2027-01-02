@@ -75,7 +75,17 @@ inline bool Consistent(const Metrics& k, bool established)
     return established && k.zero>=patches*edge*edge/4 && k.busyTiles>=patches*9/10 &&
            k.clean*100>=k.zero*98 && k.diff<=.001*k.zero;
 }
-inline Metrics Measure(const uint8_t* buf,DXGI_FORMAT scene,DXGI_FORMAT mask,bool red, bool after,bool flip=false)
+// Only the covered HUD is immutable. Uncovered emitters retain signed
+// scene detail. Allow the 10% light envelope plus storage quantization
+// (up to 12 PQ steps near 406 nits). Diagnostic overlays draw their own
+// colours on the uncovered scene, never on protected UI.
+inline bool PeakError(float coverage, float peak, float error, bool linear, bool diagnostic)
+{
+    if(coverage>.001f)return error>0;
+    return !diagnostic && error>(linear ? .103f*peak : 14.f/1023.f);
+}
+inline Metrics Measure(const uint8_t* buf,DXGI_FORMAT scene,DXGI_FORMAT mask,bool red, bool after,bool flip=false,
+                       bool diagnostic=false)
 {
     Metrics k{};
     const auto b=Bpp(scene),m=Bpp(mask);
@@ -110,7 +120,8 @@ inline Metrics Measure(const uint8_t* buf,DXGI_FORMAT scene,DXGI_FORMAT mask,boo
             if(after)
             {
                 const RGB o=Read(base+3*bytes+x*b,scene);
-                const bool changed=Err(t,o)>0;
+                const float error=Err(t,o);
+                const bool changed=error>0;
                 k.changed+=changed && z<=.001f;
                 k.alphaError+=t.a!=o.a;
                 k.protectedUI+=changed && z>=.999f;
@@ -119,7 +130,11 @@ inline Metrics Measure(const uint8_t* buf,DXGI_FORMAT scene,DXGI_FORMAT mask,boo
                 k.protectedMid+=changed && z>.001f && z<.999f;
                 const float hot=b==8?5.075f:670.f/1023;
                 if(b==8||scene==DXGI_FORMAT_R10G10B10A2_UNORM||scene==DXGI_FORMAT_R10G10B10A2_TYPELESS){
-                    if(std::max({t.r,t.g,t.b})>=hot){++k.peaks;k.peakErrors+=changed;}
+                    const auto shown=std::max({t.r,t.g,t.b});
+                    if(shown>=hot){
+                        ++k.peaks;
+                        k.peakErrors+=PeakError(z,shown,error,b==8,diagnostic);
+                    }
                 }
             }
         }

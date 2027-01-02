@@ -5,7 +5,7 @@ The three raw frames are the scene, game+HUD and final image, in actual display 
 from pathlib import Path
 import os,sys,subprocess
 import numpy as np
-from wide_checks import check_wide
+from wide_checks import check_wide, check_emitters
 root=Path.cwd().resolve()
 files={"dxgi.dll","nrhost.exe","sl.interposer.dll","sl.common.dll",
        "sl.dlss.dll","nvngx_dlss.dll","nvngx_dlssnr.dll"}
@@ -104,14 +104,9 @@ def check(mode):
         assert semi>0
     if display!='sdr':
         check_wide(shown,after,display=='scrgb')
-        assert not diff[:32,:256].any()
+        peaks=check_emitters(shown,after,display=='scrgb')
         if kind!='split':assert not diff[:32,512:640].any()
-        def nits(q):
-            if display=='scrgb':return q*80
-            t=q**(32/2523)
-            return 10000*(max(t-3424/4096,0)/(2413/128-2392/128*t))**(16384/2610)
-        assert abs(nits(after[10,10,0])-1000)<6 and abs(nits(after[10,150,0])-600)<6
-        print('PEAK',mode,'%.2f, %.2f nits'%(nits(after[10,10,0]),nits(after[10,150,0])))
+        print('PEAK',mode,'%.2f, %.2f nits'%peaks)
 fail=[]
 modes=sys.argv[1:] or 'hdr10-r8 hdr10-rgba scrgb-r8 scrgb-rgba sdr-r8 sdr-rgba hdr10-reverse hdr10-both hdr10-both2 hdr10-split hdr10-cut hdr10-drop hdr10-missing hdr10-bad hdr10-opaque hdr10-mismatch hdr10-probe'.split()
 if len(sys.argv)==1 and os.environ.get('BZ_VERIFY_AUTO')=='1':
