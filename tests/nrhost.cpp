@@ -13,6 +13,7 @@
 // puts one there): a folder holding nvngx_dlss.dll alone, since the core loads every NGX DLL it finds there.
 // For a split engine install set BZ_TEST_NGX_CALLER to the absolute path of the test DLL built from ngx_caller.cpp
 // in --snippets. Set BZ_TEST_NGX_PROJECT=1 for Init_ProjectID. Leave BZ_REAL_SL unset for either variant.
+// BZ_TEST_NGX_SECOND_DEVICE=1 also initializes a distinct device on the same adapter and closes it first.
 //
 // Pictures are PFM files (colour or grey, any byte order), all of one size, holding the values the Output texture
 // gets: linear light for HDR (RGBA16F, the IsHDR flag), the display-encoded values 0..1 for --sdr (RGBA8 UNORM). Each
@@ -38,6 +39,7 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <psapi.h>
+#include <share.h>
 
 #include <algorithm>
 #include <cmath>
@@ -55,6 +57,7 @@
 #include <sl_dlss.h>
 #include <d3dcompiler.h>
 #pragma comment(lib,"d3dcompiler.lib")
+#pragma comment(lib,"dxguid.lib")
 
 namespace
 {
@@ -304,6 +307,22 @@ bool CreateGpu()
         return false;
     g.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     return g.event != nullptr;
+}
+
+// A second D3D12CreateDevice normally returns the same object. Request a
+// separate instance without changing the game's default device factory.
+ID3D12Device* SecondDevice()
+{
+    const auto get = Proc<PFN_D3D12_GET_INTERFACE>(GetModuleHandleW(L"d3d12.dll"), "D3D12GetInterface");
+    ID3D12DeviceFactory* factory{};
+    if (!get || FAILED(get(CLSID_D3D12DeviceFactory, IID_PPV_ARGS(&factory)))) return nullptr;
+    ID3D12Device* device{};
+    if (SUCCEEDED(factory->SetFlags(D3D12_DEVICE_FACTORY_FLAG_DISALLOW_STORING_NEW_DEVICE_AS_SINGLETON)))
+        factory->CreateDevice(g.adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device));
+    factory->Release();
+    if (device != g.device) return device;
+    device->Release();
+    return nullptr;
 }
 
 // Runs what is recorded and waits for it; the list comes back open. False on failure.
@@ -786,6 +805,12 @@ int wmain(int argc, wchar_t** argv)
     ReleaseFeature release{};
     Shutdown1 shutdown{};
     NVSDK_NGX_Result result{};
+    ID3D12Device* other{};
+    wchar_t test[2]{};
+    const bool dual = GetEnvironmentVariableW(L"BZ_TEST_NGX_SECOND_DEVICE", test, 2) == 1 && test[0] == L'1';
+    if (dual && sdk.enabled) return Fail("unset BZ_REAL_SL for the second device test");
+    const wchar_t* paths[] = { o.snippets.c_str() };
+    NVSDK_NGX_FeatureCommonInfo info{};
     if (!sdk.enabled)
     {
         const std::wstring corePath = FindCore();
@@ -816,8 +841,6 @@ int wmain(int argc, wchar_t** argv)
         const std::wstring data = std::wstring(local) + L"\\Banana-Zero\\nrhost";
         CreateDirectoryW((std::wstring(local) + L"\\Banana-Zero").c_str(), nullptr);
         CreateDirectoryW(data.c_str(), nullptr);
-        const wchar_t* paths[] = { o.snippets.c_str() };
-        static NVSDK_NGX_FeatureCommonInfo info = {};
         info.PathListInfo.Path = paths;
         info.PathListInfo.Length = 1;
         info.LoggingInfo.LoggingCallback = &OnNgxLog;
@@ -826,6 +849,14 @@ int wmain(int argc, wchar_t** argv)
         result = init(0x42414E41ull, data.c_str(), g.device, NVSDK_NGX_Version_API, &info);
         if (result != NVSDK_NGX_Result_Success)
             return Fail("core %s -> 0x%08X", callerLength ? "via BzTestNgxInit" : "Init_Ext", unsigned(result));
+        if (dual)
+        {
+            other = SecondDevice();
+            if (!other) return Fail("no second D3D12 device on this adapter");
+            result = init(0x42414E41ull, data.c_str(), other, NVSDK_NGX_Version_API, &info);
+            if (result != NVSDK_NGX_Result_Success) return Fail("second Init -> 0x%08X", unsigned(result));
+            Say("two distinct D3D12 devices initialized on one adapter");
+        }
         Say("core: %s, DLSS from %s", Utf8(corePath).c_str(), Utf8(o.snippets).c_str());
     }
 
@@ -1136,10 +1167,33 @@ int wmain(int argc, wchar_t** argv)
             ++failures;
         }
     }
+    unsigned otherState{};
+    if (other)
+    {
+        const int rc = Guarded(shutdown, other, &otherState);
+        other->Release();
+        Say("secondary Shutdown1 -> 0x%08X, output %u", unsigned(rc), otherState);
+        if (rc != int(NVSDK_NGX_Result_Success)) return Fail("secondary shutdown failed");
+    }
     unsigned remaining{};
     const int down = Guarded(shutdown, g.device, &remaining);
     Say("core Shutdown1 output: %u", remaining);
     sample("shutdown", total);
+    if (dual && !otherState && down == int(NVSDK_NGX_Result_FAIL_NotInitialized))
+    {
+        // The same adapter can lose both instances. Accept this result only
+        // if the plug-in recognized the loss before the main close.
+        FILE* log = _wfsopen((exeFolder + L"\\dlssnr.log").c_str(), L"rb", _SH_DENYNO);
+        if (!log) return Fail("cannot read adapter log during shutdown");
+        char line[2048];
+        bool detached = false;
+        while (std::fgets(line, sizeof line, log))
+            if (std::strstr(line, "another device shut down the shared NGX instance")) detached = true;
+        std::fclose(log);
+        if (!detached) return Fail("main Shutdown1 -> NotInitialized without shared shutdown detection");
+        Say("main Shutdown1 -> NotInitialized after verified shared shutdown");
+        return !failures && measured ? 0 : 1;
+    }
     Say("core Shutdown1 -> %s", down == kFaulted ? "faulted" : down == int(NVSDK_NGX_Result_Success) ? "ok" : "failed");
     return !failures && measured && down == int(NVSDK_NGX_Result_Success) ? 0 : 1;
 }

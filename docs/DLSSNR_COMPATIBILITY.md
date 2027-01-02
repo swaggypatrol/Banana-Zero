@@ -167,21 +167,29 @@ the reported value in the probe. Use a GPU profiler for physical residency and f
 
 ### Using the host's D3D12 core
 
-The Windows x64 SDK wrapper for `Shutdown1(device)` passes **two** arguments to the underlying
-`_nvngx.dll` export. The second is a pointer to a 32-bit output which the wrapper checks after
-the call. A direct caller must supply storage. The adapter forwards the caller's original pointer.
+For a non-null device, the Windows x64 SDK wrapper for `Shutdown1(device)` passes **two** arguments
+to the underlying `_nvngx.dll` export. The second is a pointer to a 32-bit output which the wrapper
+checks after the call. The adapter forwards the caller's pointer and provides scratch storage if
+it is null. For a null device the SDK uses the separate, no-argument `Shutdown` export when present.
+The adapter follows that dispatch. Directly passing a null device to the raw device export faulted
+in a separate test process on 621.47.
 This distinction matters even when NR is disabled. In a local test a one-argument declaration
 sometimes completed and sometimes faulted inside shutdown when the wrapper code changed.
 The corrected call completed with normal feature release and `DestroyParameters` still enabled.
 The test core verifies the exact output pointer, a nonzero write and both adjacent words.
 
-The plug-in holds a module reference while its NGX objects are alive. A host operation includes
+The plug-in holds a module reference while its NGX objects are alive. A failed initialization
+unwinds its parameter blocks and partially created pipelines before dropping that reference
+outside the recorder lock. A host operation includes
 restoring an FG parameter before shutdown can proceed. Private NGX calls exclude the host
 entry points the adapter observes. The adapter cannot synchronize operations it never sees.
 Scene reuse and disposal require a completed producer, a returned CPU borrow and, if borrowed,
 the current consumer stamp. A delayed compute-list test checks these conditions independently.
 
-Extended search paths have per-initialization storage until successful shutdown of the device.
+Each extended search path snapshot survives a nonzero shutdown output. A successful zero-output
+or global shutdown drains deferred snapshots. New initialization on a reused device pointer keeps
+its own storage. The output is opaque. Two successful initializations on the same device gave
+zero on the first shutdown in a local test.
 Only common-info layouts `0x12` through `0x15` are extended. The first successful NR creation
 gets one more capability query if the original block did not identify the stats owner. For a
 renamed model, both a callback in the loaded image and a recognized weight resource are required.
@@ -199,6 +207,13 @@ The 310.8 run switched the second pass on and off with default weights. The 310.
 switched FP8 to HT. Initial list tracking and feature creation account for the skipped frames.
 This checks these signed files on one driver. It does not establish a minimum driver or cover
 modified models, in-game streaming load, or the game's own frame-generation scheduling.
+
+Two more 310.9.16 runs used distinct D3D12 devices on the same 5090. With either initialization
+entry point, closing the secondary device unloaded the NR image. A fresh capability query returned
+`FAIL_NotInitialized`. The adapter then stopped NR for that process and discarded stale NGX pointers
+without releasing them through the closed runtime. The main device's subsequent shutdown also
+returned `FAIL_NotInitialized`. The game receives the original result. Closing an unrelated device
+leaves the main menu alone, including when the overlay has never opened.
 
 ## Lens alignment
 

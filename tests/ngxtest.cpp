@@ -363,6 +363,10 @@ int Early(const std::wstring& folder)
     Check(result == NVSDK_NGX_Result_Success && Is(core.Last(), "Shutdown1", device, &output[1], nullptr, nullptr) &&
               ourImage.Holds(core.Last().caller) && output[0] == 11 && output[1] == 0xabcd2027u && output[2] == 22,
           "raw Shutdown1(device, output) forwards the exact pointer and writes only its 32-bit word");
+    result = core.shutdown1(nullptr, &output[1]);
+    Check(result == NVSDK_NGX_Result_Success && Is(core.Last(), "Shutdown", nullptr, nullptr, nullptr, nullptr) &&
+              output[0] == 11 && !output[1] && output[2] == 22,
+          "Shutdown1(nullptr) uses global shutdown as the SDK does and clears the output");
 
     std::puts("A snippet with the same export names");
     const HMODULE snippet = LoadLibraryW((folder + kSnippet).c_str());

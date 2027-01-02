@@ -307,10 +307,13 @@ bool MenuIsOpen()
     return open;
 }
 
-void MenuBeforeCoreShutdown(ID3D12Device* device)
+void MenuBeforeCoreShutdown(ID3D12Device* device, bool otherDevice)
 {
     AcquireSRWLockExclusive(&g_lock);
-    if (device && device != OverlayDevice())
+    // Settings and the writer can exist before the first successful open.
+    // Prefer the overlay's own device, then the recorder's if known.
+    const auto overlay = OverlayDevice();
+    if (device && (overlay ? device != overlay : otherDevice))
     {
         ReleaseSRWLockExclusive(&g_lock);
         return; // e.g. a temporary NGX capabilities device

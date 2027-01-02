@@ -633,6 +633,14 @@ NR. Both timing series skip the first 32 frames. Run at constant settings when c
 For an engine that initializes NGX from a separate plug-in directory, see the two
 initialization variants in [the test caller](tests/ngx_caller.cpp).
 
+For a direct NGX test with two devices on one adapter, set `BZ_TEST_NGX_SECOND_DEVICE=1`
+in the test process environment and leave `BZ_REAL_SL` unset. The host initializes both devices,
+renders on the first, waits for its own work and closes the second device first. This requires
+a D3D12 device factory that can create a separate device. Some drivers shut down the shared NGX
+runtime on that first close. The test accepts `NotInitialized` on the main close only after a
+successful zero-output secondary close and confirmation in the plug-in log. See the
+[driver observations](docs/DLSSNR_COMPATIBILITY.md#using-the-hosts-d3d12-core).
+
 For Streamline integration checks, run each of `tests/replay_ui.py`, `tests/replay_late.py`,
 `tests/replay_adaptive.py`, `tests/replay_adaptive.py --cut` and `tests/replay_sky.py` from its own empty
 `validation-live`

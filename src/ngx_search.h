@@ -64,6 +64,7 @@ struct NgxPathStore
         wchar_t* strings{};
         const void* device{};
         Entry* next{};
+        bool deferred{};
         ~Entry() { delete[] strings; }
     };
     Entry* first{};
@@ -104,13 +105,21 @@ struct NgxPathStore
         ReleaseSRWLockExclusive(&lock);
     }
 
-    // After successful Shutdown1 (or global Shutdown), with Init calls drained.
-    void Close(const void* device)
+    // The SDK keeps its shared state on nonzero output. Keep the strings
+    // too, without assuming a count per Init. The final call may come from
+    // a different device. A new Init on a reused pointer gets its own entry.
+    void Close(const void* device, bool pending = false)
     {
         for (Entry** link = &first; *link;)
         {
             auto* item = *link;
-            if (device && item->device != device) { link = &item->next; continue; }
+            if (device && pending)
+            {
+                if (item->device == device) item->deferred = true;
+                link = &item->next;
+                continue;
+            }
+            if (device && item->device != device && !item->deferred) { link = &item->next; continue; }
             *link = item->next;
             delete item;
         }

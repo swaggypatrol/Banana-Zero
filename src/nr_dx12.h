@@ -50,6 +50,11 @@ NrFGToken NrBeforeFG(ID3D12GraphicsCommandList*, NVSDK_NGX_Parameter*);
 void NrAfterFG(NVSDK_NGX_Parameter*, NrFGToken, bool ok);
 void NrCollectRetiredFG();
 
+// During exclusive host shutdown, pause late callbacks for a different device
+// until we know whether the driver kept the shared NGX instance alive.
+bool NrPauseOtherDevice(ID3D12Device* device);
+HMODULE NrResumeOtherDevice(bool verify);
+
 // Release our features and parameter blocks before the host shuts down the matching device.
 // Transfer the module reference to the caller through the real Shutdown.
 HMODULE NrBeforeCoreShutdown(ID3D12Device* device = nullptr);

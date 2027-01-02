@@ -719,18 +719,27 @@ void OnShutdown(const char* name, NVSDK_NGX_Result result, const void* caller)
 
 NgxPathStore initPaths;
 
-template<class F, class... Args>
-NVSDK_NGX_Result ShutdownHost(const std::atomic<void*>& entry, ID3D12Device* device, const char* name,
-                              const void* caller, Args... args)
+NVSDK_NGX_Result ShutdownHost(ID3D12Device* device, unsigned* output, const void* caller)
 {
+    const char* name = device ? "Shutdown1" : "Shutdown";
     HMODULE owner{};
     const auto result = NgxLife::Session<true>([&] {
-        const auto real = reinterpret_cast<F>(entry.load(std::memory_order_acquire));
-        if (!real) return NVSDK_NGX_Result_FAIL_NotInitialized;
-        MenuBeforeCoreShutdown(device);
-        owner = NrBeforeCoreShutdown(device);
-        const auto rc = NgxInvoke<false>(name, [&] { return real(args...); });
-        if (NVSDK_NGX_SUCCEED(rc)) initPaths.Close(device);
+        // The x64 SDK uses the no-argument export for a null device.
+        // Passing nullptr to the raw device export can fault in the driver.
+        const auto one = reinterpret_cast<CoreShutdown1>(g_realShutdown1.load(std::memory_order_acquire));
+        const auto all = reinterpret_cast<CoreShutdown>(g_realShutdown.load(std::memory_order_acquire));
+        if (device ? !one : !all) return NVSDK_NGX_Result_FAIL_NotInitialized;
+        const bool other = NrPauseOtherDevice(device);
+        MenuBeforeCoreShutdown(device, other);
+        if (!other) owner = NrBeforeCoreShutdown(device);
+        unsigned local{};
+        auto* state = output ? output : &local;
+        const auto rc = NgxInvoke<false>(name, [&] { return device ? one(device, state) : all(); });
+        const bool ok = rc == NVSDK_NGX_Result_Success;
+        if (ok && !device) *state = 0;
+        if (other) owner = NrResumeOtherDevice(ok && *state == 0);
+        // A detached secondary shutdown also invalidated the primary.
+        if (ok) initPaths.Close(other && owner ? nullptr : device, *state != 0);
         return rc;
     });
     // Outside recorder/session locks and AFTER the last call into the core.
@@ -742,12 +751,12 @@ NVSDK_NGX_Result ShutdownHost(const std::atomic<void*>& entry, ID3D12Device* dev
 
 NVSDK_NGX_Result NVSDK_CONV HookShutdown1(ID3D12Device* device, unsigned* remaining)
 {
-    return ShutdownHost<CoreShutdown1>(g_realShutdown1, device, "Shutdown1", _ReturnAddress(), device, remaining);
+    return ShutdownHost(device, remaining, _ReturnAddress());
 }
 
 NVSDK_NGX_Result NVSDK_CONV HookShutdown()
 {
-    return ShutdownHost<CoreShutdown>(g_realShutdown, nullptr, "Shutdown", _ReturnAddress());
+    return ShutdownHost(nullptr, nullptr, _ReturnAddress());
 }
 
 // ---------------------------------------------------------------------------------------------------------------

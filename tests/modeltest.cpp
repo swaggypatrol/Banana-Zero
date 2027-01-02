@@ -158,6 +158,22 @@ void SearchTests()
     Check(second && store.first == second && !second->next &&
           matches(&second->search.info, {L"B:\\Caller", L"B:\\Local"}),
           "NGX search: closing a device preserves another device's Init");
+    store.Commit(store.Copy(s, &bad), true);
+    store.Close(&bad, true);
+    Check(store.first && store.first->next == second && second && second->deferred &&
+          matches(&second->search.info, {L"B:\\Caller", L"B:\\Local"}),
+          "NGX search: nonzero shutdown output retains both snapshots");
+    auto* reused = store.Copy(s, &bad);
+    store.Commit(reused, true);
+    store.Commit(store.Copy(s, &game), true);
+    store.Close(&game);
+    Check(reused && store.first == reused && !reused->next && !reused->deferred,
+          "NGX search: final shutdown drains deferred paths without draining a new Init");
+    store.Close(&bad, true);
+    store.Close(&bad);
+    Check(!store.first, "NGX search: final shutdown can also use the original device");
+    store.Commit(store.Copy(s, &game), true);
+    store.Close(&game, true);
     store.Close(nullptr);
     Check(!store.first && !NgxSearch::Supported(0x11) && !NgxSearch::Supported(0x16),
           "NGX search: global shutdown drains paths, no assumed future layout");

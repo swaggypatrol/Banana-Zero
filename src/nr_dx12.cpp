@@ -818,7 +818,6 @@ bool MakeBlocks(HMODULE core)
         if (rc != NVSDK_NGX_Result_Success || !block || block == g_nr.capability || block == g_nr.createParams)
         {
             Log("NR: no independent NGX parameter block (0x%08X)", unsigned(rc));
-            DropBlocks();
             return false;
         }
         *slot = block;
@@ -946,6 +945,36 @@ bool MakePipeline()
     return true;
 }
 
+template <typename Object> void Drop(Object** object)
+{
+    if (*object != nullptr)
+        (*object)->Release();
+    *object = nullptr;
+}
+
+HMODULE DetachCore()
+{
+    g_nr.ready = false;
+    g_nr.core = {};
+    g_nr.getCaps = nullptr;
+    g_nr.destroy = nullptr;
+    g_nr.modelOwner = nullptr;
+    return std::exchange(g_nr.coreOwner, nullptr);
+}
+
+// Also unwinds a partial Initialise. Leave the device, markers and freeze
+// copies alone: they may already be in use before the first NR attempt.
+HMODULE DropRuntime()
+{
+    DropBlocks();
+    Drop(&g_nr.pipeline);
+    Drop(&g_nr.statsPipeline);
+    Drop(&g_nr.warpPipeline);
+    Drop(&g_nr.rootSignature);
+    Drop(&g_nr.heap);
+    return DetachCore();
+}
+
 bool Initialise(ID3D12GraphicsCommandList* list)
 {
     if (g_nr.device == nullptr && FAILED(list->GetDevice(IID_PPV_ARGS(&g_nr.device))))
@@ -953,6 +982,8 @@ bool Initialise(ID3D12GraphicsCommandList* list)
         Log("NR: the command list has no device");
         return false;
     }
+    // PrivateCall, including rollback of a partially allocated block set,
+    // needs an owned core throughout initialization.
     const auto core = g_nr.coreOwner = NgxLife::Retain(NgxCoreModule());
     if (!core || core != NgxCoreModule())
     {
@@ -965,11 +996,7 @@ bool Initialise(ID3D12GraphicsCommandList* list)
     Log("NR driver registry: available=%d needsUpdate=%d minimum=%d.%d initKnown=%d init=0x%08X (advisory)",
         caps.available, caps.update, caps.major, caps.minor, int(caps.initKnown), caps.init);
 
-    if (!MakePipeline())
-    {
-        DropBlocks();
-        return false;
-    }
+    if (!MakePipeline()) return false;
     if (g_nr.coreGone.load(std::memory_order_acquire))
     {
         Log("NR: the core went away during initialisation");
@@ -1127,11 +1154,13 @@ bool Used(const Parked& p)
     return false;
 }
 
-void Unpark(Parked* p)
+bool Unpark(Parked* p)
 {
-    if (p->handle != nullptr)
+    bool released = false;
+    if (p->handle && g_nr.coreOwner)
     {
         const int result = PrivateCall("retired release", g_nr.core.release, p->handle);
+        released = result == NVSDK_NGX_Result_Success;
         Log("NR: released a retired feature -> 0x%08X %s", unsigned(result), ResultName(result));
     }
     for (ID3D12Resource* r : p->resources)
@@ -1140,6 +1169,7 @@ void Unpark(Parked* p)
             r->Release();
     }
     *p = {};
+    return released;
 }
 
 // Whether the GPU has finished `recording` (see the top): its marker, or a later recording's in the same word, has
@@ -3273,6 +3303,7 @@ LateObservation uiInfo;
 struct Evaluation
 {
     Frame frame;
+    HMODULE failedOwner{};
     NrBlock block = NrBlock::None;
     unsigned lateStage{};
     unsigned uiRole{};
@@ -3522,6 +3553,7 @@ Skip Evaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* params, cons
             *bound = true; // the calls below bind our own state, or the model's, on the list
             if (!Initialise(list))
             {
+                current.failedOwner = DropRuntime();
                 Off("initialisation failed, see above");
                 return kSkipOff;
             }
@@ -3691,7 +3723,9 @@ void NrBeforeHudless(const LateTag& tag)
         return;
     }
     if (!TryAcquireSRWLockExclusive(&g_lock)) return;
-    if (!uic.on && !pair.prepared && (late.deferred || !pair.eligible || !tag.numbered || pair.lastHud!=direct.serial || tag.frame!=pair.frame || tag.viewport!=pair.view))
+    if (g_nr.ready && !uic.on && !pair.prepared &&
+        (late.deferred || !pair.eligible || !tag.numbered || pair.lastHud!=direct.serial ||
+         tag.frame!=pair.frame || tag.viewport!=pair.view))
         LateRecord(tag);
     ReleaseSRWLockExclusive(&g_lock);
 }
@@ -3752,6 +3786,7 @@ void NrAfterEvaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* param
     else if (skip!=kSkipOtherSource)
         PublishStatus(current, source.feature, skip);
     ReleaseSRWLockExclusive(&g_lock);
+    if (current.failedOwner) FreeLibrary(current.failedOwner);
     if (skip != kSkipNone)
         CountSkip(skip, source, list, skip == kSkipState ? detail : nullptr);
 }
@@ -3788,21 +3823,13 @@ unsigned ReleaseEverything()
     CloseComparisons();
     AdaptiveClose();
     for (NVSDK_NGX_Handle* feature : { g_nr.handle, g_nr.otherPreset })
-    {
-        if (feature != nullptr)
-        {
-            PrivateCall("NR release", g_nr.core.release, feature);
+        if (feature && g_nr.coreOwner &&
+            PrivateCall("NR release", g_nr.core.release, feature) == NVSDK_NGX_Result_Success)
             ++released;
-        }
-    }
     g_nr.handle = g_nr.otherPreset = nullptr;
     FreezeRelease(); // parks its copies, released with the rest just below
     for (Parked& p : g_nr.parked)
-    {
-        if (p.handle != nullptr)
-            ++released;
-        Unpark(&p);
-    }
+        released += Unpark(&p);
     g_nr.parked.clear();
     Texture* const textures[] = { &g_nr.proxy, &g_nr.modelOutput, &g_nr.depthClone, &g_nr.motionClone, &g_nr.preview,
                                   &g_nr.scene, &g_nr.dilated,     &g_nr.mask,       &late.colour, &late.depth, &late.motion,
@@ -3854,12 +3881,6 @@ void ReleaseBuffers()
     }
 }
 
-template <typename Object> void Drop(Object** object)
-{
-    if (*object != nullptr)
-        (*object)->Release();
-    *object = nullptr;
-}
 } // namespace
 
 // Called after Shutdown and by the existing report worker. Never wait for a
@@ -3876,6 +3897,40 @@ void NrCollectRetiredFG()
     ReleaseSRWLockExclusive(&g_lock);
 }
 
+bool NrPauseOtherDevice(ID3D12Device* device)
+{
+    AcquireSRWLockExclusive(&g_lock);
+    const bool other = device && g_nr.device && device != g_nr.device;
+    if (other) g_nr.ready = false;
+    ReleaseSRWLockExclusive(&g_lock);
+    return other;
+}
+
+HMODULE NrResumeOtherDevice(bool verify)
+{
+    AcquireSRWLockExclusive(&g_lock);
+    HMODULE owner{};
+    if (verify && g_nr.coreOwner && g_nr.getCaps)
+    {
+        // 621.47 can close the shared runtime even for a different device
+        // on the same adapter. Never touch the old blocks to find this out.
+        NVSDK_NGX_Parameter* fresh{};
+        const auto rc = PrivateCall("NR check after shutdown", g_nr.getCaps, &fresh);
+        if (rc == NVSDK_NGX_Result_FAIL_NotInitialized)
+        {
+            Off("another device shut down the shared NGX instance");
+            g_nr.evalParams = g_nr.createParams = g_nr.capability = nullptr;
+            owner = DetachCore(); // keep the main device's GPU resources until its own shutdown
+        }
+        else if (rc == NVSDK_NGX_Result_Success &&
+                 NrFreshCaps(fresh, g_nr.capability, g_nr.createParams, g_nr.evalParams))
+            PrivateCall("NR destroy check", g_nr.destroy, fresh);
+    }
+    g_nr.ready = g_nr.coreOwner != nullptr;
+    ReleaseSRWLockExclusive(&g_lock);
+    return owner;
+}
+
 HMODULE NrBeforeCoreShutdown(ID3D12Device* device)
 {
     AcquireSRWLockExclusive(&g_lock);
@@ -3889,22 +3944,11 @@ HMODULE NrBeforeCoreShutdown(ID3D12Device* device)
         Off("the game shut the NGX core down");
     // A freeze while bypassed can own copies and markers before the first model evaluation.
     const unsigned released = ReleaseEverything();
-    DropBlocks();
     Log("NR: host core closing, %u private feature(s) released", released);
     ReleaseBuffers();
     Drop(&g_nr.queries);
-    Drop(&g_nr.pipeline);
-    Drop(&g_nr.statsPipeline);
-    Drop(&g_nr.warpPipeline);
-    Drop(&g_nr.rootSignature);
-    Drop(&g_nr.heap);
+    const auto owner = DropRuntime();
     Drop(&g_nr.device);
-    g_nr.ready = false;
-    g_nr.core = {};
-    g_nr.getCaps = nullptr;
-    g_nr.destroy = nullptr;
-    g_nr.modelOwner = nullptr;
-    const auto owner = std::exchange(g_nr.coreOwner, nullptr);
     ReleaseSRWLockExclusive(&g_lock);
     return owner;
 }
