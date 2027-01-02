@@ -27,7 +27,7 @@ Banana-Zero runs NVIDIA’s **DLSS Neural Rendering (NR)** inside DirectX 12 gam
 
 ## What fits in one DLL
 
-The **v1.0.2** ZIP is about **570 KiB** including the offline guide, reference data and licences. Only the **864 KiB** `dxgi.dll` goes into the game. [Removing the plug-in](GUIDE.md#upgrading-and-removing-banana-zero) leaves your settings and logs available.
+The **v1.0.3 HDR hotfix** restores brightness to washed-out fire and skies while keeping fine NR detail in bright areas. It also reduces patchy highlights during sudden exposure changes. Replace only `dxgi.dll` and keep your settings. The ZIP includes the offline guide, reference data and licences. [Removing the plug-in](GUIDE.md#upgrading-and-removing-banana-zero) leaves your settings and logs available.
 
 | Feature | How it works |
 | --- | --- |

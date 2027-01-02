@@ -14,7 +14,7 @@ presets, aim at a detailed view and let **Auto calibrate** lock the model size. 
 emphasizes fine contrast, enable **Pass 2** and start with **Texture 1.00** and **Lighting 0.00**.
 [How calibration works](docs/NR_BUDGET.md)
 
-**Upgrading to v1.0.2** · Close the game and replace Banana-Zero's `dxgi.dll`.
+**Upgrading to v1.0.3** · Close the game and replace Banana-Zero's `dxgi.dll`.
 Keep `dlssnr.ini` and all NVIDIA files, including the required `nvngx_dlssnr.dll`. You can remove
 the old `banana.nvngx.dll` bridge once you switch. Earlier packages such as v1.0.1 still require
 both Banana-Zero DLLs from their own ZIP.
@@ -525,6 +525,7 @@ file next to the game (that one is not picked up then, and the menu's next save 
 
 | Version | What changed |
 |---|---|
+| v1.0.3 | DX12 HDR hotfix. Highlights track the game's current brightness while retaining NR texture above 406 nits. Reduces patchy flashes when looking from a dark area into a bright sky. Existing settings still work. |
 | v1.0.2 | One DX12 plug-in, `dxgi.dll`. Uses the game's initialized NGX runtime, preserves model search paths on split installs and fixes a shutdown fault. If another device closes the shared runtime, NR stops for the rest of that process. See [compatibility and test results](docs/DLSSNR_COMPATIBILITY.md#using-the-hosts-d3d12-core). |
 | v1.0.1 | Smaller DX12 DLLs, fewer startup resources and locale-independent INI formatting. The log reader gained support for automatic HDR input. This release used a matching pair of plug-in DLLs. |
 | v1.0.0 | Optional GPU time budget and one-time scene calibration. Pass 2 gains independent sizes, automatic model selection and separate Texture and Lighting controls. Bright sky recovery is independent of the ground exposure fit. |
