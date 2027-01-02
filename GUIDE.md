@@ -73,9 +73,15 @@ See [Checking a different game](#checking-a-different-game).
 3. Back up any existing `dxgi.dll` in that game folder first. ReShade and OptiScaler may use the same
    filename. Banana-Zero does not chain to another DXGI plug-in. Leave Windows system files alone.
 4. Copy Banana-Zero's `dxgi.dll` beside the executable. Place your unmodified `nvngx_dlssnr.dll`
-   in the same folder if it is missing. Preserve all other NVIDIA files.
+   in the same folder if it is missing. One model copy is enough. Leave the game's other NVIDIA files
+   in place, even if they are in separate engine plug-in folders.
 5. Start the game with DLSS on. A small **green square** in the bottom-right corner for a few seconds means NR is
    running. That is the power LED. Enjoy the power LED.
+
+On supported DX12 NGX initialization paths, Banana-Zero checks beside the executable and then beside
+`dxgi.dll`. It keeps the game's listed folders and the calling plug-in's folder ahead of the local
+fallback. Check `NR search` in `dlssnr.log` for the directories and `NR: model` for the actual file
+NGX selected. A game that initialized NGX before Banana-Zero loaded can miss this step.
 
 **Optional HDR10 example** · Only use this with HDR10 output and the 310.9.16.0 model. Back up your
 `dlssnr.ini` first. Copy `dlssnr.hdr10.example.ini` to `dlssnr.ini` to try HT, one pass, adaptive lighting,
@@ -599,6 +605,24 @@ withdraws exposure for the middle 32 frames. Check `NR inputs` in `dlssnr.log` f
 | `build\Release\nrprobe.exe --tuning` | the same | Also measures what the model does with its knobs: that each one acts when written every frame, the model's own defaults and clamps, which motion-vector scale it wants, whether motion vectors dilated by depth help it along moving edges and thin bars, whether a control mask sets it per pixel, and, given Witcher 3 frame dumps (`DumpEvery`), how each setting moves the colours |
 | `python tools\nrloop.py identity` (also `bright`, `night`, `frames`) | RTX 50, the model and a DLSS DLL (`python tools\nrloop.py prepare --model <path> --dlss <path>` copies them into `build\Release`), Python with numpy | Runs `build\Release\nrhost.exe`, a game with no window: DLSS Super Resolution at DLAA through the driver's NGX runtime, `dxgi.dll`'s NR pass after it with the real model, and a second DLSS feature on the same input that NR does not follow, so every frame comes out with NR and without. `identity`: NR off and DetailStrength 0 leave DLSS's picture bit for bit. The other commands compare the legacy v0.3 white balance settings. Pure NR+ ignores GlobalColour and omits the white balance R/G log field. Use `tools/bzstats.py` for current exposure and sky statistics. The pixel measurements run on synthetic scenes or on frames from `tools\q2capture.py` (Quake II RTX's demo, path traced, in HDR; it needs the display in Windows' HDR mode). One run at a time: each writes `dlssnr.ini` beside `nrhost.exe` |
 | `build\Release\nrprobe.exe --subrects` | the same | Runs the model on smaller pictures inside a feature made for the full one, as Model input size does: that the result matches a feature made at the smaller size, that nothing outside the smaller picture is written, how long each size takes, and which motion-vector scale it wants then |
+
+To check model changes and shutdown, run `nrhost.exe` from a separate test directory with
+`dxgi.dll`, your own NR model and a `snippets` directory containing the SR DLL. Each run
+overwrites the test directory's `dlssnr.ini`. For example, with a linear HDR PFM and a
+dual-preset model, run
+
+```powershell
+.\nrhost.exe --out frames --frames 320 --memory --set Preset=2 --at 80:SecondPass=1 --at 160:SecondPass=0 --at 240:Preset=1 scene.pfm
+```
+
+Use `--set` for the initial state. Supply subsequent frame numbers in ascending order, starting
+at 1. Multiple changes at the same frame share one file replacement. The test pauses briefly for
+the settings worker, so exclude those pauses from performance measurements. Check `dlssnr.log`
+for the actual presets, second-pass totals, successful NR frames and private feature releases.
+The host can finish successfully with NR bypassed. Memory samples report process-local GPU usage,
+the adapter budget and private CPU bytes. They include the test host and driver allocations.
+For an engine that initializes NGX from a separate plug-in directory, see the two
+initialization variants in [the test caller](tests/ngx_caller.cpp).
 
 For Streamline integration checks, run each of `tests/replay_ui.py`, `tests/replay_late.py`,
 `tests/replay_adaptive.py`, `tests/replay_adaptive.py --cut` and `tests/replay_sky.py` from its own empty

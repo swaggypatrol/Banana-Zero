@@ -100,6 +100,6 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
 
     if (!ForwardExports())
         return FALSE;
-    NgxHookStart();
+    NgxHookStart(module);
     return TRUE;
 }

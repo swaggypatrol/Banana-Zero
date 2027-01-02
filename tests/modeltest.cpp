@@ -1,5 +1,7 @@
 // No GPU/model execution: parameter types, retained defaults, version profiles and feature rebuild decisions.
 #include <cstdio>
+#include <cwchar>
+#include <initializer_list>
 #include <string>
 #include <unordered_map>
 
@@ -10,6 +12,7 @@
 #include "ui_pixels.h"
 #include "nr_runtime.h"
 #include "nvsdk_ngx_params.h"
+#include "ngx_search.h"
 
 namespace
 {
@@ -71,6 +74,64 @@ NVSDK_NGX_Result __cdecl FakeStats(NVSDK_NGX_Parameter* p)
     p->Set(NVSDK_NGX_Parameter_OptLevel, 40u);
     p->Set(NVSDK_NGX_Parameter_IsDevSnippetBranch, 0u);
     return NVSDK_NGX_Result_Success;
+}
+
+void NVSDK_CONV SearchLog(const char*, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature) {}
+
+void SearchTests()
+{
+    using Info = NVSDK_NGX_FeatureCommonInfo;
+    constexpr unsigned api = NVSDK_NGX_Version_API;
+    const wchar_t* const paths[] = { L"D:\\Game\\DLSS", L"D:\\Game\\SL" };
+    const auto matches = [](const Info* info, std::initializer_list<const wchar_t*> expected) {
+        if (!info || !info->PathListInfo.Path || info->PathListInfo.Length != expected.size()) return false;
+        unsigned i = 0;
+        for (const auto* path : expected)
+        {
+            const auto* value = info->PathListInfo.Path[i++];
+            if (!value || std::wcscmp(value, path)) return false;
+        }
+        return true;
+    };
+    Info game{};
+    game.PathListInfo = { paths, 2 };
+    game.InternalData = reinterpret_cast<NVSDK_NGX_FeatureCommonInfo_Internal*>(&game);
+    game.LoggingInfo = { &SearchLog, NVSDK_NGX_LOGGING_LEVEL_VERBOSE, true };
+    NgxSearch s{};
+    for (unsigned version : { 0x14u, 0x15u })
+    {
+        const auto* r = s.Extend(&game, version, L"D:\\Game\\Bin", L"D:\\Game\\NR");
+        Check(r != &game && matches(r, { paths[0], paths[1], L"D:\\Game\\Bin", L"D:\\Game\\NR" }) &&
+              r->InternalData == game.InternalData && r->LoggingInfo.LoggingCallback == &SearchLog &&
+              r->LoggingInfo.MinimumLoggingLevel == NVSDK_NGX_LOGGING_LEVEL_VERBOSE &&
+              r->LoggingInfo.DisableOtherLoggingSinks, "NGX search: keep host paths first, internal data and logging");
+    }
+    const auto* legacy = s.Extend(&game, 0x13, nullptr, L"D:\\Game\\NR");
+    Check(matches(legacy, { paths[0], paths[1], L"D:\\Game\\NR" }) && legacy->InternalData == game.InternalData &&
+          !legacy->LoggingInfo.LoggingCallback && !legacy->LoggingInfo.DisableOtherLoggingSinks &&
+          legacy->LoggingInfo.MinimumLoggingLevel == NVSDK_NGX_LOGGING_LEVEL_OFF,
+          "NGX search: 0x13 ends at InternalData, no stale logger");
+    Check(s.Extend(&game, api, L"d:\\GAME\\dlss\\", L"d:\\game\\sl") == &game &&
+          s.Extend(&game, api, L"", nullptr) == &game && !s.Extend(nullptr, api, nullptr, L""),
+          "NGX search: duplicate or missing folders pass through");
+    Check(matches(s.Extend(nullptr, api, L"D:\\Game", L"d:\\GAME\\"), { L"D:\\Game" }) &&
+          matches(s.Extend(nullptr, api, L"", L"D:\\NR"), { L"D:\\NR" }),
+          "NGX search: null host, append only distinct nonempty folders");
+    Check(s.Extend(&game, api + 1, nullptr, L"D:\\NR") == &game &&
+          game.PathListInfo.Path == paths && matches(&game, { L"D:\\Game\\DLSS", L"D:\\Game\\SL" }) &&
+          game.LoggingInfo.LoggingCallback == &SearchLog, "NGX search: future ABI passes through, original untouched");
+    Info bad{};
+    bad.PathListInfo = { nullptr, 1 };
+    Check(s.Extend(&bad, api, nullptr, L"D:\\NR") == &bad, "NGX search: missing host array passes through");
+    const wchar_t* full[65];
+    for (auto& path : full) path = paths[0];
+    bad.PathListInfo = { full, 65 };
+    Check(s.Extend(&bad, api, nullptr, L"D:\\NR") == &bad, "NGX search: oversized host array passes through");
+    bad.PathListInfo.Length = 64;
+    const auto* limit = s.Extend(&bad, api, L"D:\\Game", L"D:\\NR");
+    Check(limit && limit->PathListInfo.Length == 66 && limit->PathListInfo.Path &&
+          !std::wcscmp(limit->PathListInfo.Path[64], L"D:\\Game") &&
+          !std::wcscmp(limit->PathListInfo.Path[65], L"D:\\NR"), "NGX search: room for both folders at the limit");
 }
 
 void RuntimeTests()
@@ -442,6 +503,7 @@ void BudgetTests()
 
 int wmain(int argc, wchar_t** argv)
 {
+    SearchTests();
     RuntimeTests();
     BudgetTests();
     FocusTests();

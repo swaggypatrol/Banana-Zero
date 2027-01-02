@@ -1,7 +1,7 @@
 // Interception of the game's DLSS calls. The interface is in ngx_hook.h.
 //
 // When the driver's NGX core (_nvngx.dll) loads, the loader tells us before LoadLibrary returns to whoever loaded it.
-// We then point five entries of the core's export table at small trampolines of ours, so every GetProcAddress for
+// We then point selected entries of the core's export table at small trampolines of ours, so every GetProcAddress for
 // those names from then on -- the game's NGX library, Streamline's -- gets our function, which calls the core's own.
 // No code byte of the core changes. CreateFeature, EvaluateFeature and ReleaseFeature count and log; since M2, a
 // successful SR/RR evaluation is also followed by the Neural Rendering pass on the same command list (nr_dx12.cpp),
@@ -21,6 +21,7 @@
 #include "menu.h"
 #include "nr_dx12.h"
 #include "nvsdk_ngx.h"
+#include "ngx_search.h"
 #include "nr_ngx_inputs.h"
 #include "late_tags.h"
 #include "late_pair.h"
@@ -726,7 +727,71 @@ struct Intercepted
     const char* name;
     void* hook;
     std::atomic<void*>* real;
+    bool optional = false;
 };
+
+// Resolve once, before registering the loader callback. Only check two exact
+// filenames. NGX itself still owns model loading, version selection and trust.
+wchar_t g_modelFolder[MAX_PATH]{};
+std::atomic<void*> g_realInitExt{}, g_realInitProject{};
+
+bool LocalModel(HMODULE module)
+{
+    constexpr wchar_t name[] = L"nvngx_dlssnr.dll";
+    wchar_t path[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(module, path, MAX_PATH);
+    auto* slash = n && n < MAX_PATH ? wcsrchr(path, L'\\') : nullptr;
+    if (!slash || size_t(slash + 1 - path) + std::size(name) > MAX_PATH) return false;
+    wmemcpy(slash + 1, name, std::size(name));
+    const DWORD attrs = GetFileAttributesW(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return false;
+    slash[1] = 0;
+    wcscpy_s(g_modelFolder, path);
+    return true;
+}
+
+struct InitPaths
+{
+    NgxSearch search;
+    wchar_t caller[MAX_PATH]{};
+
+    const NVSDK_NGX_FeatureCommonInfo* Get(const void* from, int version, const NVSDK_NGX_FeatureCommonInfo* input)
+    {
+        HMODULE module = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               static_cast<LPCWSTR>(from), &module))
+        {
+            const DWORD n = GetModuleFileNameW(module, caller, MAX_PATH);
+            auto* slash = n && n < MAX_PATH ? wcsrchr(caller, L'\\') : nullptr;
+            if (slash) slash[1] = 0;
+            else caller[0] = 0;
+        }
+        const auto* result = search.Extend(input, unsigned(version), caller, g_modelFolder);
+        Log("NR search: SDK 0x%X, caller %ls, local %ls, %s", unsigned(version), caller, g_modelFolder,
+            result == input ? "unchanged" : "extended");
+        return result;
+    }
+};
+
+// Driver ABI: SDK version precedes the common info on both exports.
+NVSDK_NGX_Result NVSDK_CONV HookInitExt(unsigned long long app, const wchar_t* data, ID3D12Device* device,
+                                        int version, const NVSDK_NGX_FeatureCommonInfo* info)
+{
+    const auto init = reinterpret_cast<decltype(&HookInitExt)>(g_realInitExt.load(std::memory_order_acquire));
+    if (!init) return NVSDK_NGX_Result_FAIL_NotInitialized;
+    InitPaths paths;
+    return init(app, data, device, version, paths.Get(_ReturnAddress(), version, info));
+}
+
+NVSDK_NGX_Result NVSDK_CONV HookInitProject(const char* project, int engine, const char* engineVersion,
+                                            const wchar_t* data, ID3D12Device* device, int version,
+                                            const NVSDK_NGX_FeatureCommonInfo* info)
+{
+    const auto init = reinterpret_cast<decltype(&HookInitProject)>(g_realInitProject.load(std::memory_order_acquire));
+    if (!init) return NVSDK_NGX_Result_FAIL_NotInitialized;
+    InitPaths paths;
+    return init(project, engine, engineVersion, data, device, version, paths.Get(_ReturnAddress(), version, info));
+}
 
 // The same graphics adapter handles only Streamline's public render notifications.
 // Always forward the call and result unmodified. No SDK objects survive a notification.
@@ -1006,6 +1071,8 @@ const Intercepted kIntercepted[] = {
     { "NVSDK_NGX_D3D12_ReleaseFeature", reinterpret_cast<void*>(&HookReleaseFeature), &g_realRelease },
     { "NVSDK_NGX_D3D12_Shutdown1", reinterpret_cast<void*>(&HookShutdown1), &g_realShutdown1 },
     { "NVSDK_NGX_D3D12_Shutdown", reinterpret_cast<void*>(&HookShutdown), &g_realShutdown },
+    { "NVSDK_NGX_D3D12_Init_Ext", reinterpret_cast<void*>(&HookInitExt), &g_realInitExt, true },
+    { "NVSDK_NGX_D3D12_Init_ProjectID", reinterpret_cast<void*>(&HookInitProject), &g_realInitProject, true },
 };
 constexpr size_t kInterceptedCount = std::size(kIntercepted);
 
@@ -1072,14 +1139,16 @@ bool WriteEntry(DWORD* entry, DWORD value)
     return true;
 }
 
-// Points the five entries of the core at us. All or nothing: if any step fails the core is left as it was and the
+// Points the selected entries of the core at us. All or nothing: if any step fails the core is left as it was and the
 // game runs without interception. Runs under the loader lock (from the notification or DllMain): only memory calls
 // and the log.
 const BYTE* g_slImage = nullptr;
 void PatchCore(BYTE* base, const char* path, bool slGraphics = false)
 {
-    const auto* entriesToFollow = slGraphics ? kSlGraphics : kIntercepted;
-    const auto count = slGraphics ? std::size(kSlGraphics) : kInterceptedCount;
+    const auto* candidates = slGraphics ? kSlGraphics : kIntercepted;
+    const auto total = slGraphics ? std::size(kSlGraphics) : kInterceptedCount;
+    Intercepted entriesToFollow[kInterceptedCount];
+    size_t count = 0;
     const BYTE*& image = slGraphics ? g_slImage : g_patchedCore;
     AcquireSRWLockExclusive(&g_patchLock);
     if (image == base)
@@ -1112,15 +1181,23 @@ void PatchCore(BYTE* base, const char* path, bool slGraphics = false)
             problem = "it has no export table";
     }
     const SIZE_T imageSize = problem == nullptr ? nt->OptionalHeader.SizeOfImage : 0;
-    for (size_t i = 0; i < count && problem == nullptr; ++i)
+    for (size_t i = 0; i < total && problem == nullptr; ++i)
     {
+        const auto& candidate = candidates[i];
+        if (candidate.optional && !g_modelFolder[0]) continue;
         const auto* exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + directory->VirtualAddress);
-        entries[i] = FindExport(base, exports, entriesToFollow[i].name);
-        original[i] = entries[i] != nullptr ? *entries[i] : 0;
-        if (entries[i] == nullptr || original[i] == 0)
-            problem = "an export is missing";
-        else if (original[i] >= directory->VirtualAddress && original[i] < directory->VirtualAddress + directory->Size)
-            problem = "an export is forwarded to another DLL";
+        auto* entry = FindExport(base, exports, candidate.name);
+        const DWORD offset = entry ? *entry : 0;
+        const bool forwarded = offset >= directory->VirtualAddress && offset < directory->VirtualAddress + directory->Size;
+        if (!offset || forwarded)
+        {
+            if (!candidate.optional)
+                problem = forwarded ? "an export is forwarded to another DLL" : "an export is missing";
+            continue;
+        }
+        entries[count] = entry;
+        original[count] = offset;
+        entriesToFollow[count++] = candidate;
     }
 
     BYTE* trampolines = problem == nullptr ? AllocateNear(base, imageSize) : nullptr;
@@ -1186,9 +1263,7 @@ void PatchCore(BYTE* base, const char* path, bool slGraphics = false)
         Log("Late NR: observing public Streamline calls. Already-resolved imports may bypass this path.");
         return;
     }
-    Log("patched _nvngx.dll at %p: its CreateFeature, EvaluateFeature, ReleaseFeature, Shutdown1 and Shutdown now lead "
-        "here",
-        base);
+    Log("patched _nvngx.dll at %p: %zu entries", base, count);
 }
 
 // The core is being unloaded: nothing of it may be called any more.
@@ -1261,8 +1336,9 @@ VOID CALLBACK OnDllNotification(ULONG reason, const LdrNotification* data, PVOID
 bool g_started = false;
 } // namespace
 
-bool NgxHookStart()
+bool NgxHookStart(HMODULE plugin)
 {
+    if (!LocalModel(nullptr)) LocalModel(plugin);
     const auto registerNotification = reinterpret_cast<LdrRegister>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification")));
     void* cookie = nullptr;
