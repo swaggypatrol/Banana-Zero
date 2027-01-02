@@ -1196,6 +1196,8 @@ void OverlayClose()
         g.state = "closed";
 }
 
+ID3D12Device* OverlayDevice() { return g.device; }
+
 void OverlayRelease()
 {
     g.open.store(false, std::memory_order_release);

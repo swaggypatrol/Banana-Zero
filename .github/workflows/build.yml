@@ -1,8 +1,7 @@
 # Builds Banana-Zero on a GitHub-hosted Windows machine from the commit that was pushed, runs the tests that need no
-# NVIDIA GPU, and keeps both DLLs as an artifact named after their build stamp. This is the automated build that code
-# signing will take its binaries from (docs/CODE_SIGNING_POLICY.md). Releases are still built and tested on a PC
-# (README, "Releasing") until signing is set up; then the release package will be made from this build's artifact,
-# after the GPU tests have run on it on a PC.
+# NVIDIA GPU, and keeps dxgi.dll as an artifact named after its build stamp. The release process in GUIDE.md
+# still uses a PC build. The proposed signing process in docs/CODE_SIGNING_POLICY.md uses this artifact
+# after the same binary passes the GPU tests on a PC.
 name: build
 
 on:
@@ -31,13 +30,15 @@ jobs:
           msbuild dlssnr.sln -p:Configuration=Release -p:Platform=x64 -m -v:minimal -nologo
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $stamp = (git describe --always --dirty --abbrev=7).Trim()
-          foreach ($dll in 'dxgi.dll', 'banana.nvngx.dll') {
-            $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("build\Release\$dll"))
-            if (-not $text.Contains($stamp)) { Write-Error "$dll does not carry the build stamp $stamp"; exit 1 }
-            $hash = (Get-FileHash "build\Release\$dll").Hash.ToLower()
-            "$dll $((Get-Item build\Release\$dll).Length) bytes, sha256 $hash, stamp $stamp" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-          }
+          $dll = Get-Item build\Release\dxgi.dll
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($dll.FullName))
+          if (-not $text.Contains($stamp)) { throw "dxgi.dll does not carry the build stamp $stamp" }
+          $hash = (Get-FileHash -LiteralPath $dll.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "dxgi.dll $($dll.Length) bytes, sha256 $hash, stamp $stamp" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           "STAMP=$stamp" | Out-File -Append $env:GITHUB_ENV
+
+      - name: Verify the single-DLL package contract
+        run: python tests/test_package_release.py
 
       # No NVIDIA GPU here: menutest and ngxtest need none. dxgitest and shadertest want a D3D12 device, which this
       # machine has only in software (WARP), so their results are shown but do not fail the build; on the PC they
@@ -66,9 +67,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Banana-Zero-${{ env.STAMP }}
-          path: |
-            build/Release/dxgi.dll
-            build/Release/banana.nvngx.dll
+          path: build/Release/dxgi.dll
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4

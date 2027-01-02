@@ -4,7 +4,7 @@
 using FocusPhase = NrBudget::Phase;
 struct FocusPool
 {
-    void* handles[3]{}; // P1, P2 matching P1, optional alternate P2
+    NVSDK_NGX_Handle* handles[3]{}; // P1, P2 matching P1, optional alternate P2
     Texture frozen{},depth{},motion{},mask{},proxy{},first{},next{},bands{},resized{};
     unsigned preset{};
     uint64_t used{};
@@ -89,7 +89,7 @@ FocusPhase PrepareFocus(ID3D12GraphicsCommandList* l,const Frame& f,const Settin
     auto& r=focus;
     auto& a=r.pool;
     const auto d=depth->GetDesc();
-    if(!g_nr.ownBlocks || !g_nr.queries || !f.motionWidth || !f.motionHeight ||
+    if(!g_nr.queries || !f.motionWidth || !f.motionHeight ||
        d.SampleDesc.Count!=1 || d.DepthOrArraySize!=1) return FocusPhase::Failed;
     const auto format=DepthView(d.Format,g_nr.typedDepth);
     if(format==DXGI_FORMAT_UNKNOWN) return FocusPhase::Failed;
@@ -140,9 +140,9 @@ FocusPhase PrepareFocus(ID3D12GraphicsCommandList* l,const Frame& f,const Settin
     {
         if(i==2) cfg.preset={true,3u-g_nr.budget.profile.testedPreset};
         ModelFillCreate(g_nr.createParams,f.width,f.height,cfg);
-        void* h{};
+        NVSDK_NGX_Handle* h{};
         ++g_nr.creates;
-        const int rc=g_nr.bridge.create(l,kFeatureNR,g_nr.createParams,&h);
+        const int rc=PrivateCall("focus create", g_nr.core.create, l,kFeatureNR,g_nr.createParams,&h);
         g_bound={};
         if(rc!=NVSDK_NGX_Result_Success || !h || h==g_nr.handle || h==g_nr.otherPreset ||
            h==second.handle || h==second.other || h==a.handles[0] || h==a.handles[1])
@@ -385,7 +385,7 @@ void FocusReplay(ID3D12GraphicsCommandList* l,unsigned base)
         p->Set("DLSSNR.Color",i?(split?resized.resource:first.resource):proxy.resource);
         p->Set("DLSSNR.Output",result);
         ModelFillTunables(p,g_nr.model,i?r.next:r.first,r.sky);
-        const int rc=g_nr.bridge.evaluate(l,a.handles[i && other?2:i],p,nullptr);
+        const int rc=PrivateCall("focus evaluate", g_nr.core.evaluate, l,a.handles[i && other?2:i],p,nullptr);
         g_bound={};
         if(rc!=NVSDK_NGX_Result_Success) {
             Log("NR focus: independent %ux%u P%u failed 0x%08X",size.w,size.h,i+1,unsigned(rc));

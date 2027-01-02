@@ -2,8 +2,8 @@
 
 // The Neural Rendering pass: after the game's own DLSS evaluation
 // succeeded, on the same command list, run NVIDIA's NR model over the DLSS output and write the result back into it.
-// Everything is lazy: the first call that carries the three textures loads the bridge and the model, initialises
-// the model and creates the feature; any failure turns NR off for this process and the game runs on as before.
+// The first call with usable textures creates private NR features on the game's initialized NGX core.
+// A missing feature leaves the game running with its own rendering.
 
 #include <windows.h>
 
@@ -39,14 +39,25 @@ void NrAfterEvaluate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* param
 // A DLSS handle was released: if NR followed it, the next SR/RR handle takes over.
 void NrSourceReleased(unsigned id);
 // A nonempty token borrows one prepared clean frame strictly for the duration of a DLSS-G evaluation.
-struct NrFGToken { ID3D12Resource* original{}; unsigned slot{}; uint64_t serial{}; };
+struct NrFGToken
+{
+    ID3D12Resource* original{};
+    unsigned slot{};
+    uint64_t serial{};
+    ID3D12GraphicsCommandList2* completion{};
+};
 NrFGToken NrBeforeFG(ID3D12GraphicsCommandList*, NVSDK_NGX_Parameter*);
-void NrAfterFG(ID3D12GraphicsCommandList*, NVSDK_NGX_Parameter*, NrFGToken, bool ok);
+void NrAfterFG(NVSDK_NGX_Parameter*, NrFGToken, bool ok);
+void NrCollectRetiredFG();
 
-// The game is shutting the core down (Shutdown or Shutdown1), before the core does: releases the model's features and
-// our GPU objects and calls the model's own Shutdown1, while the core, NvAPI and the device are all still there. Left
-// to its DLL_PROCESS_DETACH, the model's clean-up faults inside NvAPI. NR stays off afterwards.
-void NrBeforeCoreShutdown();
+// During exclusive host shutdown, pause late callbacks for a different device
+// until we know whether the driver kept the shared NGX instance alive.
+bool NrPauseOtherDevice(ID3D12Device* device);
+HMODULE NrResumeOtherDevice(bool verify);
+
+// Release our features and parameter blocks before the host shuts down the matching device.
+// Transfer the module reference to the caller through the real Shutdown.
+HMODULE NrBeforeCoreShutdown(ID3D12Device* device = nullptr);
 
 // The core is unloading. Our parameter blocks and the model's feature go with it; NR stays off afterwards.
 void NrCoreGone();
@@ -71,7 +82,7 @@ struct NrStatusState
     bool attempted;        // an SR/RR evaluation with textures has reached the pass
     bool off;              // NR is off for the rest of the process: `offReason` says why
     const char* offReason;
-    bool ready;            // the bridge and the model are initialised
+    bool ready;            // private NGX parameter blocks and the pipeline are ready
     bool haveFeature;      // the model's feature exists
     unsigned creates;      // CreateFeature calls so far (at most 64)
     ModelCapabilities model;

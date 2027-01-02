@@ -14,25 +14,27 @@ presets, aim at a detailed view and let **Auto calibrate** lock the model size. 
 emphasizes fine contrast, enable **Pass 2** and start with **Texture 1.00** and **Lighting 0.00**.
 [How calibration works](docs/NR_BUDGET.md)
 
-**Upgrading** · Close the game and replace both Banana-Zero DLLs together. Keep your own model
-and `dlssnr.ini`. **Pure NR+ → Match game range** now fits scene-linear HDR input and protects
+**Upgrading to v1.0.2** · Close the game and replace Banana-Zero's `dxgi.dll`.
+Keep `dlssnr.ini` and all NVIDIA files, including the required `nvngx_dlssnr.dll`. You can remove
+the old `banana.nvngx.dll` bridge once you switch. Earlier packages such as v1.0.1 still require
+both Banana-Zero DLLs from their own ZIP.
+
+**Pure NR+ → Match game range** fits scene-linear HDR input and protects
 extreme NR peaks. It replaces the HDR input panel and separate highlight calibration.
 See the [中文调整指南](docs/Manual-Colour-zh.md) or [adaptive mask guide](#adaptive-material-mask).
 
 ## What's in the box
 
-The release zip ([Releases](https://github.com/swaggypatrol/Banana-Zero/releases)) contains:
+This source tree packages one game plug-in with the following supporting files.
 
 | File | What it does |
 |---|---|
-| `dxgi.dll` | The main unit. Stands in for Windows' own `dxgi.dll`, passes everything through, and runs the NR pass and the menu |
-| `banana.nvngx.dll` | The crossover. A tiny bridge the NR model is called through (more on why [below](#how-it-works)) |
+| `dxgi.dll` | Forwards DXGI calls to Windows and runs the NR pass and menu |
 | `dlssnr.hdr10.example.ini` | Optional HDR10 settings. Only `dlssnr.ini` is read by the game plug-in |
-| `README.md`, `LICENSE.txt`, `THIRD_PARTY_NOTICES.txt` | The paperwork. Please read the paperwork |
+| `README.md`, `docs/`, `LICENSE.txt`, `THIRD_PARTY_NOTICES.txt` | Offline guide, reference data and licences |
 
-**Not in the box:** `nvngx_dlssnr.dll`, the NR model itself (about 166 MB for 310.8.0.0 or 266 MB for 310.9.16.0;
-its file properties say "NVIDIA DLSSNR"). Supply the version you want to use; you do not need both.
-It is NVIDIA's and not ours to hand out, so you bring your own, the way you bring your own room to a speaker.
+**Required separately** · Supply one unmodified NVIDIA model, `nvngx_dlssnr.dll`. Its file properties
+say "NVIDIA DLSSNR". Version 310.8.0.0 is about 166 MB and 310.9.16.0 is about 266 MB.
 
 ## Specifications
 
@@ -68,11 +70,18 @@ See [Checking a different game](#checking-a-different-game).
 
 1. Close the game.
 2. Find the folder that holds the game's main `.exe` (see the table above).
-3. Already have a `dxgi.dll` in there (ReShade, OptiScaler and friends)? Rename it to something like `dxgi.dll.bak`.
-   Two `dxgi.dll`s cannot share one folder, and Banana-Zero does not chain to another one.
-4. Copy in `dxgi.dll` and `banana.nvngx.dll` from the same zip, plus your own `nvngx_dlssnr.dll`.
+3. Back up any existing `dxgi.dll` in that game folder first. ReShade and OptiScaler may use the same
+   filename. Banana-Zero does not chain to another DXGI plug-in. Leave Windows system files alone.
+4. Copy Banana-Zero's `dxgi.dll` beside the executable. Place your unmodified `nvngx_dlssnr.dll`
+   in the same folder if it is missing. One model copy is enough. Leave the game's other NVIDIA files
+   in place, even if they are in separate engine plug-in folders.
 5. Start the game with DLSS on. A small **green square** in the bottom-right corner for a few seconds means NR is
    running. That is the power LED. Enjoy the power LED.
+
+On supported DX12 NGX initialization paths, Banana-Zero checks beside the executable and then beside
+`dxgi.dll`. It keeps the game's listed folders and the calling plug-in's folder ahead of the local
+fallback. Check `NR search` in `dlssnr.log` for the directories and `NR: model` for the actual file
+NGX selected. A game that initialized NGX before Banana-Zero loaded can miss this step.
 
 **Optional HDR10 example** · Only use this with HDR10 output and the 310.9.16.0 model. Back up your
 `dlssnr.ini` first. Copy `dlssnr.hdr10.example.ini` to `dlssnr.ini` to try HT, one pass, adaptive lighting,
@@ -88,19 +97,25 @@ NR switched off: that is the game's tamper check, not Banana-Zero. Install
 REFramework then runs every DLL of the game's folder from copies in a `_storage_` folder; put Banana-Zero's files and
 `dlssnr.ini` in the game's root folder all the same. Banana-Zero's menu works alongside REFramework's.
 
-**Upgrading:** replace both DLLs together (they check that they come from the same build). Keep `dlssnr.ini`.
+### Upgrading and removing Banana-Zero
+
+**Upgrading** · Save the old plug-in files together for rollback. Once you install this build's
+`dxgi.dll`, you may remove the old Banana-Zero bridge `banana.nvngx.dll` from the game folder.
+Keep the NVIDIA model `nvngx_dlssnr.dll` and your `dlssnr.ini`. To roll back to a two-DLL release,
+restore its matching pair from the same backup.
+
 Coming from v0.1.1 or older? Style and the Model sliders never reached the model there, so whatever you set them to
 did nothing. From v0.1.2 they work, and those old settings take effect. If the picture looks different after the
 upgrade, right-click Style and the Model sliders to hand them back to the model.
 
-**Uninstalling:** delete `dxgi.dll`, `banana.nvngx.dll`, `dlssnr.ini`, `dlssnr.log` and `dlssnr.prev.log` from the
-game folder, and `%LOCALAPPDATA%\Banana-Zero\<the game's exe name>` if it is there (the menu's own copy of
-`dlssnr.ini`, which a later install would read); the rest of `%LOCALAPPDATA%\Banana-Zero` optionally. Banana-Zero
-never modifies a single file of the game.
+**Uninstalling** · Close the game and remove only Banana-Zero's `dxgi.dll` and any old `banana.nvngx.dll`
+from the game folder. Restore the previous DXGI plug-in if you backed one up. Leave NVIDIA files in place.
+To discard saved settings and logs, also remove `dlssnr.ini`, `dlssnr.log`, `dlssnr.prev.log` and the menu's
+backup under `%LOCALAPPDATA%\Banana-Zero\<the game's exe name>`.
 
 ### Anti-cheat
 
-Banana-Zero's DLLs are not signed, and anti-cheat software may refuse them, or flag the account that loaded them.
+Banana-Zero's plug-in is unsigned. Anti-cheat software may refuse it or flag the account that loaded it.
 Gears of War E-Day ships EasyAntiCheat; Banana-Zero was tested in its campaign only. Grand Theft Auto V Enhanced ships
 BattlEye. Never take Banana-Zero into an online mode, GTA Online included, and don't use it in a game whose rules
 forbid it.
@@ -494,7 +509,8 @@ file next to the game (that one is not picked up then, and the menu's next save 
 
 | Version | What changed |
 |---|---|
-| v1.0.1 | Smaller DX12 DLLs, fewer startup resources and locale-independent INI formatting. The log reader now recognizes automatic HDR input. Keep your existing settings and replace both DLLs together. |
+| v1.0.2 | One DX12 plug-in, `dxgi.dll`. Uses the game's initialized NGX runtime, preserves model search paths on split installs and fixes a shutdown fault. If another device closes the shared runtime, NR stops for the rest of that process. See [compatibility and test results](docs/DLSSNR_COMPATIBILITY.md#using-the-hosts-d3d12-core). |
+| v1.0.1 | Smaller DX12 DLLs, fewer startup resources and locale-independent INI formatting. The log reader gained support for automatic HDR input. This release used a matching pair of plug-in DLLs. |
 | v1.0.0 | Optional GPU time budget and one-time scene calibration. Pass 2 gains independent sizes, automatic model selection and separate Texture and Lighting controls. Bright sky recovery is independent of the ground exposure fit. |
 | v0.4.3 | **Auto** selects the highest verified NR stage and shows the active route. Adds wide-gamut HDR detail, material mask compensation and a calibrated CC Small FP8 matte response. |
 | v0.4.2 | **Match game range** fits scene-linear HDR input, matches output brightness to the game and limits new extreme highlights. Depth-identified sky keeps its own lighting history. Adds pre-UI lens-field alignment and runtime diagnostics. Retires the separate HDR input panel, **Auto calibrate** and **Protect whites**. |
@@ -523,9 +539,11 @@ file next to the game (that one is not picked up then, and the menu's next save 
 - `dxgi.dll` forwards every export of the real `System32\dxgi.dll` (generated stubs, see `tools/gen_dxgi_exports.py`),
   with observers on the three factory calls. The game receives the original objects. Native swap-chain
   creation and successful SetColorSpace1 calls provide presentation evidence. No colour setting is changed.
-- When the game loads the driver's NGX runtime (`_nvngx.dll`), Banana-Zero patches five of its exports: Create,
-  Evaluate, Release, Shutdown and Shutdown1. The game's own DLSS calls go through unchanged, byte for byte, return
-  values included.
+- Banana-Zero observes Create, Evaluate, Release, Shutdown and Shutdown1 on the game's NGX core (`_nvngx.dll`).
+  Private NR calls run separately from the host calls visible to the plug-in. If NGX calls back into shutdown
+  on a thread already inside NGX, that nested request returns `FAIL_Denied` to avoid waiting on itself.
+- If a local model is present, the two supported initialization entry points can append a fallback directory.
+  The game directories stay first. The log reports `unsupported SDK layout` if the plug-in cannot extend the list safely.
 - After an SR or RR evaluation, Auto either reserves a verified late input for that frame or runs NR
   on the upscaler output. Only one route can write. Higher priority candidates continue to be checked.
 - Pure NR+ decodes the full-resolution output, optionally applies the Adaptive corrections,
@@ -541,10 +559,17 @@ file next to the game (that one is not picked up then, and the menu's next save 
   the GPU is done with them; it never waits for the GPU. It follows lists from the first DLSS frame it sees, before NR's own first frame, and knows
   each one from its creation (for that it also takes the device's CreateCommandList entry) or its last Reset after
   that; a list it saw neither of (one already recording at that first frame) gets no NR on that one frame.
-- **Why the bridge DLL?** The model only accepts callers whose file name contains `nvngx.dll`, and the driver's NGX
-  runtime refuses to load the model itself because of its signature. So `dxgi.dll` calls it through
-  `banana.nvngx.dll`, which knows no parameter names and just passes calls along.
-- Teardown order matters: the model shuts down first, then the NGX runtime.
+- The game loads one Banana-Zero plug-in, `dxgi.dll`. Earlier builds shipped the D3D12 model call
+  adapter as a separate `banana.nvngx.dll`. NVIDIA's `nvngx_dlssnr.dll` remains a separate input.
+- Banana-Zero asks the game's initialized NGX runtime for feature 18. The driver chooses the model.
+  If creation fails, the game keeps its original rendering. Check `dlssnr.log` for the model path,
+  `CreateFeature(18, ...)` result and successful NR frame count. A successful native game NR call takes priority.
+- On shutdown, the plug-in releases its own features and parameters before the game closes NGX. Closing a
+  separate device leaves the active overlay alone. A scene lent to frame generation stays alive until both
+  GPU queues report completion. If a list never runs, its pending scene can remain allocated until process exit.
+- Look for `NGX exception` in `dlssnr.log` or `dlssnr.prev.log` after a failure. It identifies the operation,
+  thread and fault location for selected exceptions that reach the plug-in's NGX call site. The game keeps
+  its own exception handlers. An exit elsewhere, including a forced termination, may leave no such line.
 - Ray tracing, path tracing, sharpening, frame generation and Reflex settings stay under game control.
 
 ## Building
@@ -556,8 +581,10 @@ the shaders), and `git` and `python` on your `PATH`.
 "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe" dlssnr.sln -p:Configuration=Release -p:Platform=x64 -v:minimal -m
 ```
 
-The output lands in `build\Release\`: `dxgi.dll`, `banana.nvngx.dll`, and the test programs. Both DLLs carry a build
-stamp from `git describe --always --dirty --abbrev=7` and refuse to work with a partner from a different build.
+The game plug-in is `build\Release\dxgi.dll`. Its build stamp comes from
+`git describe --always --dirty --abbrev=7`. Keep test programs and fixtures in the build folder.
+Older standalone tools that explicitly load `banana.nvngx.dll` need the bridge from their matching
+build in their own test directory. This dependency belongs only to those tools.
 
 `dlssnr.log` lives next to `dxgi.dll`. Each line starts with seconds since the log opened; it records the build stamp,
 which real `dxgi.dll` was loaded, when the NGX runtime was hooked, each Create and Release, the NR setup, menu events
@@ -574,8 +601,9 @@ withdraws exposure for the middle 32 frames. Check `NR inputs` in `dlssnr.log` f
 | Program | Needs | Checks |
 |---|---|---|
 | `python -B tests/test_bzstats.py` | Python 3 | Verifies automatic and legacy HDR statistics, regional and sky diagnostics, and SDR log records |
+| `python -B tests/test_package_release.py` | Python 3 | Checks the ZIP and its manifest using a synthetic DLL fixture, including rejection of extra files |
 | `build\Release\dxgitest.exe` | nothing special | The export table matches the real `dxgi.dll`, every export reaches its real function, and a DXGI factory and D3D12 device can be made through ours |
-| `build\Release\ngxtest.exe` | nothing special | The five hooks against a fake NGX runtime and the bridge against a fake model |
+| `build\Release\ngxtest.exe` | nothing special | Checks forwarding, successful native NR handoff and failed native calls using a fake NGX runtime |
 | `build\Release\menutest.exe` | nothing special | Draws the panel with no GPU, drags sliders with fake mouse events, checks that every step of a drag applies at once, right-click reset and the ini write-back. Then the menu's input on a hidden window with a message loop of its own: the hook, the raw input going to a thread of ours with the mouse's window messages off, and the game's own registration put back. Then a game that registers its raw input as GTA V does (no window, no flags), its window holding the mouse capture: a click in the menu leaves the capture alone and asks the game's window for no `WM_MOUSELEAVE`, a key held at the open keeps the keyboard the game's until it is let go, and a wheel notch in every frame is taken in that frame, every frame ending at the menu's own pointer. Then the menu's own copy when a file cannot be replaced (a read-only one), with `%LOCALAPPDATA%` pointed at the test's own folder under `%TEMP%`. It sends F24 and a one-count mouse move and back with `SendInput`, which leave your keyboard and cursor as they were |
 | `build\Release\shadertest.exe` | any D3D12 GPU | Runs the shaders on synthetic frames and compares them with the same maths on the CPU, and checks that the game's compute state is followed and put back after the NR pass, also on lists with function tables of their own, that the game's graphics descriptor tables are set again after the descriptor heaps, and that a list made or reset after Banana-Zero began following lists is known at its first pass. Also that a typeless depth texture copied whole into a typed one holds every texel where it lay, and that the completion marker lands once the list has run |
 | `build\Release\modeltest.exe [old-dll new-dll]` | no GPU | Checks typed parameters, sticky-default resets, profiles and rebuild decisions. Optional fixtures are inspected as file version resources, not executed |
@@ -586,10 +614,38 @@ withdraws exposure for the middle 32 frames. Check `NR inputs` in `dlssnr.log` f
 | `python tools\nrloop.py identity` (also `bright`, `night`, `frames`) | RTX 50, the model and a DLSS DLL (`python tools\nrloop.py prepare --model <path> --dlss <path>` copies them into `build\Release`), Python with numpy | Runs `build\Release\nrhost.exe`, a game with no window: DLSS Super Resolution at DLAA through the driver's NGX runtime, `dxgi.dll`'s NR pass after it with the real model, and a second DLSS feature on the same input that NR does not follow, so every frame comes out with NR and without. `identity`: NR off and DetailStrength 0 leave DLSS's picture bit for bit. The other commands compare the legacy v0.3 white balance settings. Pure NR+ ignores GlobalColour and omits the white balance R/G log field. Use `tools/bzstats.py` for current exposure and sky statistics. The pixel measurements run on synthetic scenes or on frames from `tools\q2capture.py` (Quake II RTX's demo, path traced, in HDR; it needs the display in Windows' HDR mode). One run at a time: each writes `dlssnr.ini` beside `nrhost.exe` |
 | `build\Release\nrprobe.exe --subrects` | the same | Runs the model on smaller pictures inside a feature made for the full one, as Model input size does: that the result matches a feature made at the smaller size, that nothing outside the smaller picture is written, how long each size takes, and which motion-vector scale it wants then |
 
+To check model changes and shutdown, run `nrhost.exe` from a separate test directory with
+`dxgi.dll`, your own NR model and a `snippets` directory containing the SR DLL. Each run
+overwrites the test directory's `dlssnr.ini`. For example, with a linear HDR PFM and a
+dual-preset model, run
+
+```powershell
+.\nrhost.exe --out frames --frames 320 --memory --set Preset=2 --at 80:SecondPass=1 --at 160:SecondPass=0 --at 240:Preset=1 scene.pfm
+```
+
+Use `--set` for the initial state. Supply subsequent frame numbers in ascending order, starting
+at 1. Multiple changes at the same frame share one file replacement. The test pauses briefly for
+the settings worker, so exclude those pauses from performance measurements. Check `dlssnr.log`
+for the actual presets, second-pass totals, successful NR frames and private feature releases.
+The host can finish successfully with NR bypassed. Memory samples report process-local GPU usage,
+the adapter budget and private CPU bytes. They include the test host and driver allocations.
+For direct NGX runs, `--gpu-time` also reports CPU time spent recording the first SR evaluation including
+NR. Both timing series skip the first 32 frames. Run at constant settings when comparing performance.
+For an engine that initializes NGX from a separate plug-in directory, see the two
+initialization variants in [the test caller](tests/ngx_caller.cpp).
+
+For a direct NGX test with two devices on one adapter, set `BZ_TEST_NGX_SECOND_DEVICE=1`
+in the test process environment and leave `BZ_REAL_SL` unset. The host initializes both devices,
+renders on the first, waits for its own work and closes the second device first. This requires
+a D3D12 device factory that can create a separate device. Some drivers shut down the shared NGX
+runtime on that first close. The test accepts `NotInitialized` on the main close only after a
+successful zero-output secondary close and confirmation in the plug-in log. See the
+[driver observations](docs/DLSSNR_COMPATIBILITY.md#using-the-hosts-d3d12-core).
+
 For Streamline integration checks, run each of `tests/replay_ui.py`, `tests/replay_late.py`,
 `tests/replay_adaptive.py`, `tests/replay_adaptive.py --cut` and `tests/replay_sky.py` from its own empty
 `validation-live`
-directory after copying the eight files listed at the top of the script. These use synthetic scenes and
+directory after copying the files listed at the top of the script. These use synthetic scenes and
 tags with real DLSS and NR runtimes. No NVIDIA runtime DLL is distributed in this repository.
 The sky replay uses a fixed sky and a pulsing foreground lamp. It checks both the largest frame-to-frame
 change and the difference in sky brightness between the lamp's bright and dim phases.
@@ -619,8 +675,10 @@ Every build compares the new `dxgi.dll` with the local `System32\dxgi.dll` and w
    headings. A release candidate is tagged `vX.Y.Z-rc.N` and goes through the same steps; it is published as a
    pre-release, and the latest release stays the one before it.
 2. Check out the tag, build, and run every test above.
-3. `python tools\package_release.py vX.Y.Z` checks the tree is exactly at the tag and both DLLs are stamped with it,
-   then writes `dist\vX.Y.Z\Banana-Zero-vX.Y.Z.zip` and `SHA256SUMS.txt`.
+3. `python tools\package_release.py vX.Y.Z` checks the tree and the `dxgi.dll` stamp against the tag.
+   It writes `dist\vX.Y.Z\Banana-Zero-vX.Y.Z.zip` and `SHA256SUMS.txt`. Run
+   `python tools\package_release.py --verify vX.Y.Z` to check the archive against the manifest
+   and the repository's file list. The package excludes NVIDIA files, test assets and old bridges.
 4. Branch `release/vX.Y.Z` from the tag, commit only `dist\vX.Y.Z\`, push the tag, then push the branch.
 5. `.github/workflows/release.yml` verifies the package again and publishes the release. It builds nothing: what ships
    is exactly what was built and tested on the PC.
@@ -632,14 +690,13 @@ Every build compares the new `dxgi.dll` with the local `System32\dxgi.dll` and w
 | `src/main.cpp` | `DllMain`: loads the real `dxgi.dll`, fills the forwarding table |
 | `src/ngx_hook.*` | The five NGX hooks |
 | `src/nr_inputs.h`, `src/nr_ngx_inputs.h` | Per-frame capabilities, NGX parameter reader, fallback policy and labels |
-| `src/nr_dx12.*`, `src/nr_frame.h` | The NR pass: bridge, model, parameters, build and rebuild, encode, model, composite |
+| `src/nr_dx12.*`, `src/nr_frame.h` | Private NGX features, parameter blocks, encoding and compositing |
 | `src/model_config.*` | Known DLL version profiles, typed creation/evaluation keys, preset rebuild decisions |
 | `src/nr.hlsl`, `src/nr_stats.hlsl`, `src/nr_common.hlsli`, `src/nr_shared.h` | The compute shaders and the maths they share |
 | `src/settings*` | `dlssnr.ini`: reading, hot reload, the menu's write-back and its own copy |
 | `src/menu*`, `src/overlay_dx12.*`, `src/keys.*`, `src/freeze.*` | The menu, drawn with Dear ImGui on the game's swap chain |
 | `src/dxgi.def`, `src/dxgi_stubs.asm`, `src/dxgi_exports.h` | Generated export forwarding |
-| `bridge/` | `banana.nvngx.dll` |
-| `tests/` | The test programs above, plus a fake NGX runtime and a fake model |
+| `tests/` | The test programs above, plus a fake NGX runtime |
 | `tools/` | Build helpers, packaging, `bzstats.py` / `bzdump.py` for the measurement output, and `nrloop.py` / `q2capture.py` for the closed loop |
 | `third_party/imgui/` | Dear ImGui v1.92.9b, unmodified |
 | `sdk/` | NVIDIA NGX SDK headers |

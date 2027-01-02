@@ -14,6 +14,7 @@ namespace
 {
 FakeCall g_last = {};
 int g_evaluateResult = kFakeSuccess;
+FakeDuringEvaluate g_during{};
 unsigned g_nextId = kFakeFirstId;
 
 void Record(const char* function, const void* a0, const void* a1, const void* a2, const void* a3, const void* caller)
@@ -44,6 +45,7 @@ extern "C"
                                                               void* callback)
     {
         Record("EvaluateFeature", list, handle, params, callback, _ReturnAddress());
+        if (g_during) g_during();
         return g_evaluateResult;
     }
 
@@ -54,9 +56,10 @@ extern "C"
         return kFakeSuccess;
     }
 
-    __declspec(dllexport) int NVSDK_NGX_D3D12_Shutdown1(void* device)
+    __declspec(dllexport) int NVSDK_NGX_D3D12_Shutdown1(void* device, unsigned* remaining)
     {
-        Record("Shutdown1", device, nullptr, nullptr, nullptr, _ReturnAddress());
+        Record("Shutdown1", device, remaining, nullptr, nullptr, _ReturnAddress());
+        if (remaining) *remaining = 0xabcd2027u;
         return kFakeSuccess;
     }
 
@@ -76,4 +79,5 @@ extern "C"
     __declspec(dllexport) void FakeCore_LastCall(FakeCall* call) { *call = g_last; }
 
     __declspec(dllexport) void FakeCore_SetEvaluateResult(int result) { g_evaluateResult = result; }
+    __declspec(dllexport) void FakeCore_SetDuringEvaluate(FakeDuringEvaluate fn) { g_during = fn; }
 }

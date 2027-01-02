@@ -24,3 +24,5 @@ constexpr unsigned kFakeFirstId = 100;                 // the first handle's Id;
 
 using FakeLastCall = void (*)(FakeCall*);
 using FakeSetEvaluateResult = void (*)(int);
+using FakeDuringEvaluate = void (*)();
+using FakeSetDuringEvaluate = void (*)(FakeDuringEvaluate);

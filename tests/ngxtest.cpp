@@ -1,13 +1,9 @@
-// ngxtest: checks dxgi.dll's interception of the NGX core against a stand-in core, fakecore\_nvngx.dll, and the
-// bridge banana.nvngx.dll against a stand-in model, fakemodel\nvngx_dlssnr.dll, without a game, a driver or a GPU.
+// ngxtest: checks dxgi.dll's interception of a stand-in NGX core, fakecore\_nvngx.dll, without a game, driver or GPU.
 // Built beside dxgi.dll.
 //
 //   build\Release\ngxtest.exe
 //
-// First, in this process: the bridge. The fake model refuses a caller whose module is not named like nvngx.dll, as
-// the real one does; ngxtest calls it straight (refused), then through the bridge (accepted, every argument and
-// result passed on unchanged, the bridge's frame on the stack for each call).
-// Then each core scenario runs in a child process of its own (a fresh loader and a fresh dlssnr.log):
+// Each core scenario runs in a child process of its own (a fresh loader and a fresh dlssnr.log):
 //   early  dxgi.dll is loaded first and the core after it, the order in a game. Checks that the core's five exports
 //          lead to trampolines just above the core that jump into dxgi.dll, that its other exports and the page
 //          protections are as before, that every call reaches the core unchanged and every result comes back
@@ -15,6 +11,7 @@
 //          patched again, and that the NR pass sees the evaluations and passes when they carry no Output texture.
 //   late   the core is already loaded when dxgi.dll is: it is patched then, and an address taken before stays the
 //          core's own.
+//   native a game creates feature 18. Only successful native NR evaluation makes the injector stand down.
 // After each, checks what dxgi.dll wrote to dlssnr.log. Prints every check; the exit code is the number that failed.
 
 #define WIN32_LEAN_AND_MEAN
@@ -26,13 +23,12 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <sstream>
 #include <string>
 #include <vector>
 
 #include "fakecore.h"
-#include "fakemodel.h"
 #include "nvsdk_ngx.h"
+#include "../src/ngx_lifetime.h"
 
 namespace
 {
@@ -218,7 +214,7 @@ struct TestParameters : NVSDK_NGX_Parameter
 using CreateFeature = decltype(&NVSDK_NGX_D3D12_CreateFeature);
 using EvaluateFeature = decltype(&NVSDK_NGX_D3D12_EvaluateFeature);
 using ReleaseFeature = decltype(&NVSDK_NGX_D3D12_ReleaseFeature);
-using Shutdown1 = decltype(&NVSDK_NGX_D3D12_Shutdown1);
+using Shutdown1 = NgxLife::CoreShutdown1;
 
 template <typename Function> Function Proc(HMODULE module, const char* name)
 {
@@ -265,6 +261,18 @@ const void* const kCallbackArgument = reinterpret_cast<const void*>(0x3333); // 
 constexpr NVSDK_NGX_Result kInvalid = NVSDK_NGX_Result_FAIL_InvalidParameter;
 
 const void* Feature(int feature) { return reinterpret_cast<const void*>(static_cast<intptr_t>(feature)); }
+
+// Deliberately raised and caught in the test process, not a real invalid
+// access. The plug-in may record it, but the host must get to handle it.
+bool HostReceivesException(EvaluateFeature evaluate, NVSDK_NGX_Handle* fg)
+{
+    __try { evaluate(kList, fg, nullptr, nullptr); }
+    __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH)
+    {
+        return true;
+    }
+    return false;
+}
 
 int Early(const std::wstring& folder)
 {
@@ -316,8 +324,19 @@ int Early(const std::wstring& folder)
     result = core.create(kList, NVSDK_NGX_Feature_FrameGeneration, nullptr, &fg);
     Check(result == NVSDK_NGX_Result_Success && fg != nullptr, "CreateFeature(FG) -> 0x%08X", unsigned(result));
     same = true;
-    for (int i = 0; i < 2; ++i)
-        same = same && core.evaluate(kList, fg, nullptr, nullptr) == NVSDK_NGX_Result_Success;
+    const auto during = Proc<FakeSetDuringEvaluate>(module, "FakeCore_SetDuringEvaluate");
+    static Shutdown1 closing;
+    static NVSDK_NGX_Result nested;
+    closing = core.shutdown1;
+    during([] { unsigned n{}; nested = closing(nullptr, &n); });
+    same = core.evaluate(kList, fg, nullptr, nullptr) == NVSDK_NGX_Result_Success;
+    during(nullptr);
+    Check(nested == NVSDK_NGX_Result_FAIL_Denied && Is(core.Last(), "EvaluateFeature", kList, fg, nullptr, nullptr),
+          "a reentrant Shutdown1 cannot drain the FG evaluation on its own thread");
+    during([] { RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr); });
+    Check(HostReceivesException(core.evaluate, fg), "FG exception reaches the caller's own handler");
+    during(nullptr);
+    same = same && core.evaluate(kList, fg, nullptr, nullptr) == NVSDK_NGX_Result_Success;
     Check(same, "2 EvaluateFeature(FG) -> 1");
 
     auto* const untouched = reinterpret_cast<NVSDK_NGX_Handle*>(0x5555);
@@ -339,10 +358,15 @@ int Early(const std::wstring& folder)
     result = core.release(fg);
     Check(result == NVSDK_NGX_Result_Success, "ReleaseFeature(FG) -> 0x%08X", unsigned(result));
     auto* const device = reinterpret_cast<ID3D12Device*>(0x3333);
-    result = core.shutdown1(device);
-    Check(result == NVSDK_NGX_Result_Success && Is(core.Last(), "Shutdown1", device, nullptr, nullptr, nullptr) &&
-              ourImage.Holds(core.Last().caller),
-          "Shutdown1(device) -> 0x%08X, through dxgi.dll", unsigned(result));
+    unsigned output[]{11, 0, 22};
+    result = core.shutdown1(device, &output[1]);
+    Check(result == NVSDK_NGX_Result_Success && Is(core.Last(), "Shutdown1", device, &output[1], nullptr, nullptr) &&
+              ourImage.Holds(core.Last().caller) && output[0] == 11 && output[1] == 0xabcd2027u && output[2] == 22,
+          "raw Shutdown1(device, output) forwards the exact pointer and writes only its 32-bit word");
+    result = core.shutdown1(nullptr, &output[1]);
+    Check(result == NVSDK_NGX_Result_Success && Is(core.Last(), "Shutdown", nullptr, nullptr, nullptr, nullptr) &&
+              output[0] == 11 && !output[1] && output[2] == 22,
+          "Shutdown1(nullptr) uses global shutdown as the SDK does and clears the output");
 
     std::puts("A snippet with the same export names");
     const HMODULE snippet = LoadLibraryW((folder + kSnippet).c_str());
@@ -352,7 +376,11 @@ int Early(const std::wstring& folder)
           "fakecore\\nvngx_dlss.dll is left alone: its CreateFeature is its own");
 
     std::puts("Unload the core and load it again");
+    const auto retained = NgxLife::Retain(module);
     FreeLibrary(module);
+    Check(retained == module && GetModuleHandleW(L"_nvngx.dll") == module &&
+          core.Last().calls != 0, "a retained core survives the host releasing its reference");
+    if (retained) FreeLibrary(retained);
     Check(GetModuleHandleW(L"_nvngx.dll") == nullptr, "the core is unloaded");
     module = LoadLibraryW((folder + kCore).c_str());
     Check(module != nullptr, "and loaded again");
@@ -410,120 +438,55 @@ int Late(const std::wstring& folder)
     return g_failures;
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// The bridge, in this process.
-
-using ModelInitExt = int(__cdecl*)(unsigned long long, const wchar_t*, void*, int, const void*);
-using BzLoad = int(__cdecl*)(const wchar_t*);
-using BzPopulate = int(__cdecl*)(void*);
-using BzCreate = int(__cdecl*)(void*, int, void*, void**);
-using BzEvaluate = int(__cdecl*)(void*, const void*, void*, void*);
-using BzRelease = int(__cdecl*)(void*);
-using BzShutdown = int(__cdecl*)(void*);
-using BzBuild = const char*(__cdecl*)();
-
-FakeModelCall ModelLast(HMODULE model)
+// The game owns both handles. A failed native NR evaluation must not suppress
+// our SR path. After success, the same SR call must still reach the core, but
+// the injector must stop inspecting its inputs for a second NR pass.
+int Native(const std::wstring& folder)
 {
-    FakeModelCall call = {};
-    Proc<FakeModelLastCall>(model, "FakeModel_LastCall")(&call);
-    return call;
-}
+    const HMODULE ours = LoadLibraryW((folder + kDxgi).c_str());
+    const HMODULE module = LoadLibraryW((folder + kCore).c_str());
+    Check(ours && module, "dxgi.dll and the stand-in core loaded");
+    if (!ours || !module)
+        return g_failures;
+    const Core core(module);
+    const Image ourImage = ImageOf(ours);
+    TestParameters srParams, nrParams;
+    NVSDK_NGX_Handle* sr = nullptr;
+    NVSDK_NGX_Handle* nr = nullptr;
+    Check(core.create(kList, NVSDK_NGX_Feature_SuperSampling, &srParams, &sr) == NVSDK_NGX_Result_Success && sr,
+          "game created SR");
+    const auto created = core.create(kList, NVSDK_NGX_Feature(18), &nrParams, &nr);
+    const FakeCall call = core.Last();
+    Check(created == NVSDK_NGX_Result_Success && nr && nr != sr && ourImage.Holds(call.caller) &&
+              Is(call, "CreateFeature", kList, Feature(18), &nrParams, &nr),
+          "game CreateFeature(18) reached the host core unchanged through dxgi.dll");
+    if (!sr || !nr || sr == nr)
+        return g_failures;
 
-bool ModelIs(const FakeModelCall& call, const char* function, const void* a0, const void* a1, const void* a2,
-             const void* a3)
-{
-    return call.function != nullptr && std::strcmp(call.function, function) == 0 && call.args[0] == a0 &&
-           call.args[1] == a1 && call.args[2] == a2 && call.args[3] == a3;
-}
-
-void Bridge(const std::wstring& folder)
-{
-    const std::wstring modelPath = folder + L"\\fakemodel\\nvngx_dlssnr.dll";
-    const HMODULE model = LoadLibraryW(modelPath.c_str());
-    Check(model != nullptr, "fakemodel\\nvngx_dlssnr.dll loaded (%lu)", model != nullptr ? 0 : GetLastError());
-    if (model == nullptr)
-        return;
-    int result = Proc<ModelInitExt>(model, "NVSDK_NGX_D3D12_Init_Ext")(1, L"data", nullptr, 0x15, nullptr);
-    FakeModelCall call = ModelLast(model);
-    Check(result == kFakeModelPlatformError && !call.accepted,
-          "called straight from ngxtest.exe, the model answers 0x%08X: its caller check", unsigned(result));
-
-    const HMODULE bridge = LoadLibraryW((folder + L"\\banana.nvngx.dll").c_str());
-    Check(bridge != nullptr, "banana.nvngx.dll loaded (%lu)", bridge != nullptr ? 0 : GetLastError());
-    if (bridge == nullptr)
-        return;
-    const Image bridgeImage = ImageOf(bridge);
-    const auto load = Proc<BzLoad>(bridge, "bz_load");
-    const auto init = Proc<ModelInitExt>(bridge, "bz_init");
-    const auto populate = Proc<BzPopulate>(bridge, "bz_populate");
-    const auto create = Proc<BzCreate>(bridge, "bz_create");
-    const auto evaluate = Proc<BzEvaluate>(bridge, "bz_evaluate");
-    const auto release = Proc<BzRelease>(bridge, "bz_release");
-    const auto shutdown = Proc<BzShutdown>(bridge, "bz_shutdown");
-    const auto build = Proc<BzBuild>(bridge, "bz_build");
-    const bool exported = load != nullptr && init != nullptr && populate != nullptr && create != nullptr &&
-                          evaluate != nullptr && release != nullptr && shutdown != nullptr && build != nullptr;
-    Check(exported, "bz_load, bz_init, bz_populate, bz_create, bz_evaluate, bz_release, bz_shutdown and bz_build "
-                    "are exported");
-    if (!exported)
-        return;
-    const char* hash = build();
-    Check(hash != nullptr && *hash != '\0', "bz_build() = \"%s\"", hash != nullptr ? hash : "(null)");
-
-    result = init(1, L"data", nullptr, 0x15, nullptr);
-    Check(result == int(0xBAD00007), "before bz_load, bz_init answers 0x%08X (NotInitialized)", unsigned(result));
-    int found = load(modelPath.c_str());
-    Check(found == 63, "bz_load(fakemodel) -> 0x%X: all six entry points found", unsigned(found));
-    found = load(modelPath.c_str());
-    Check(found == 63, "bz_load again -> 0x%X, a no-op", unsigned(found));
-
-    auto* const device = reinterpret_cast<void*>(0x2222);
-    const wchar_t* const data = L"C:\\Banana-Zero\\ngx";
-    const auto info = reinterpret_cast<const void*>(0x4444);
-    result = init(0x42414E41ull, data, device, 0x15, info);
-    call = ModelLast(model);
-    Check(result == kFakeModelSuccess && ModelIs(call, "Init_Ext", data, device, info, nullptr) &&
-              call.appId == 0x42414E41ull && call.version == 0x15,
-          "bz_init(0x42414E41, data dir, device, 0x15, info) -> 0x%08X; the model got every argument",
-          unsigned(result));
-    Check(call.accepted && bridgeImage.Holds(call.caller),
-          "the model saw banana.nvngx.dll+0x%llX as its caller: the bridge's frame stayed on the stack (no tail call)",
-          bridgeImage.Holds(call.caller) ? Offset(call.caller, bridgeImage) : 0ull);
-
-    int block = 0;
-    result = populate(&block);
-    Check(result == kFakeModelSuccess &&
-              ModelIs(ModelLast(model), "PopulateParameters_Impl", &block, nullptr, nullptr, nullptr),
-          "bz_populate(block) -> 0x%08X with the block", unsigned(result));
-
-    void* handle = nullptr;
-    result = create(kList, 18, &block, &handle);
-    call = ModelLast(model);
-    const unsigned id = handle != nullptr ? static_cast<const FakeModelHandle*>(handle)->Id : 0;
-    Check(result == kFakeModelSuccess && id == kFakeModelFirstId &&
-              ModelIs(call, "CreateFeature", kList, Feature(18), &block, &handle) && bridgeImage.Holds(call.caller),
-          "bz_create(list, 18, block) -> 0x%08X, handle #%u, from the bridge", unsigned(result), id);
-    void* refused = nullptr;
-    result = create(kList, 1, &block, &refused);
-    Check(result == kFakeModelInvalidParameter && refused == nullptr,
-          "bz_create(list, 1, block): the model's own refusal 0x%08X comes back unchanged", unsigned(result));
-
-    result = evaluate(kList, handle, &block, nullptr);
-    call = ModelLast(model);
-    Check(result == kFakeModelSuccess && ModelIs(call, "EvaluateFeature", kList, handle, &block, nullptr) &&
-              bridgeImage.Holds(call.caller),
-          "bz_evaluate(list, handle, block, null) -> 0x%08X, from the bridge", unsigned(result));
-    result = release(handle);
-    call = ModelLast(model);
-    Check(result == kFakeModelSuccess && ModelIs(call, "ReleaseFeature", handle, nullptr, nullptr, nullptr) &&
-              bridgeImage.Holds(call.caller),
-          "bz_release(handle) -> 0x%08X, from the bridge", unsigned(result));
-    result = shutdown(device);
-    call = ModelLast(model);
-    Check(result == kFakeModelSuccess && ModelIs(call, "Shutdown1", device, nullptr, nullptr, nullptr) &&
-              bridgeImage.Holds(call.caller),
-          "bz_shutdown(device) -> 0x%08X, from the bridge", unsigned(result));
-    Check(call.calls == 8, "the model was called 8 times in all (%u)", call.calls);
+    for (const auto expected : { kInvalid, NVSDK_NGX_Result_Success })
+    {
+        core.setEvaluateResult(int(expected));
+        const auto evaluated = core.evaluate(kList, nr, &nrParams, kCallback);
+        Check(evaluated == expected && Is(core.Last(), "EvaluateFeature", kList, nr, &nrParams, kCallbackArgument),
+              "native NR forwarded parameters, callback and result 0x%08X", unsigned(expected));
+        core.setEvaluateResult(kFakeSuccess);
+        const int before = srParams.reads;
+        const auto upscaled = core.evaluate(kList, sr, &srParams, kCallback);
+        Check(upscaled == NVSDK_NGX_Result_Success &&
+                  Is(core.Last(), "EvaluateFeature", kList, sr, &srParams, kCallbackArgument),
+              "game SR still runs after native NR returned 0x%08X", unsigned(expected));
+        Check(expected == kInvalid ? srParams.reads > before : srParams.reads == before,
+              "injector %s SR inputs after native NR %s", expected == kInvalid ? "inspects" : "leaves",
+              expected == kInvalid ? "failed" : "succeeded");
+    }
+    Check(srParams.writes == 0 && nrParams.writes == 0, "both game parameter blocks stayed unchanged");
+    Check(core.release(nr) == NVSDK_NGX_Result_Success &&
+              Is(core.Last(), "ReleaseFeature", nr, nullptr, nullptr, nullptr),
+          "game ReleaseFeature(NR) reached the core");
+    Check(core.release(sr) == NVSDK_NGX_Result_Success && core.Last().calls == 8,
+          "both handles released and exactly eight game calls forwarded");
+    FreeLibrary(module);
+    return g_failures;
 }
 
 std::vector<std::string> ReadLog(const std::wstring& folder)
@@ -582,7 +545,12 @@ bool RunScenario(const std::wstring& folder, const wchar_t* name)
         Check(false, "could not start the %ls scenario (%lu)", name, GetLastError());
         return false;
     }
-    WaitForSingleObject(process.hProcess, INFINITE);
+    if (WaitForSingleObject(process.hProcess, 60000) != WAIT_OBJECT_0)
+    {
+        Check(false, "the isolated %ls scenario stalled", name);
+        TerminateProcess(process.hProcess, 1);
+        WaitForSingleObject(process.hProcess, INFINITE);
+    }
     DWORD exitCode = 0;
     GetExitCodeProcess(process.hProcess, &exitCode);
     CloseHandle(process.hThread);
@@ -597,15 +565,18 @@ int wmain(int argc, wchar_t** argv)
     const std::wstring folder = Folder();
     if (argc == 3 && std::wcscmp(argv[1], L"--scenario") == 0)
     {
-        const int failures = std::wcscmp(argv[2], L"early") == 0  ? Early(folder)
-                             : std::wcscmp(argv[2], L"late") == 0 ? Late(folder)
-                                                                  : 1;
+        if (std::wcscmp(argv[2], L"early") == 0)
+            Early(folder);
+        else if (std::wcscmp(argv[2], L"late") == 0)
+            Late(folder);
+        else if (std::wcscmp(argv[2], L"native") == 0)
+            Native(folder);
+        else
+            return 1;
+        Check(GetModuleHandleW(L"banana.nvngx.dll") == nullptr, "no legacy bridge loaded");
         std::fflush(stdout);
-        return failures;
+        return g_failures;
     }
-
-    std::puts("== bridge: banana.nvngx.dll in front of a fake model");
-    Bridge(folder);
 
     std::puts("== early: dxgi.dll first, then the core (as in a game)");
     if (RunScenario(folder, L"early"))
@@ -631,6 +602,7 @@ int wmain(int argc, wchar_t** argv)
         CheckLog(lines, "ReleaseFeature(SR 1 #100) -> 0x00000001 after 6 evaluations, 2 failed");
         CheckLog(lines, "ReleaseFeature(FG 11 #101) -> 0x00000001 after 2 evaluations, 0 failed");
         CheckLog(lines, "core Shutdown1 -> 0x00000001, from ngxtest.exe+");
+        CheckLog(lines, "NGX exception: FG evaluate code=0xC0000005 at ");
         // The NR pass saw the SR evaluations, read the parameters and stood down before touching anything.
         CheckLog(lines, "settings: ");
         CheckLog(lines, "NR skipped for SR 1 #100: no Output in the parameters (1 for this reason so far)");
@@ -654,6 +626,19 @@ int wmain(int argc, wchar_t** argv)
         CheckLog(lines, "process ending; totals: SR 1: 1 created, 1 evaluations, 0 failed; unknown handles: 1 "
                         "evaluations");
         CheckLog(lines, "could not", 0);
+    }
+
+    std::puts("== native: a game submits feature 18 through its NGX core");
+    if (RunScenario(folder, L"native"))
+    {
+        const auto lines = ReadLog(folder);
+        CheckLog(lines, "CreateFeature(NR 18) -> 0x00000001, handle #101");
+        CheckLog(lines, "EvaluateFeature(NR 18 #101) -> 0xBAD00005 at evaluation 1");
+        CheckLog(lines, "NR skipped for SR 1 #100: no Output in the parameters (1 for this reason so far)");
+        CheckLog(lines, "EvaluateFeature(NR 18 #101) succeeds again after 1 failed");
+        CheckLog(lines, "native DLSS NR already applied; standing down");
+        CheckLog(lines, "ReleaseFeature(NR 18 #101) -> 0x00000001 after 2 evaluations, 1 failed");
+        CheckLog(lines, "banana.nvngx.dll", 0);
     }
 
     if (g_failures == 0)

@@ -1,6 +1,6 @@
 """Benchmark the two model passes on a fixed cached River frame.
 
-Use a BZ_PAIR_BENCH build of dxgi.dll, banana.nvngx.dll and nrhost.exe.
+Use a BZ_PAIR_BENCH build of dxgi.dll and nrhost.exe.
 For example, from the repository root:
 
     python tools/river/pair_bench.py SCENE.riv OUT --runtime PATH --widths 3840:2560 2560:3840
@@ -124,7 +124,10 @@ def benchmark(o, work):
     (work / "profile").mkdir()
     env["LOCALAPPDATA"] = str(work / "profile")
     files = {}
-    for f in ("dxgi.dll", "banana.nvngx.dll", "nrhost.exe", "nvngx_dlss.dll", "nvngx_dlssnr.dll"):
+    binaries = ["dxgi.dll", "nrhost.exe", "nvngx_dlss.dll", "nvngx_dlssnr.dll"]
+    if o.legacy_bridge:
+        binaries.append("banana.nvngx.dll")
+    for f in binaries:
         path = o.runtime / f
         if not path.exists() and f.startswith("nvngx"):
             path = river.WORK / "runtime" / f
@@ -170,6 +173,8 @@ def main():
     p.add_argument("scene", type=Path)
     p.add_argument("out", type=Path, help="new directory for measurements and logs")
     p.add_argument("--runtime", type=Path, required=True, help="directory of the test binaries")
+    p.add_argument("--legacy-bridge", action="store_true",
+                   help="stage a matching banana.nvngx.dll only for an older two-DLL baseline")
     p.add_argument("--orders", choices=["11", "12", "21", "22"], nargs="+", default=["11", "12", "21", "22"])
     p.add_argument("--widths", nargs="+", help="pass widths W1:W2, full-size controls are automatic")
     p.add_argument("--light", type=float, default=0.0)

@@ -65,4 +65,4 @@ struct ImDrawData;
 MenuRect MenuDrawnBounds(const ImDrawData* data, unsigned width, unsigned height);
 
 // The game is shutting the NGX core down: the menu closes, the overlay goes, the file is written now if it is due.
-void MenuBeforeCoreShutdown();
+void MenuBeforeCoreShutdown(ID3D12Device* device = nullptr, bool otherDevice = false);

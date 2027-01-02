@@ -86,7 +86,7 @@ inline void Log(const char* format, ...)
     va_end(args);
 }
 
-// For DllMain(DLL_PROCESS_DETACH) only: never waits for the lock, see above.
+// For detach and exceptional paths: never waits for the log lock, see above.
 inline void LogAtExit(const char* format, ...)
 {
     va_list args;

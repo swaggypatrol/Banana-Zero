@@ -4,14 +4,14 @@ In a Visual Studio developer prompt, run this command at the repository root.
 
     msbuild dlssnr.sln /t:Rebuild /m /p:Configuration=Release /p:Platform=x64
 
-Count only dxgi.dll and banana.nvngx.dll in build/Release. Use the same compiler,
-Windows SDK and build configuration on both sides. PE alignment and the embedded
-Git stamp can move the result by a file-alignment block.
+Measure only `build/Release/dxgi.dll`. For older releases that shipped a separate
+`banana.nvngx.dll`, count both plug-in DLLs on that side of the comparison.
+Use the same compiler, Windows SDK and build configuration on both sides.
+PE alignment and the embedded Git stamp can move the result by a file-alignment block.
 
-## What stays in the DLLs
+## What stays in the plug-in
 
-- The bridge has no CRT startup or DLL entry point. Its state must remain
-  constant-initialized, without TLS or destructors. The rendering DLL uses the Windows
+- The rendering DLL uses the Windows
   [Universal CRT](https://learn.microsoft.com/windows-hardware/drivers/develop/using-the-microsoft-c-runtime-with-user-mode-drivers-and-apps)
   with static VC and C++ support. INI keys and numeric reads use the C locale.
 - Release retains /O2 for command recording and hooks, with /Os on nr_dx12.cpp

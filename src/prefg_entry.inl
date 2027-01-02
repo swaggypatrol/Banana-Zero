@@ -45,21 +45,20 @@ NrFGToken NrBeforeFG(ID3D12GraphicsCommandList* list,NVSDK_NGX_Parameter* p)
             ID3D12GraphicsCommandList2* two{};
             if(SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&two))) && two)
             {
-                two->Release();
                 p->Set("DLSSG.HUDLess",slot.image.resource);
                 if(NrNgx::Resource(p,"DLSSG.HUDLess")==slot.image.resource)
                 {
                     slot.busy=true;
-                    token={scene,fg.head,slot.serial};
+                    token={scene,fg.head,slot.serial,two};
                 }
-                else p->Set("DLSSG.HUDLess",scene);
+                else { p->Set("DLSSG.HUDLess",scene); two->Release(); }
             }
         }
     }
     ReleaseSRWLockExclusive(&g_lock);
     return token;
 }
-void NrAfterFG(ID3D12GraphicsCommandList* list,NVSDK_NGX_Parameter* p,NrFGToken t,bool ok)
+void NrAfterFG(NVSDK_NGX_Parameter* p,NrFGToken t,bool ok)
 {
     // Restore even if NGX declined the evaluate. A racing recorder must
     // never see a GUI resource or an add-on texture in the game's block.
@@ -69,17 +68,12 @@ void NrAfterFG(ID3D12GraphicsCommandList* list,NVSDK_NGX_Parameter* p,NrFGToken 
     auto& slot=fg.slots[t.slot];
     if(slot.busy && slot.serial==t.serial)
     {
-        ID3D12GraphicsCommandList2* two{};
-        if(SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&two))) && two)
-        {
-            if(++slot.stamp==0) ++slot.stamp;
-            const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER stamp{slot.completed.resource->GetGPUVirtualAddress(),slot.stamp};
-            const D3D12_WRITEBUFFERIMMEDIATE_MODE mode=D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
-            two->WriteBufferImmediate(1,&stamp,&mode);
-            two->Release();
-            slot.busy=false;
-        }
-        if(ok && restored && !slot.busy)
+        if(++slot.stamp==0) ++slot.stamp;
+        const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER stamp{slot.completed.resource->GetGPUVirtualAddress(),slot.stamp};
+        const D3D12_WRITEBUFFERIMMEDIATE_MODE mode=D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+        t.completion->WriteBufferImmediate(1,&stamp,&mode);
+        slot.busy=false;
+        if(ok && restored)
         {
             fg.lastUsed=t.serial;
             if (t.serial==direct.serial && TryAcquireSRWLockExclusive(&g_statusLock))
@@ -97,4 +91,5 @@ void NrAfterFG(ID3D12GraphicsCommandList* list,NVSDK_NGX_Parameter* p,NrFGToken 
         }
     }
     ReleaseSRWLockExclusive(&g_lock);
+    t.completion->Release();
 }

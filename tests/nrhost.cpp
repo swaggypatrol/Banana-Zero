@@ -11,6 +11,9 @@
 //
 // DLSS's own DLL is looked for in --snippets, else in the snippets folder beside the exe (tools/nrloop.py prepare
 // puts one there): a folder holding nvngx_dlss.dll alone, since the core loads every NGX DLL it finds there.
+// For a split engine install set BZ_TEST_NGX_CALLER to the absolute path of the test DLL built from ngx_caller.cpp
+// in --snippets. Set BZ_TEST_NGX_PROJECT=1 for Init_ProjectID. Leave BZ_REAL_SL unset for either variant.
+// BZ_TEST_NGX_SECOND_DEVICE=1 also initializes a distinct device on the same adapter and closes it first.
 //
 // Pictures are PFM files (colour or grey, any byte order), all of one size, holding the values the Output texture
 // gets: linear light for HDR (RGBA16F, the IsHDR flag), the display-encoded values 0..1 for --sdr (RGBA8 UNORM). Each
@@ -23,15 +26,20 @@
 //
 // Before anything else it writes dlssnr.ini beside itself, replacing what was there: Badge=0, StatsLog=0, then each
 // --set in order (a later line wins), so a run's settings are exactly the ones it was given.
+// --at 80:SecondPass=1 --at 160:SecondPass=0 --at 240:Preset=1 tests live settings reload.
+// --memory samples this process's local video-memory use after Submit has fenced a frame.
 //
 // Writes <out>\NNNN.nr.pfm (after NR) and <out>\NNNN.dlss.pfm (DLSS alone) for each captured frame NNNN (default:
 // the last frame of each picture), as the Output holds them. dlssnr.log beside the exe says what NR did. Exit code 0
-// when every evaluation succeeded; whether NR ran is for the log and the two pictures to say.
+// when the SR evaluations, requested memory checks and shutdown succeeded. Check the plug-in log
+// and the two pictures separately to verify that NR ran.
 
 #include <windows.h>
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include <psapi.h>
+#include <share.h>
 
 #include <algorithm>
 #include <cmath>
@@ -44,10 +52,12 @@
 #include <vector>
 
 #include "nvsdk_ngx.h"
+#include "../src/ngx_lifetime.h"
 #include <sl.h>
 #include <sl_dlss.h>
 #include <d3dcompiler.h>
 #pragma comment(lib,"d3dcompiler.lib")
+#pragma comment(lib,"dxguid.lib")
 
 namespace
 {
@@ -248,6 +258,25 @@ struct Gpu
 
 Gpu g;
 
+bool Memory(const char* phase, unsigned frame)
+{
+    IDXGIAdapter3* a = nullptr;
+    if (FAILED(g.adapter->QueryInterface(IID_PPV_ARGS(&a)))) return false;
+    DXGI_QUERY_VIDEO_MEMORY_INFO mem{};
+    const HRESULT hr = a->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mem);
+    a->Release();
+    if (FAILED(hr)) return false;
+    PROCESS_MEMORY_COUNTERS_EX p{};
+    p.cb = sizeof(p);
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&p), sizeof(p)))
+        return false;
+    const HRESULT device = g.device->GetDeviceRemovedReason();
+    Say("memory %s frame=%u local=%llu budget=%llu private=%llu device=0x%08X", phase, frame,
+        mem.CurrentUsage, mem.Budget, static_cast<unsigned long long>(p.PrivateUsage),
+        unsigned(device));
+    return SUCCEEDED(device);
+}
+
 bool CreateGpu()
 {
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&g.factory))))
@@ -278,6 +307,22 @@ bool CreateGpu()
         return false;
     g.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     return g.event != nullptr;
+}
+
+// A second D3D12CreateDevice normally returns the same object. Request a
+// separate instance without changing the game's default device factory.
+ID3D12Device* SecondDevice()
+{
+    const auto get = Proc<PFN_D3D12_GET_INTERFACE>(GetModuleHandleW(L"d3d12.dll"), "D3D12GetInterface");
+    ID3D12DeviceFactory* factory{};
+    if (!get || FAILED(get(CLSID_D3D12DeviceFactory, IID_PPV_ARGS(&factory)))) return nullptr;
+    ID3D12Device* device{};
+    if (SUCCEEDED(factory->SetFlags(D3D12_DEVICE_FACTORY_FLAG_DISALLOW_STORING_NEW_DEVICE_AS_SINGLETON)))
+        factory->CreateDevice(g.adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device));
+    factory->Release();
+    if (device != g.device) return device;
+    device->Release();
+    return nullptr;
 }
 
 // Runs what is recorded and waits for it; the list comes back open. False on failure.
@@ -479,12 +524,13 @@ std::wstring FindCore()
 using CoreInitExt = NVSDK_NGX_Result(__cdecl*)(unsigned long long, const wchar_t*, ID3D12Device*, int,
                                                const NVSDK_NGX_FeatureCommonInfo*);
 using AllocateParameters = NVSDK_NGX_Result(__cdecl*)(NVSDK_NGX_Parameter**);
+using DestroyParameters = NVSDK_NGX_Result(__cdecl*)(NVSDK_NGX_Parameter*);
 using CreateFeature = NVSDK_NGX_Result(__cdecl*)(ID3D12GraphicsCommandList*, NVSDK_NGX_Feature, NVSDK_NGX_Parameter*,
                                                  NVSDK_NGX_Handle**);
 using EvaluateFeature = NVSDK_NGX_Result(__cdecl*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*,
                                                    NVSDK_NGX_Parameter*, PFN_NVSDK_NGX_ProgressCallback);
 using ReleaseFeature = NVSDK_NGX_Result(__cdecl*)(NVSDK_NGX_Handle*);
-using Shutdown1 = NVSDK_NGX_Result(__cdecl*)(ID3D12Device*);
+using Shutdown1 = NgxLife::CoreShutdown1;
 
 unsigned g_ngxLines = 0;
 
@@ -510,6 +556,9 @@ struct Shown
 
 struct Options
 {
+    struct Change { unsigned frame; std::string setting; };
+    std::vector<Change> changes;
+    bool memory = false;
     std::wstring out;
     std::wstring snippets;
     std::vector<Shown> pictures;
@@ -549,6 +598,19 @@ bool ParseOptions(int argc, wchar_t** argv, Options* o)
             o->cuts = true;
         else if (arg == L"--gpu-time")
             o->gpuTime = true;
+        else if (arg == L"--memory")
+            o->memory = true;
+        else if (arg == L"--at" && hasValue)
+        {
+            const wchar_t* value = argv[++i];
+            wchar_t* end = nullptr;
+            const auto frame = wcstoul(value, &end, 10);
+            const auto* equals = *end == L':' ? wcschr(end + 1, L'=') : nullptr;
+            if (*value < L'0' || *value > L'9' || !frame || !equals || equals == end + 1 || !equals[1] ||
+                wcspbrk(value, L"\r\n") ||
+                (!o->changes.empty() && frame < o->changes.back().frame)) return false;
+            o->changes.push_back({frame, Utf8(end + 1)});
+        }
         else if (arg == L"--sky")
             o->sky = true;
         else if (arg == L"--exposure-gap")
@@ -623,15 +685,40 @@ std::set<unsigned> Captures(const std::string& spec, const std::vector<unsigned>
 
 constexpr int kFaulted = -1;
 
+// Only the disposable test host catches shutdown faults. Keep their location
+// even if the vendor runtime unloads itself before the test returns.
+int ShutdownFault(const EXCEPTION_POINTERS* fault)
+{
+    const auto* record = fault->ExceptionRecord;
+    const auto report = [](const void* pc) {
+        MEMORY_BASIC_INFORMATION mem{};
+        wchar_t path[MAX_PATH]{};
+        if (VirtualQuery(pc, &mem, sizeof(mem)) && mem.Type == MEM_IMAGE &&
+            GetModuleFileNameW(static_cast<HMODULE>(mem.AllocationBase), path, MAX_PATH) < MAX_PATH && path[0])
+        {
+            const auto* slash = wcsrchr(path, L'\\');
+            std::fprintf(stderr, "  %ls+0x%llX\n", slash ? slash + 1 : path,
+                         static_cast<unsigned long long>(uintptr_t(pc) - uintptr_t(mem.AllocationBase)));
+        }
+    };
+    std::fprintf(stderr, "NGX teardown exception 0x%08lX on thread %lu at\n",
+                 record->ExceptionCode, GetCurrentThreadId());
+    report(record->ExceptionAddress);
+    void* stack[24]{};
+    const auto count = CaptureStackBackTrace(1, 24, stack, nullptr);
+    for (unsigned i = 0; i < count; ++i) report(stack[i]);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 // A shutdown call under a structured exception handler (its own function: SEH cannot share a frame with objects
 // that need unwinding).
-template <typename Function, typename Argument> int Guarded(Function function, Argument argument)
+template <typename Function, typename... Args> int Guarded(Function function, Args... args)
 {
     __try
     {
-        return int(function(argument));
+        return int(function(args...));
     }
-    __except (EXCEPTION_EXECUTE_HANDLER)
+    __except (ShutdownFault(GetExceptionInformation()))
     {
         return kFaulted;
     }
@@ -653,7 +740,7 @@ int wmain(int argc, wchar_t** argv)
     if (!ParseOptions(argc, argv, &o))
         return Fail("usage: nrhost [--river] --out <folder> [--snippets <folder>] [--sdr] [--sky] [--exposure X] [--exposure-gap] [--pre-exposure X]\n"
                     "              [--fps F] [--cuts] [--gpu-time] [--frames N] [--capture last|all|I,J,...] [--set Key=Value]...\n"
-                    "              <picture.pfm>[*frames]...");
+                    "              [--memory] [--at frame:Key=Value]... <picture.pfm>[*frames]...");
     g_sdr = o.sdr;
     const std::wstring exeFolder = FolderOf(nullptr);
     const HMODULE ours = GetModuleHandleW(L"dxgi.dll");
@@ -694,35 +781,59 @@ int wmain(int argc, wchar_t** argv)
         lastOf.push_back(total - 1);
     }
     const unsigned w = pictures[0].width, h = pictures[0].height;
+    if (!o.changes.empty() && o.changes.back().frame >= total)
+        return Fail("--at frame exceeds test length");
     const std::set<unsigned> captures = Captures(o.capture, lastOf, total);
     Say("frames: %u in all, %ux%u %s, %zu pictures, %zu captured%s", total, w, h, o.sdr ? "SDR RGBA8" : "HDR RGBA16F",
         pictures.size(), captures.size(), o.fps > 0.0 ? "" : ", unpaced");
 
+    wchar_t caller[MAX_PATH]{};
+    const DWORD callerLength = GetEnvironmentVariableW(L"BZ_TEST_NGX_CALLER", caller, MAX_PATH);
+    if (callerLength && (callerLength >= MAX_PATH || callerLength < 3 || caller[1] != L':' ||
+                         (caller[2] != L'\\' && caller[2] != L'/') || !FileExists(caller)))
+        return Fail("BZ_TEST_NGX_CALLER requires an absolute path to the test DLL");
     sdk.river=o.river;
     if (!sdk.load(exeFolder)) return Fail("Streamline loader init failed");
+    if (callerLength && sdk.enabled) return Fail("unset BZ_REAL_SL for the NGX caller test");
     if (!CreateGpu())
         return Fail("no D3D12 device on an NVIDIA adapter");
     if (!sdk.start()) return Fail("Streamline device init failed");
     AllocateParameters allocate{};
+    DestroyParameters destroy{};
     CreateFeature create{};
     EvaluateFeature evaluate{};
     ReleaseFeature release{};
     Shutdown1 shutdown{};
     NVSDK_NGX_Result result{};
+    ID3D12Device* other{};
+    wchar_t test[2]{};
+    const bool dual = GetEnvironmentVariableW(L"BZ_TEST_NGX_SECOND_DEVICE", test, 2) == 1 && test[0] == L'1';
+    if (dual && sdk.enabled) return Fail("unset BZ_REAL_SL for the second device test");
+    const wchar_t* paths[] = { o.snippets.c_str() };
+    NVSDK_NGX_FeatureCommonInfo info{};
     if (!sdk.enabled)
     {
         const std::wstring corePath = FindCore();
         const HMODULE core = corePath.empty() ? nullptr : LoadLibraryW(corePath.c_str());
         if (core == nullptr)
             return Fail("the driver's _nvngx.dll was not found or did not load");
-        const auto init = Proc<CoreInitExt>(core, "NVSDK_NGX_D3D12_Init_Ext");
+        auto init = Proc<CoreInitExt>(core, "NVSDK_NGX_D3D12_Init_Ext");
+        if (callerLength)
+        {
+            // Leave the test module loaded through NGX shutdown, like an engine plug-in.
+            const HMODULE plugin = LoadLibraryW(caller);
+            if (!plugin || !(init = Proc<CoreInitExt>(plugin, "BzTestNgxInit")))
+                return Fail("could not load test caller or BzTestNgxInit");
+            Say("NGX caller: %s", Utf8(caller).c_str());
+        }
         allocate = Proc<AllocateParameters>(core, "NVSDK_NGX_D3D12_AllocateParameters");
+        destroy = Proc<DestroyParameters>(core, "NVSDK_NGX_D3D12_DestroyParameters");
         create = Proc<CreateFeature>(core, "NVSDK_NGX_D3D12_CreateFeature");
         evaluate = Proc<EvaluateFeature>(core, "NVSDK_NGX_D3D12_EvaluateFeature");
         release = Proc<ReleaseFeature>(core, "NVSDK_NGX_D3D12_ReleaseFeature");
         shutdown = Proc<Shutdown1>(core, "NVSDK_NGX_D3D12_Shutdown1");
         if (init == nullptr || allocate == nullptr || create == nullptr || evaluate == nullptr || release == nullptr ||
-            shutdown == nullptr)
+            destroy == nullptr || shutdown == nullptr)
             return Fail("the core lacks an export this needs");
 
         wchar_t local[MAX_PATH] = L"";
@@ -730,8 +841,6 @@ int wmain(int argc, wchar_t** argv)
         const std::wstring data = std::wstring(local) + L"\\Banana-Zero\\nrhost";
         CreateDirectoryW((std::wstring(local) + L"\\Banana-Zero").c_str(), nullptr);
         CreateDirectoryW(data.c_str(), nullptr);
-        const wchar_t* paths[] = { o.snippets.c_str() };
-        static NVSDK_NGX_FeatureCommonInfo info = {};
         info.PathListInfo.Path = paths;
         info.PathListInfo.Length = 1;
         info.LoggingInfo.LoggingCallback = &OnNgxLog;
@@ -739,7 +848,15 @@ int wmain(int argc, wchar_t** argv)
         info.LoggingInfo.DisableOtherLoggingSinks = true;
         result = init(0x42414E41ull, data.c_str(), g.device, NVSDK_NGX_Version_API, &info);
         if (result != NVSDK_NGX_Result_Success)
-            return Fail("core Init_Ext -> 0x%08X", unsigned(result));
+            return Fail("core %s -> 0x%08X", callerLength ? "via BzTestNgxInit" : "Init_Ext", unsigned(result));
+        if (dual)
+        {
+            other = SecondDevice();
+            if (!other) return Fail("no second D3D12 device on this adapter");
+            result = init(0x42414E41ull, data.c_str(), other, NVSDK_NGX_Version_API, &info);
+            if (result != NVSDK_NGX_Result_Success) return Fail("second Init -> 0x%08X", unsigned(result));
+            Say("two distinct D3D12 devices initialized on one adapter");
+        }
         Say("core: %s, DLSS from %s", Utf8(corePath).c_str(), Utf8(o.snippets).c_str());
     }
 
@@ -826,7 +943,7 @@ int wmain(int argc, wchar_t** argv)
     ID3D12QueryHeap* timer = nullptr;
     ID3D12Resource* stamps = nullptr;
     UINT64 hz = 0;
-    std::vector<double> timings;
+    std::vector<double> timings, recording;
     if (o.gpuTime)
     {
         D3D12_QUERY_HEAP_DESC desc = {};
@@ -847,8 +964,35 @@ int wmain(int argc, wchar_t** argv)
     unsigned failures = 0, written = 0;
     size_t shown = size_t(-1);
     Picture out[2] = { { w, h, std::vector<float>(size_t(w) * h * 3) }, { w, h, std::vector<float>(size_t(w) * h * 3) } };
+    size_t change = 0;
+    bool measured = true;
+    const auto sample = [&](const char* phase, unsigned frame) {
+        if (o.memory && !Memory(phase, frame))
+        {
+            Say("FAIL: memory or device check at %s frame %u", phase, frame);
+            measured = false;
+        }
+    };
+    sample("begin", 0);
     for (unsigned frame = 0, pic = 0; frame < total; ++frame)
     {
+        if (change < o.changes.size() && o.changes[change].frame == frame)
+        {
+            sample("before", frame);
+            while (change < o.changes.size() && o.changes[change].frame == frame)
+            {
+                const auto& setting = o.changes[change++].setting;
+                Say("settings frame=%u %s", frame, setting.c_str());
+                o.sets.push_back(setting);
+            }
+            const auto ini = exeFolder + L"\\dlssnr.ini";
+            const auto temp = ini + L".nrhost.tmp";
+            if (!WriteIni(temp, o.sets) || !MoveFileExW(temp.c_str(), ini.c_str(), MOVEFILE_REPLACE_EXISTING))
+                return Fail("could not update test ini at frame %u", frame);
+            // The real worker polls every 250 ms. Check the plug-in log as well
+            // as this host's results to verify that the changes were consumed.
+            Sleep(350);
+        }
         while (pic + 1 < pictures.size() && frame >= firstOf[pic + 1])
             ++pic;
         const bool newPicture = shown != pic;
@@ -899,16 +1043,24 @@ int wmain(int argc, wchar_t** argv)
                 p->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, o.preExposure);
             if (exposure != nullptr)
                 p->Set(NVSDK_NGX_Parameter_ExposureTexture, gap ? nullptr : exposure);
+            LARGE_INTEGER cpuStart{};
             if (timer && &s == &sr[0])
+            {
                 g.list->EndQuery(timer, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                QueryPerformanceCounter(&cpuStart);
+            }
             if (testLate.active && &s == &sr[0])
                 result = testLate.sr(frame, evaluate, s.handle, p);
             else
                 result = evaluate(g.list, s.handle, p, nullptr);
             if (timer && &s == &sr[0])
             {
+                LARGE_INTEGER cpuEnd;
+                QueryPerformanceCounter(&cpuEnd);
                 g.list->EndQuery(timer, D3D12_QUERY_TYPE_TIMESTAMP, 1);
                 g.list->ResolveQueryData(timer, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, stamps, 0);
+                if (frame >= 32)
+                    recording.push_back(1.0e6 * double(cpuEnd.QuadPart - cpuStart.QuadPart) / double(frequency.QuadPart));
             }
             if (result != NVSDK_NGX_Result_Success)
             {
@@ -926,7 +1078,9 @@ int wmain(int argc, wchar_t** argv)
                 Barrier(s.output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
         if (!Submit("frame"))
-            return Fail("frame %u did not run", frame);
+            return Fail("frame %u did not run, device=0x%08X", frame, unsigned(g.device->GetDeviceRemovedReason()));
+        if (frame % 16 == 0 || frame + 1 == total || (change && o.changes[change - 1].frame == frame))
+            sample("frame", frame);
         if (sdk.failed) return Fail("late display tag or frame acquire failed");
         if (testLate.flip && FAILED(testLate.flip->Present(0,0))) return Fail("headless present failed");
         if (testLate.active && capture && !testLate.dump(o.out, frame))
@@ -984,15 +1138,62 @@ int wmain(int argc, wchar_t** argv)
                 sum += ms;
             Say("GPU SR+NR ms (%zu frames, 32 warmup): mean %.4f p50 %.4f p95 %.4f p99 %.4f max %.4f", n,
                 sum / double(n), timings[n / 2], timings[n * 95 / 100], timings[n * 99 / 100], timings.back());
+            if (recording.size() == n)
+            {
+                std::sort(recording.begin(), recording.end());
+                Say("CPU SR+NR recording us (%zu frames, 32 warmup): p50 %.2f p95 %.2f p99 %.2f", n,
+                    recording[n / 2], recording[n * 95 / 100], recording[n * 99 / 100]);
+            }
         }
     }
 
-    if (sdk.enabled) return sdk.stop() && failures==0 ? 0 : 1;
-    // As a game ends: the features released, then the core shut down (dxgi.dll shuts the model down first).
+    if (sdk.enabled)
+    {
+        const bool ok = sdk.stop();
+        sample("shutdown", total);
+        return ok && !failures && measured ? 0 : 1;
+    }
+    // The host owns shutdown. The plug-in releases its private features and parameters first.
     for (Sr& s : sr)
+    {
         if (Guarded(release, s.handle) != int(NVSDK_NGX_Result_Success))
+        {
             Say("SR ReleaseFeature failed");
-    const int down = Guarded(shutdown, g.device);
+            ++failures;
+        }
+        if (Guarded(destroy, s.params) != int(NVSDK_NGX_Result_Success))
+        {
+            Say("SR DestroyParameters failed");
+            ++failures;
+        }
+    }
+    unsigned otherState{};
+    if (other)
+    {
+        const int rc = Guarded(shutdown, other, &otherState);
+        other->Release();
+        Say("secondary Shutdown1 -> 0x%08X, output %u", unsigned(rc), otherState);
+        if (rc != int(NVSDK_NGX_Result_Success)) return Fail("secondary shutdown failed");
+    }
+    unsigned remaining{};
+    const int down = Guarded(shutdown, g.device, &remaining);
+    Say("core Shutdown1 output: %u", remaining);
+    sample("shutdown", total);
+    if (dual && !otherState && down == int(NVSDK_NGX_Result_FAIL_NotInitialized))
+    {
+        // The same adapter can lose both instances. Accept this result only
+        // if the plug-in recognized the loss before the main close.
+        FILE* log = _wfsopen((exeFolder + L"\\dlssnr.log").c_str(), L"rb", _SH_DENYNO);
+        if (!log) return Fail("cannot read adapter log during shutdown");
+        char line[2048];
+        bool detached = false;
+        while (std::fgets(line, sizeof line, log))
+            if (std::strstr(line, "another device shut down the shared NGX instance")) detached = true;
+        std::fclose(log);
+        if (!detached) return Fail("main Shutdown1 -> NotInitialized without shared shutdown detection");
+        Say("main Shutdown1 -> NotInitialized after verified shared shutdown");
+        return !failures && measured ? 0 : 1;
+    }
     Say("core Shutdown1 -> %s", down == kFaulted ? "faulted" : down == int(NVSDK_NGX_Result_Success) ? "ok" : "failed");
-    return failures == 0 ? 0 : 1;
+    return !failures && measured && down == int(NVSDK_NGX_Result_Success) ? 0 : 1;
 }

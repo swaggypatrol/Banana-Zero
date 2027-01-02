@@ -1,24 +1,19 @@
 # Code signing policy
 
-**Status:** Banana-Zero has applied to the [SignPath Foundation](https://signpath.org) for free code signing of its
-releases. Until that is set up, release DLLs are not signed. Once it is, this page and the README will say:
-"Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
-[SignPath Foundation](https://signpath.org)".
+Banana-Zero has applied to the [SignPath Foundation](https://signpath.org) for free code signing.
+The release plug-in remains unsigned while setup is pending. Once signing is active, this page and
+the README will credit the service with the wording “Free code signing provided by
+[SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org)”.
 
-## What is signed
+## Signing scope
 
-Only Banana-Zero's own binaries, built from this repository:
+Only Banana-Zero's `dxgi.dll` is eligible for signing. The [build workflow](../.github/workflows/build.yml)
+compiles the tagged commit on a GitHub-hosted Windows machine. It checks the embedded `git describe`
+stamp and records the file size and SHA-256 digest before uploading the DLL. Before approving a signing
+request, the maintainer must run the [GPU tests](../GUIDE.md#tests) and play the tested games with that
+same binary on an NVIDIA RTX 50 PC.
 
-- `dxgi.dll`
-- `banana.nvngx.dll`
-
-They are built by the `build` workflow (`.github/workflows/build.yml`) on a GitHub-hosted Windows machine, from the
-tagged commit of a release, with no manual step between the source and the binary. The build stamps both DLLs with
-`git describe` of that commit, and the workflow checks the stamp. Before a release is approved for signing, the same
-build is tested on an NVIDIA RTX 50 PC (the GPU tests in the README) and played in the tested games.
-
-Nothing else is signed. In particular NVIDIA's `nvngx_dlssnr.dll`, which users supply themselves, is not part of the
-release and is never signed by this project.
+Users supply NVIDIA's `nvngx_dlssnr.dll` separately. Banana-Zero never distributes or signs it.
 
 ## Team roles
 
@@ -41,5 +36,6 @@ and, when asked for, frame dumps under `%LOCALAPPDATA%\Banana-Zero`.
 
 ## Installing and removing
 
-Banana-Zero has no installer and changes no system setting. It is installed by copying its two DLLs into a game's
-folder, and removed by deleting them along with the files named above (README, "Installation").
+Banana-Zero has no installer and changes no system setting. Copy its `dxgi.dll` beside the game executable.
+Follow the [upgrade and removal instructions](../GUIDE.md#upgrading-and-removing-banana-zero) to remove
+the plug-in or retire a companion DLL from an earlier version.

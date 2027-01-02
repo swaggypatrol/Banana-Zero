@@ -13,7 +13,7 @@ This is a standalone D3D12 experiment in `nrprobe`. It uses the probe's own NGX 
 
 ## Reproduction
 
-Use an isolated directory per run. The binary probe refuses to overwrite its outputs. Build the usual x64 Release bridge first, then build `tests/nrprobe.vcxproj` using MSBuild with Windows SDK 10.0.26100 and Python on PATH. Use a trusted local copy of the specified model. A different DLL, preset, device or driver needs fresh calibration. A successful allocation-size check alone is insufficient.
+Use an isolated directory per run. The binary probe refuses to overwrite its outputs. Build `tests/nrprobe.vcxproj` directly in x64 Release using MSBuild with Windows SDK 10.0.26100 and Python on PATH. Use a trusted local copy of the specified model. A different DLL, preset, device or driver needs fresh calibration. A successful allocation-size check alone is insufficient.
 
 The tested local environment used Python 3.12, torch 2.9.1+cu128, transformers 4.57.3, safetensors 0.8.0, numpy 2.2.6 and Pillow 13.0.0. The teacher directory has the local config and safetensors from revision `489d5cd81a0b59fab9b7ea758d3548ebe99677da`. The observed SHA-256 of `model.safetensors` was `6ae39addd01de6b1b8bde2cf677d43a5cd733424b8d186de3f95d1c51fee23f9`. Observe the teacher's license terms. The lab uses local files only.
 

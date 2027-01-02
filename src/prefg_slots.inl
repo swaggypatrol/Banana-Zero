@@ -1,14 +1,13 @@
 // DLSS-G reads an immutable SRV, on a possibly different queue. Never write
 // Streamline's tagged textures. No address is retained for dereferencing.
-struct FGSlot
+struct FGSlot : NrFGUse
 {
     Texture image{};
     Buffer completed{};
-    uint64_t serial{},writer{};
+    uint64_t serial{};
     uintptr_t scene{},mask{},display{};
-    unsigned stamp{};
     D3D12_RESOURCE_STATES resting{};
-    bool pending{},prepared{},busy{};
+    bool pending{};
 };
 struct FGPool
 {
@@ -19,6 +18,10 @@ struct FGPool
     D3D12_COMMAND_LIST_TYPE type{};
     bool recent{},failed{};
 } fg;
+
+// Session exclusion drains CPU borrowers. Cross-queue GPU reads may outlive
+// both EvaluateFeature and Shutdown1, so keep the actual slots and stamps.
+std::atomic<bool> fgRetiring{};
 constexpr auto FGRead(D3D12_COMMAND_LIST_TYPE type)
 {
     return type==D3D12_COMMAND_LIST_TYPE_COMPUTE ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE :
@@ -26,10 +29,7 @@ constexpr auto FGRead(D3D12_COMMAND_LIST_TYPE type)
 }
 bool FGReturned(const FGSlot& slot)
 {
-    if(slot.busy) return false;
-    if(slot.prepared && !Landed(slot.writer)) return false;
-    return !slot.stamp || (slot.completed.mapped &&
-        *reinterpret_cast<volatile const uint32_t*>(slot.completed.mapped)==slot.stamp);
+    return slot.Returned(slot.completed.mapped, Landed);
 }
 Texture* StartFG(ID3D12GraphicsCommandList* list,unsigned serial,const Settings& s,DXGI_FORMAT fmt,
                  unsigned w,unsigned h,uintptr_t scene,uintptr_t mask,uintptr_t display)
@@ -71,13 +71,25 @@ void EndFG(ID3D12GraphicsCommandList* list,Texture* scene,bool ok)
     slot.pending=ok;
     fg.prepared+=ok;
 }
+bool CollectFG()
+{
+    bool pending = false;
+    for(auto& q:fg.slots)
+    {
+        if(!FGReturned(q)) { pending = true; continue; }
+        if(q.image.resource)q.image.resource->Release();
+        DropBuffer(&q.completed);
+        q={};
+    }
+    if(!pending) fg={};
+    return pending;
+}
 void CloseFG()
 {
     Log("PreFG totals: calls=%u eligible=%u prepared=%u shared=%u errors=%u",fg.seen,fg.eligible,fg.prepared,fg.shared,fg.errors);
-    for(auto& q:fg.slots)
+    if(CollectFG())
     {
-        if(q.image.resource)q.image.resource->Release();
-        DropBuffer(&q.completed);
+        fgRetiring.store(true, std::memory_order_release);
+        Log("PreFG: retaining in-flight images until producer and consumer markers land");
     }
-    fg={};
 }

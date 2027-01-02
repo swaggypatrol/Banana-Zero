@@ -96,7 +96,10 @@ void FullInputs()
 }
 bool OverlayOpen(ID3D12GraphicsCommandList*) { return true; }
 void OverlayClose() {}
-void OverlayRelease() {}
+static unsigned overlayReleases{};
+static ID3D12Device* overlayDevice = reinterpret_cast<ID3D12Device*>(&overlayReleases);
+ID3D12Device* OverlayDevice() { return overlayDevice; }
+void OverlayRelease() { ++overlayReleases; }
 ImTextureID OverlayPreviewTexture(ID3D12Resource*, unsigned, DXGI_FORMAT) { return ImTextureID(0); }
 bool OverlayFrameSize(unsigned* width, unsigned* height)
 {
@@ -921,7 +924,30 @@ void TestEvaluateCommit()
 // Stop the writer after it has taken a snapshot but before it touches the file.
 void TestShutdownSave()
 {
+    const unsigned before = overlayReleases;
+    MenuSetOpen(true);
+    MenuBeforeCoreShutdown(reinterpret_cast<ID3D12Device*>(&g_fakeStatus));
+    MenuLock();
+    const bool stillOpen = MenuModelLocked().open;
+    MenuUnlock();
+    Check(stillOpen && overlayReleases == before, "shutdown: a probe device leaves the main menu open");
+    MenuBeforeCoreShutdown(OverlayDevice());
+    Check(overlayReleases == before + 1, "shutdown: the owning device drains the overlay");
     MenuBeforeCoreShutdown(); // drain any save from the preceding test
+    auto* const mainDevice = overlayDevice;
+    overlayDevice = nullptr;
+    const auto closed = overlayReleases;
+    WriteAll(g_ini, "WhiteEV = 0\r\nMenuKey = None\r\n");
+    SettingsLoad(g_ini);
+    MenuOnEvaluate(nullptr);
+    MenuLock();
+    MenuModelLocked().draft.whiteEV = 0.75f;
+    MenuCommitLocked("without overlay");
+    MenuUnlock();
+    MenuBeforeCoreShutdown(reinterpret_cast<ID3D12Device*>(&g_fakeStatus), true);
+    Check(overlayReleases == closed, "shutdown: a probe cannot drain a menu with only a recorder device");
+    MenuBeforeCoreShutdown(mainDevice);
+    Check(SettingsLoad(g_ini).whiteEV == 0.75f, "shutdown: the draft is saved without opening the overlay");
     for (const bool editAgain : { false, true })
     {
         WriteAll(g_ini, "WhiteEV = 0\r\nMenuKey = None\r\nToggleKey = None\r\nFreezeKey = None\r\n");
@@ -942,8 +968,8 @@ void TestShutdownSave()
         Check(WaitForSingleObject(g_writerPaused, 5000) == WAIT_OBJECT_0, "shutdown: writer holds the first edit");
         if (editAgain)
             edit(1.25f);
-        std::thread shutdown([done] {
-            MenuBeforeCoreShutdown();
+        std::thread shutdown([done, mainDevice] {
+            MenuBeforeCoreShutdown(mainDevice);
             SetEvent(done);
         });
         Check(WaitForSingleObject(done, 100) == WAIT_TIMEOUT, "shutdown: waits even for an already queued save");
@@ -955,6 +981,8 @@ void TestShutdownSave()
         CloseHandle(g_resumeWriter);
         g_writerPaused = g_resumeWriter = nullptr;
     }
+    Check(overlayReleases == closed + 3, "shutdown: saves drain even without an overlay device");
+    overlayDevice = mainDevice;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
