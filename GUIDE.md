@@ -202,7 +202,8 @@ substantially. The game can still apply its own post-processing.
   game data the meter estimates white from the scene. The same curve is used for decoding.
 - A large NR excess in the previous frame's broad bright band can request up to 0.18 EV of extra
   headroom. The request is bounded afresh each frame. Manual grading never feeds the meter. Cuts
-  restart adaptation. Late HDR10, scRGB and display-encoded SDR skip this input fit.
+  restart adaptation. A slow frame by itself no longer resets white if the sequence
+  and scene are continuous. Late HDR10, scRGB and display-encoded SDR skip this input fit.
 - After NR, up to 10,368 scene samples compare the original input with NR before highlight protection and
   grading. The curve follows the shadow floor, bright shoulder and upper tail more closely than
   midtones. It scales linear RGB together, limits the change to 0.95 EV and smooths the corrections

@@ -14,7 +14,7 @@ void TestInputFit()
     u.linear = u.useExposure = true;
     u.exposure = u.whiteScale = 1;
     u.frame = 1;
-    const auto draw = [&](float level, UINT lamps, bool cut) {
+    const auto draw = [&](float level, UINT lamps, bool cut, float elapsed=1.f/60) {
         ++u.frame;
         for (UINT y = 0; y < h; ++y)
             for (UINT x = 0; x < w; ++x)
@@ -28,7 +28,7 @@ void TestInputFit()
         auto c = Constants(s, u, NR_STATS_INPUT_FIT);
         c.flags |= NR_FLAG_AUTO_INPUT;
         if (cut) c.flags |= NR_FLAG_SCENE_RESET;
-        c.seconds = 1.f/60;
+        c.seconds = elapsed;
         Dispatch(g.stats, table, c, 1, 1);
         Barrier(meter, uav, srv);
         c.mode = NR_MODE_ENCODE;
@@ -86,6 +86,14 @@ void TestInputFit()
     const auto missing = draw(.125f, 0, false);
     Check(invalid[0] > 0 && invalid[3] == 0 && invalid[0] == 4 * missing[0] && missing[1] == invalid[1],
           "auto HDR: invalid and missing exposure fall back, pre-exposure follows exactly");
+    const auto reveal = draw(.125f, 84, false, .40f);
+    const auto step = std::log2(missing[0]/reveal[0]);
+    Check(step > 0 && step <= .0551f && std::fabs(reveal[1]-missing[1]) < .012f,
+          "auto HDR: stalled frame with unchanged midtones and a bright reveal advances %.5f EV", step);
+    const auto jump = draw(4.f, 84, false, .4f);
+    const auto reset = draw(4.f, 84, true, .4f);
+    Check(jump[0]==reset[0] && jump[1]==reset[1] && jump[0] < reveal[0]/8,
+          "auto HDR: a real cut still reacquires immediately after a stalled frame");
     history->Release();
     meter->Release();
     Drop(s);
