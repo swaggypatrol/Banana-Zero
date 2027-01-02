@@ -917,7 +917,12 @@ void FitInput(uint gi)
     const float old = gScene[uint2(4,0)];
     const float knee = gScene[uint2(1,0)];
     const float2 previous = float2(gScene[uint2(5,0)], gScene[uint2(6,0)]);
-    const bool history = !(g.flags & NR_FLAG_SCENE_RESET) && g.seconds > 0 && g.seconds <= 0.25 &&
+    // The meter carries scene statistics, not reprojected image pixels.
+    // A single slow consecutive frame is not a cut. Dropping the reference
+    // here let a sky reveal spend all three stops of headroom in one frame.
+    // Keep explicit resets, continuity, the content cut and the normal
+    // rate-limited update below, even when a frame stalled.
+    const bool history = !(g.flags & NR_FLAG_SCENE_RESET) && g.seconds > 0 &&
                          gScene[uint2(7,0)] == float((g.frame-1u) & 0xffffffu) &&
                          abs(old) <= 24.0 && knee >= 0.5 && knee <= 0.95;
     const float2 shift = levels.xy - previous;

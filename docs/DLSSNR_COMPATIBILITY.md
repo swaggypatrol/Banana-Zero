@@ -125,12 +125,15 @@ isolated unchanged pixels use the same nonnegative reference that the network sa
 its original signed input and excludes out-of-range samples.
 
 As the negative channel grows from zero to 2.5% of the peak, the colour result fades to a luminance
-change on the original signed RGB. The relative change `d` is limited by `d / (1 + 4 abs(d))`.
+change on the original signed RGB. Below the highlight transition, the relative change `d`
+is limited by `d / (1 + 4 abs(d))`.
 Opposing neighbours at 1 texel or the scaled display radius must support texture, so fine 2px
-patterns at 4K/8K do not alias away. The gain fades with sky coverage and with peak channel
-brightness from 203 to 406 cd/m². Once the fade to luminance is complete, flat patches and scRGB
-values outside BT.2020 retain the game value. Preserving chromaticity here also limits the effect of
-manual hue changes on these saturated colours. SDR and the SR/RR scene path keep their old behaviour.
+patterns at 4K/8K do not alias away. At high component peaks, the original light carries the
+same bounded local contrast as a scene-linear HDR input, including on a bright sky. There is
+no scene cutoff at 406 cd/m². The manual grade fades out between 203 and 406 cd/m². Once
+the fade to luminance is complete, flat patches and scRGB values outside BT.2020 retain the
+game value. Native UI validation requires covered bright HUD pixels to stay identical while
+allowing the bounded change in uncovered light.
 
 `shadertest` compares equal ramps just either side of zero green with range matching active. On an
 RTX 5090, the largest gain step at that boundary fell from 0.5201 to 0.0026 EV for a synthetic

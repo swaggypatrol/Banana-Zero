@@ -189,10 +189,15 @@ float3 DirectOutput(float3 encoded, float3 proxy, float3 frame, float white, boo
 float3 ManualColour(float3 result, float3 source, float white, bool linearHdr)
 {
     const float top = linearHdr ? kMaxOutput : 1.0;
+    const float3 ungraded = result;
     if ((g.flags & NR_FLAG_BANDS) != 0)
         result = SelectiveColour(linearHdr ? result : saturate(result), source, white, top);
     if ((g.flags & NR_FLAG_GRADE) != 0)
         result = GradeColour(linearHdr ? result : saturate(result), top);
+    // Protect neutral emitters from the manual grade, including on an
+    // original sky. Never fade out the scene's signed detail with it.
+    if (g.flags & NR_FLAG_LATE_HDR)
+        result = lerp(result, ungraded, smoothstep(white,2.0*white,Max3(source)));
     return linearHdr ? result : SrgbEncode(saturate(result));
 }
 
@@ -386,7 +391,7 @@ float3 MatchRange(float3 light, float3 source, float white, bool linearHdr)
 // A bright light keeps its immediate response. Both lighting paths meet in linear light.
 // Their highlights are protected separately and the player's manual grade is applied once.
 float3 ProtectOutput(float3 direct, float3 frame, float white, bool linearHdr, float exposure,
-                     float sky, float3 skyLight)
+                     float sky, float3 skyLight, float2 band)
 {
     const float3 source = linearHdr ? frame : SrgbDecode(saturate(frame));
     float3 light = linearHdr ? direct : SrgbDecode(saturate(direct));
@@ -402,7 +407,7 @@ float3 ProtectOutput(float3 direct, float3 frame, float white, bool linearHdr, f
     }
     const float3 uncorrected = light;
     light = MatchRange(light, source, white, linearHdr);
-    if (sky == 0.0 && factor == 1.0 && all(light == uncorrected) &&
+    if (band.x < 0 && sky == 0.0 && factor == 1.0 && all(light == uncorrected) &&
              (g.flags & (NR_FLAG_GRADE | NR_FLAG_BANDS)) == 0)
         return direct; // preserve even the SDR code values exactly
     if (sky > 0.0)
@@ -418,6 +423,10 @@ float3 ProtectOutput(float3 direct, float3 frame, float white, bool linearHdr, f
         }
         light = sky >= 1.0 ? skyLight : lerp(light, skyLight, sky);
     }
+    // The same residual covers a marked sky, linear RR depth with no
+    // clear value and the boundary between the sky and a surface.
+    if (band.x >= 0) light = NrLightMix(source, light, band, white,
+                                       (g.reserved & (NR_MATCH_RANGE | NR_LOCAL_HDR)) != 0);
     return ManualColour(light, source, white, linearHdr);
 }
 
@@ -723,6 +732,28 @@ float4 DumpProxy(uint2 id, bool linearHdr)
 // 256 distributed points this frame before applying any change, on the GPU.
 #include "material.hlsli"
 #include "nr_layers.hlsli"
+
+float4 NrLightTap(int2 q)
+{
+    const bool scaled = Scaled();
+    const bool nativeUI = (g.flags & NR_FLAG_UI_NATIVE) != 0;
+    int2 size = scaled ? int2(g.modelWidth,g.modelHeight) : int2(g.width,g.height);
+    q = clamp(q, 0, size-1);
+    float3 a = gProxy.Load(int3(q,0)).rgb;
+    float3 b = gModel.Load(int3(q,0)).rgb;
+    // Budgeted UI has already been uncovered on the model grid. The
+    // native full-size path still has the packed HUD. Do not sample ink.
+    if (nativeUI && !scaled)
+    {
+        float4 u = gRaw.Load(int3(q + int2(g.baseX,g.baseY),0));
+        if (DisplayCoverage(u) > .001) return float4(0,0,0,16);
+        b = RecoverScene(a,b,u.rgb,1.0);
+    }
+    if (g.reserved & NR_COMBINE_LAYERS)
+        b = ApplyLayers(q,b,nativeUI);
+    if (!all(isfinite(a)) || !all(isfinite(b))) return float4(0,0,0,16);
+    return float4(a, NrCodeGain(a,b));
+}
 
 // One thread per 4x4 focus site. Reference and preceding outputs stay on
 // the GPU. Only per-site errors leave it, never colour samples. Identical
@@ -1071,8 +1102,8 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
             float difference = Max3(abs(back.rgb-rawFrame.rgb));
             agreement *= 1.0-smoothstep(.001,.005,difference);
         }
-        // Uncovered scene light already fades back to the original peak
-        // through LateResult. Only covered bright pixels need a UI bypass.
+        // Uncovered peaks still carry signed scene detail. Keep the HUD
+        // bypass identical to the coverage threshold in UiPixels.
         bool hot = ((g.flags & NR_FLAG_LATE_PQ) && max(Max3(back.rgb),Max3(rawFrame.rgb)) >= 669.5/1023.0) ||
                    ((g.flags & NR_FLAG_LATE_SCRGB) && max(Max3(back.rgb),Max3(rawFrame.rgb)) >= 406.0/80.0);
         if (!(agreement>0) || visible <= 0.01 || (hot && (measuring || ui.a > 0.001)) || !all(isfinite(back)) || !all(isfinite(frame)) ||
@@ -1146,7 +1177,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
         // An isolated pixel can round to the proxy code at a curve crossing.
         // It must receive the same global correction as its neighbours.
         else if (all(isfinite(model)) && (changed || useSky || (protect &&
-                 (grade || exposure != 1.0 || g.nrContrast > 0.0 || (g.reserved & NR_MATCH_RANGE)))))
+                 (grade || exposure != 1.0 || g.nrContrast > 0.0 || (g.reserved & (NR_MATCH_RANGE | NR_LOCAL_HDR))))))
         {
             // Match against the proxy's reference through the 709 boundary, including
             // GameLight, SkyLighting and isolated unchanged pixels. Keep the signed
@@ -1164,7 +1195,18 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
             }
             else if (sky < 1.0 && changed)
                 direct = DirectOutput(model, proxy, frame.rgb, white, linearHdr);
-            const float3 output = protect ? ProtectOutput(direct, reference, white, linearHdr, exposure, sky, skyLight) : direct;
+            float2 band = float2(-1,0);
+            bool matched = (g.reserved & (NR_MATCH_RANGE | NR_LOCAL_HDR)) != 0;
+            if (!measuring && protect && linearHdr && (matched || lateHdr))
+            {
+                band.x = NrLightWeight(Max3(reference),white,matched);
+                [branch] if (band.x > 0 && (!withUI || ui.a <= .001) && all(isfinite(proxy)))
+                {
+                    float2 posModel = Scaled() ? (float2(id.xy)+.5)/float2(g.stepX,g.stepY)-.5 : float2(id.xy);
+                    band.y = NrLightDetail(posModel,proxy,model,Scaled());
+                }
+            }
+            const float3 output = protect ? ProtectOutput(direct, reference, white, linearHdr, exposure, sky, skyLight, band) : direct;
             if (!lateHdr || any(output != reference))
             {
                 wideSurface = 1.0 - sky;
@@ -1262,7 +1304,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint
                     float3 scene = LateDecode(mapped);
                     float3 shown = LateDecode(back.rgb);
                     float3 candidate = shown + visible*(scene-frame.rgb);
-                    float limit = max(Max3(shown),2.0*white);
+                    float limit = max(Max3(shown)*1.10,2.0*white);
                     candidate *= min(1.0,limit/max(1e-6,Max3(candidate)));
                     if (all(isfinite(candidate))) raw = all(back.rgb == rawFrame.rgb) && ui.a == 0.0 ? mapped : LateEncode(candidate);
                 }

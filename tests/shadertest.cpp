@@ -1066,6 +1066,7 @@ struct Setup
     float nrContrast = 90.0f;
     bool nrSky = true;
     bool matchRange = false;
+    bool localHdr = false;
     UINT splitX = 0;
     UINT transfer = 0;
 };
@@ -1129,6 +1130,7 @@ NrConstants Constants(const Scene& s, const Setup& u, uint32_t mode)
     if (c.modelWidth != s.width || c.modelHeight != s.height)
         c.flags |= NR_FLAG_SCALED;
     c.splitX = u.splitX;
+    if (u.localHdr) c.reserved |= NR_LOCAL_HDR;
     if (c.castColour > 0.0f)
         c.flags |= NR_FLAG_CAST;
     return c;
@@ -3510,7 +3512,7 @@ void TestExposureStability(const Format& f)
             const auto pulse = draw(Mode::Scene, 1.0f, (i & 1) ? 0.78f : 0.83f, !(i & 1), false);
             skyStep = std::max(skyStep, std::fabs(std::log2(value(pulse, 90) / (input * after))));
         }
-        Check(before < 0.78f && after > 0.82f && after < 0.98f && skyStep < 0.04f &&
+        Check(before > .97f && after >= before && after <= 1.001f && skyStep < 0.012f &&
                   !std::memcmp(manual.data() + at(32, 8), overcast.data() + at(32, 8), f.bytes),
               "sky range: %s overcast %.3fx -> %.3fx, pulse %.4f EV, wall unchanged", f.name, before, after, skyStep);
         skyCurve = {};
@@ -4577,7 +4579,11 @@ void TestWideDisplay()
                 const auto& a=s.Frame(x,y);
                 const auto& b=out[(y+s.baseY)*s.textureWidth+s.baseX+x];
                 retained &= Finite(b) && a.a==b.a;
-                if(x<48) retained &= a.r==b.r && a.g==b.g && a.b==b.b;
+                if(x<48 && (a.r!=b.r || a.g!=b.g || a.b!=b.b))
+                {
+                    if(retained) Say("wide sample %u,%u: %.6f %.6f %.6f -> %.6f %.6f %.6f",x,y,a.r,a.g,a.b,b.r,b.g,b.b);
+                    retained=false;
+                }
                 if(y==0 || y+1==s.height || x<48) continue;
                 const float k=Luma(b)/Luma(a);
                 if(x<80 || x>=152)
@@ -4860,7 +4866,8 @@ void TestPurePlus(const Format& f)
     Check(ramp && steps >= 8 && hot < read(direct, 47).r &&
               std::fabs(hot / WhiteOf(u) - expected) < (f.dxgi == kSmall.dxgi ? 0.025f : 0.01f),
           "range: %s smooth extreme ramp, colour ratios intact, %u steps, peak %g", f.name, steps, hot);
-    Check(!std::memcmp(safe.data() + at(56, 0), direct.data() + at(56, 0), 8 * f.bytes) &&
+    const auto& peakReference = f.linear ? s.bytes : direct;
+    Check(!std::memcmp(safe.data() + at(56, 0), peakReference.data() + at(56, 0), 8 * f.bytes) &&
               read(safe, 56).r == s.Frame(56, 0).r, "Pure NR+: %s existing bright peak retained", f.name);
     const float source = f.linear ? s.Frame(54, 0).r : ref::SrgbDecode1(s.Frame(54, 0).r);
     Check(read(safe, 54).r >= source && read(safe, 54).r <= read(direct, 54).r,
@@ -6049,6 +6056,9 @@ int main(int argc, char** argv)
     TestSplitLayers(47,29);
     TestSplitLayers(99,57);
     TestInputFit();
+    TestSceneEmission();
+    TestDisplayEmission();
+    TestBrightTexture();
     TestMatchRange(kHalf, true);
     TestMatchRange(kUnorm, false);
     TestMatchRange(kHalf, false);

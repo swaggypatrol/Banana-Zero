@@ -74,7 +74,7 @@
       <Message>dxc %(Filename).hlsl (comparison modes)</Message>
       <Command>"$(Dxc)" -T cs_6_0 -E CSMain -O3 -Qstrip_debug -Qstrip_reflect "%(FullPath)" -Fo "$(IntDir)%(Filename)_ref.cso" &amp;&amp; python "$(RepoRoot)tools\create_header.py" "$(IntDir)%(Filename)_ref.cso" "$(IntDir)%(Filename)_ref_shader.h" %(Filename)_ref_cso</Command>
       <Outputs>$(IntDir)%(Filename)_ref_shader.h</Outputs>
-      <AdditionalInputs>$(MSBuildProjectFullPath);$(RepoRoot)src\nr_shared.h;$(RepoRoot)src\nr_common.hlsli;$(RepoRoot)src\nr_layers.hlsli;$(RepoRoot)src\late_colour.hlsli;$(RepoRoot)src\material.hlsli;$(RepoRoot)tools\create_header.py;%(AdditionalInputs)</AdditionalInputs>
+      <AdditionalInputs>$(MSBuildProjectFullPath);$(RepoRoot)src\nr_shared.h;$(RepoRoot)src\nr_common.hlsli;$(RepoRoot)src\nr_layers.hlsli;$(RepoRoot)src\late_colour.hlsli;$(RepoRoot)src\nr_highlights.hlsli;$(RepoRoot)src\material.hlsli;$(RepoRoot)tools\create_header.py;%(AdditionalInputs)</AdditionalInputs>
     </CustomBuild>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

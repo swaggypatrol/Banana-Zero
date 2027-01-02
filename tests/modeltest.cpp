@@ -604,6 +604,15 @@ void BudgetTests()
     feed(320,6.228f,7.02f);
     Check(p.tier==8 && p.Estimate(8)==reference && Side(p.width,p.tier)==3200,
           "4K dual 7.02 ms calibration holds the unmarked 3200x1800 tier across load changes");
+    Check(!UiPixels::PeakError(0, .75f, 12.f/1023.f, false, false) &&
+          !UiPixels::PeakError(0, 8.f, .80f, true, false) &&
+          UiPixels::PeakError(0, .75f, 16.f/1023.f, false, false) &&
+          UiPixels::PeakError(0, 8.f, 1.f, true, false),
+          "native UI accepts bounded HDR scene detail but rejects a broken peak");
+    Check(UiPixels::PeakError(.01f, .75f, 1.f/1023.f, false, false) &&
+          UiPixels::PeakError(.5f, 8.f, .001f, true, true) &&
+          !UiPixels::PeakError(0, 8.f, 8.f, true, true),
+          "even partial bright UI stays exact while the split marker can change the scene");
     UiPixels::Metrics k{};
     k.zero=89945;k.clean=88965;k.busyTiles=156;k.diff=k.zero*.000346;
     Check(!UiPixels::Consistent(k,false) && UiPixels::Consistent(k,true),"marginal 4K pair can only sustain a verified route");

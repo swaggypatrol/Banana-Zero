@@ -1,6 +1,8 @@
 // Display-referred RGB only. Work in linear Rec.709, with 1 = 80 cd/m2.
 // PQ values MUST be decoded before the primaries change. Never put PQ codes
 // or negative scRGB values through the model's sRGB transfer function.
+#include "nr_highlights.hlsli"
+
 float3 LateDecode(float3 raw)
 {
     if (!(g.flags & NR_FLAG_LATE_PQ))
@@ -62,34 +64,39 @@ float WideTexture(uint2 p)
 }
 
 // Fade to a bounded luminance change on the original chromaticity as the
-// model loses colour information. Protected peaks retain the raw game code.
+// model loses colour information. Matching has already separated the NR
+// texture from the game's light, even above the display shoulder.
 float3 LateResult(float3 raw, float3 source, float3 light, float white, uint2 p, float surface)
 {
     if (!all(isfinite(light)) || !all(isfinite(source)) || all(light == source))
         return raw;
     const float peak = max(Max3(source), 0.0);
     const float outside = max(-min(source.r, min(source.g, source.b)), 0.0);
-    const float confidence = 1.0 - smoothstep(1.0, 2.0, peak/white);
-    if (confidence <= 0.0)
-        return raw;
+    const bool matched = (g.reserved & (NR_MATCH_RANGE | NR_LOCAL_HDR)) != 0;
     // Peak-limit only newly created light. Preserve the original peak if higher.
-    light *= min(1.0, max(peak, white * 2.0) / max(Max3(light), 1.0e-6));
+    light *= min(1.0, max(peak * 1.10, white * 2.0) / max(Max3(light), 1.0e-6));
     [branch] if (outside>0)
     {
         float wide=smoothstep(0.0,0.025,outside/max(peak,0.00001));
         float delta=0;
-        [branch] if (surface>0 && WideDisplay(source))
+        float band = NrLightWeight(peak,white,matched);
+        [branch] if ((surface>0 || band>0) && WideDisplay(source))
         {
             // The existing model proxy clips negative 709 channels. Measure
             // NR against that same input, then return the relative change to
             // the signed original. Do not relight neighbours via a new proxy.
             float y=dot(max(source,0),kLuma);
             float relative=(dot(light,kLuma)-y)/max(y,white*kGainFloor);
-            delta=surface*WideTexture(p)*relative/(1+4*abs(relative));
+            float texture=WideTexture(p);
+            delta=surface*texture*relative/(1+4*abs(relative));
             delta=min(delta,max(0,white*2/max(peak,1e-6)-1));
+            // A flat, out-of-gamut display plate has no trustworthy
+            // chroma in the proxy. Preserve its existing edge guard.
+            delta=lerp(delta,texture*clamp(relative,-.10,.10),band);
         }
         if (wide==1 && delta==0) return raw;
         light=lerp(light,source*(1+delta),wide);
     }
-    return LateEncode(lerp(source, light, confidence));
+    if (all(light == source)) return raw;
+    return LateEncode(light);
 }
